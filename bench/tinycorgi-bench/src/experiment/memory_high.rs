@@ -25,6 +25,8 @@ use super::telemetry::{
 use super::{ExperimentMode, FIXTURE_ENV, scenario};
 use crate::WorkloadId;
 
+mod concurrent;
+
 #[derive(Debug, Args)]
 pub(crate) struct CompareMemoryHighArgs {
     /// Label identifying the linker or database workload and fixture revision.
@@ -57,6 +59,9 @@ pub(crate) struct CompareMemoryHighArgs {
     /// Fixed number of workers in both arms of a built-in fixture.
     #[arg(long, requires = "w1_fixture")]
     workers: Option<NonZeroU32>,
+    /// Run two copies per arm under this preconfigured, finite cgroup v2 slice.
+    #[arg(long)]
+    shared_slice: Option<PathBuf>,
     /// Executable and exact argv, passed unchanged to both arms in the current directory.
     #[arg(last = true, required_unless_present = "w1_fixture", num_args = 1..)]
     command: Vec<String>,
@@ -81,6 +86,15 @@ struct ArmRecord {
 
 #[derive(Debug, Serialize)]
 struct Measurement {
+    #[serde(flatten)]
+    job: JobMeasurement,
+    host_psi_some_delta_us: Option<u64>,
+    host_psi_full_delta_us: Option<u64>,
+    probe_ticks: Vec<ProbeTickRecord>,
+}
+
+#[derive(Debug, Serialize)]
+struct JobMeasurement {
     applied_limits: ScopeMemoryLimits,
     ancestor_limits: BTreeMap<PathBuf, ScopeMemoryLimits>,
     setup_ms: u64,
@@ -90,19 +104,25 @@ struct Measurement {
     exit_code: Option<i32>,
     signal: Option<i32>,
     scope: WorkerCgroupStats,
-    host_psi_some_delta_us: Option<u64>,
-    host_psi_full_delta_us: Option<u64>,
-    probe_ticks: Vec<ProbeTickRecord>,
+    applied_cpu_weight: Option<u32>,
+    started_ms: u64,
+    exited_ms: u64,
 }
 
 impl Measurement {
+    fn has_required_telemetry(&self) -> bool {
+        self.job.has_required_telemetry()
+            && self.host_psi_full_delta_us.is_some()
+            && self.probe_ticks.iter().any(|tick| tick.ok)
+    }
+}
+
+impl JobMeasurement {
     fn has_required_telemetry(&self) -> bool {
         self.termination != "interrupted"
             && self.scope.high_events.is_some()
             && self.scope.oom_kill_events.is_some()
             && self.scope.observation.psi_full_total_us.is_some()
-            && self.host_psi_full_delta_us.is_some()
-            && self.probe_ticks.iter().any(|tick| tick.ok)
     }
 }
 
@@ -121,6 +141,9 @@ pub(crate) async fn run(args: &CompareMemoryHighArgs) -> anyhow::Result<()> {
         backend.probe_capabilities().await.level == CapabilityLevel::L3Contain,
         "the A/B comparison requires Linux L3 scope containment"
     );
+    if let Some(slice) = &args.shared_slice {
+        return concurrent::run(args, &cmd, backend.as_ref(), slice).await;
+    }
     let host = backend.sample_host_pressure().await?;
     let output = OpenOptions::new()
         .write(true)
@@ -280,13 +303,13 @@ async fn measure_pairs(
             if let Some(result) = &arm.result {
                 eprintln!(
                     "[MemoryHigh A/B] round {round} high={high:?} MiB {} after {} ms",
-                    result.termination, result.elapsed_ms
+                    result.job.termination, result.job.elapsed_ms
                 );
             }
             let stop = arm
                 .result
                 .as_ref()
-                .is_some_and(|result| result.termination == "interrupted");
+                .is_some_and(|result| result.job.termination == "interrupted");
             arms.push(arm);
             if stop || error.is_some() {
                 break 'rounds;
@@ -303,9 +326,10 @@ fn confirmed_pair(pair: &[ArmRecord; 2], args: &CompareMemoryHighArgs) -> bool {
     let bytes = |mib| mib * (1024u64 * 1024);
     let hard = bytes(args.memory_max_mib.get());
     let swap = bytes(args.memory_swap_max_mib);
-    !first.ancestor_limits.is_empty()
-        && first.ancestor_limits == second.ancestor_limits
+    !first.job.ancestor_limits.is_empty()
+        && first.job.ancestor_limits == second.job.ancestor_limits
         && first
+            .job
             .ancestor_limits
             .values()
             .all(|limits| ancestor_allows_limits(limits, hard, swap))
@@ -314,7 +338,7 @@ fn confirmed_pair(pair: &[ArmRecord; 2], args: &CompareMemoryHighArgs) -> bool {
                 .configured_high_mib
                 .map_or_else(|| "max".to_string(), |mib| bytes(mib).to_string());
             arm.result.as_ref().is_some_and(|result| {
-                let limits = &result.applied_limits;
+                let limits = &result.job.applied_limits;
                 result.has_required_telemetry()
                     && limits.high.as_deref() == Some(high.as_str())
                     && parse_limit(limits.max.as_deref()) == Some(hard)
@@ -348,6 +372,29 @@ async fn measure(
     limit: Duration,
     cancelled: impl Future<Output = ()>,
 ) -> anyhow::Result<Measurement> {
+    let host_before = fs::read_to_string("/proc/pressure/memory").ok();
+    let stop = Arc::new(AtomicBool::new(false));
+    let probe_task = probe.spawn_probe(Duration::from_secs(1), Arc::clone(&stop));
+    let job = measure_job(backend, cmd, spec, limit, Instant::now(), cancelled).await;
+    let host_after = fs::read_to_string("/proc/pressure/memory").ok();
+    stop.store(true, Ordering::Relaxed);
+    let probe_ticks = probe_task.await?;
+    Ok(Measurement {
+        job: job?,
+        host_psi_some_delta_us: psi_delta(host_before.as_deref(), host_after.as_deref(), "some"),
+        host_psi_full_delta_us: psi_delta(host_before.as_deref(), host_after.as_deref(), "full"),
+        probe_ticks,
+    })
+}
+
+async fn measure_job(
+    backend: &dyn PlatformBackend,
+    cmd: PreparedCommand,
+    spec: ContainmentSpec,
+    limit: Duration,
+    release: Instant,
+    cancelled: impl Future<Output = ()>,
+) -> anyhow::Result<JobMeasurement> {
     let setup_start = Instant::now();
     let mut child = backend.spawn_contained(cmd, spec).await?;
     let start = Instant::now();
@@ -359,6 +406,9 @@ async fn measure(
     };
     let scope_path = Path::new(cgroup_path);
     let applied_limits = ScopeMemoryLimits::read(scope_path);
+    let applied_cpu_weight = fs::read_to_string(scope_path.join("cpu.weight"))
+        .ok()
+        .and_then(|raw| raw.trim().parse().ok());
     let ancestor_limits = scope_path
         .ancestors()
         .skip(1)
@@ -367,9 +417,6 @@ async fn measure(
         })
         .map(|path| (path.to_path_buf(), ScopeMemoryLimits::read(path)))
         .collect();
-    let host_before = fs::read_to_string("/proc/pressure/memory").ok();
-    let stop = Arc::new(AtomicBool::new(false));
-    let probe_task = probe.spawn_probe(Duration::from_secs(1), Arc::clone(&stop));
     let mut scope = WorkerCgroupStats::default();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -391,14 +438,16 @@ async fn measure(
         }
     };
     let (termination, exit) = outcome;
-    let elapsed_ms = millis(start.elapsed());
+    let exited = Instant::now();
+    let elapsed_ms = millis(exited.duration_since(start));
     if let Some(sample) = sample_scope(scope_path) {
         scope.merge(&sample);
     }
-    let host_after = fs::read_to_string("/proc/pressure/memory").ok();
-    stop.store(true, Ordering::Relaxed);
     // A successful root can also leave descendants. Reap the scope before the next arm.
-    backend.terminate_handle(&handle, Duration::ZERO).await?;
+    backend
+        .terminate_handle(&handle, Duration::ZERO)
+        .await
+        .with_context(|| format!("reap workload scope {}", scope_path.display()))?;
     let exit = match exit {
         Some(status) => status?,
         None => tokio::time::timeout(Duration::from_secs(3), child.wait_for_exit()).await??,
@@ -411,11 +460,7 @@ async fn measure(
     scope.oom_kill_events = scope
         .oom_kill_events
         .max((stats.cgroup_oom_kills > 0).then_some(stats.cgroup_oom_kills));
-    let delta = |category| {
-        let before = psi_total(host_before.as_deref()?, category)?;
-        psi_total(host_after.as_deref()?, category)?.checked_sub(before)
-    };
-    Ok(Measurement {
+    Ok(JobMeasurement {
         applied_limits,
         ancestor_limits,
         setup_ms,
@@ -426,10 +471,15 @@ async fn measure(
         exit_code: exit.exit_code,
         signal: exit.signal,
         scope,
-        host_psi_some_delta_us: delta("some"),
-        host_psi_full_delta_us: delta("full"),
-        probe_ticks: probe_task.await?,
+        applied_cpu_weight,
+        started_ms: millis(start.duration_since(release)),
+        exited_ms: millis(exited.duration_since(release)),
     })
+}
+
+fn psi_delta(before: Option<&str>, after: Option<&str>, category: &str) -> Option<u64> {
+    let before = psi_total(before?, category)?;
+    psi_total(after?, category)?.checked_sub(before)
 }
 
 fn millis(duration: Duration) -> u64 {

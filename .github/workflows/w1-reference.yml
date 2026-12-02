@@ -2,6 +2,12 @@ name: W1 reference memory comparison
 
 on:
   workflow_dispatch:
+    inputs:
+      comparison:
+        description: Workloads to measure
+        type: choice
+        default: single
+        options: [single, concurrent-linker]
 
 permissions:
   contents: read
@@ -11,9 +17,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fixture: [linker, integration-db]
+        case: ${{ fromJSON(inputs.comparison == 'concurrent-linker' && '["linker-roomy", "linker-constrained"]' || '["linker", "integration-db"]') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 115
+    timeout-minutes: 125
     steps:
       - uses: actions/checkout@v4
       - name: Check the VM and prepare delegated cgroups
@@ -22,10 +28,10 @@ jobs:
           systemd-detect-virt --vm
           test "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs
           test "$(nproc)" -ge 4
-          awk '/MemTotal:/ { exit !($2 >= 8 * 1024 * 1024) }' /proc/meminfo
-          if ! awk '/SwapTotal:/ { exit !($2 >= 1024 * 1024) }' /proc/meminfo; then
+          awk '/MemTotal:/ { exit !($2 >= 12 * 1024 * 1024) }' /proc/meminfo
+          if ! awk '/SwapTotal:/ { exit !($2 >= 2048 * 1024) }' /proc/meminfo; then
               swap_file="$RUNNER_TEMP/w1.swap"
-              (umask 077; fallocate -l 2G "$swap_file")
+              (umask 077; fallocate -l 3G "$swap_file")
               sudo mkswap "$swap_file"
               sudo swapon "$swap_file"
           fi
@@ -39,18 +45,42 @@ jobs:
         run: cargo +stable build --release --locked -p tinycorgi-bench
       - name: Measure four paired rounds
         env:
-          FIXTURE: ${{ matrix.fixture }}
-          TINYCORGI_SLICE: tinycorgi_w1_reference
+          CASE: ${{ matrix.case }}
+          TINYCORGI_SLICE: tinycorgi_w1_reference.slice
+        shell: bash
         run: |
+          case "$CASE" in
+              linker|integration-db) fixture=$CASE ;;
+              linker-roomy) fixture=linker; shared_max=9600 ;;
+              linker-constrained) fixture=linker; shared_max=7680 ;;
+              *) exit 64 ;;
+          esac
+          extra=()
+          if [[ -n ${shared_max:-} ]]; then
+              unit_dir="$XDG_RUNTIME_DIR/systemd/user"
+              mkdir -p "$unit_dir"
+              printf '[Slice]\nMemoryMax=%sM\nMemorySwapMax=2048M\n' "$shared_max" > "$unit_dir/$TINYCORGI_SLICE"
+              systemctl --user daemon-reload
+              systemctl --user start "$TINYCORGI_SLICE"
+              cgroup=$(systemctl --user show --property=ControlGroup --value "$TINYCORGI_SLICE")
+              test -n "$cgroup"
+              scope="/sys/fs/cgroup$cgroup"
+              test "$(<"$scope/memory.max")" = "$((shared_max * 1024 * 1024))"
+              test "$(<"$scope/memory.swap.max")" = 2147483648
+              extra=(--shared-slice "$scope")
+          fi
           ./target/release/tinycorgi-bench compare-memory-high \
-              --label "w1-$FIXTURE-$GITHUB_SHA" --w1-fixture "$FIXTURE" --workers 4 \
+              --label "w1-$CASE-$GITHUB_SHA" --w1-fixture "$fixture" --workers 4 \
               --memory-high-mib 3532 --memory-max-mib 4416 --memory-swap-max-mib 1024 \
               --timeout-secs 600 --settle-secs 90 --repeat 4 \
-              --json-out "$RUNNER_TEMP/w1-$FIXTURE.json"
+              --json-out "$RUNNER_TEMP/w1-$CASE.json" "${extra[@]}"
+      - name: Stop the shared slice
+        if: ${{ always() && inputs.comparison == 'concurrent-linker' }}
+        run: systemctl --user stop tinycorgi_w1_reference.slice
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: w1-${{ matrix.fixture }}
-          path: ${{ runner.temp }}/w1-${{ matrix.fixture }}.json
+          name: w1-${{ matrix.case }}
+          path: ${{ runner.temp }}/w1-${{ matrix.case }}.json
           if-no-files-found: warn
           retention-days: 7

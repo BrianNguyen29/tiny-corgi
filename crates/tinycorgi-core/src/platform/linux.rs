@@ -852,7 +852,14 @@ async fn wait_for_empty_cgroup(cg: &Path, wait: Duration) -> io::Result<bool> {
 fn read_cgroup_populated(cg: &Path) -> io::Result<bool> {
     let raw = match fs::read_to_string(cg.join("cgroup.events")) {
         Ok(raw) => raw,
-        Err(err) if err.kind() == io::ErrorKind::NotFound && !cg.try_exists()? => return Ok(false),
+        // The cgroup can disappear while an open cgroup.events file is being read.
+        Err(err)
+            if (err.kind() == io::ErrorKind::NotFound
+                || err.raw_os_error() == Some(libc::ENODEV))
+                && !cg.try_exists()? =>
+        {
+            return Ok(false);
+        }
         Err(err) => return Err(err),
     };
     match raw.lines().find_map(|line| line.strip_prefix("populated ")) {
