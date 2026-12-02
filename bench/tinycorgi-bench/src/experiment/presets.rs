@@ -489,7 +489,7 @@ async fn execute_job(
         Ok(Err(error)) => result.error = Some(error.to_string()),
         Err(reason) => {
             result.error = Some(reason.to_string());
-            crate::terminate_benchmark_job(&mut child).await;
+            let _ = crate::terminate_benchmark_job(&mut child).await;
         }
     }
     result.finished_ms = elapsed_ms(start);

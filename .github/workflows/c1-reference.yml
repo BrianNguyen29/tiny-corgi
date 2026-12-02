@@ -1,0 +1,91 @@
+name: C1 matched admission comparison
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Workload scale
+        type: choice
+        default: smoke
+        options: [smoke, reference]
+      round:
+        description: Reference order to repeat (0 runs all six)
+        type: number
+        default: 0
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 125
+    env:
+      TINYCORGI_SLICE: tinycorgi_c1_reference.slice
+      REQUESTED_ROUND: ${{ inputs.round }}
+      BENCH_MODE: ${{ inputs.mode }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - name: Prepare the VM and verify the shared cgroup
+        shell: bash
+        run: |
+          systemd-detect-virt --vm
+          test "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs
+          test "$(nproc)" -ge 4
+          awk '/MemTotal:/ { seen = 1; if ($2 < 14 * 1024 * 1024) exit 1 } END { if (!seen) exit 1 }' /proc/meminfo
+          if ! awk '/SwapTotal:/ { exit !($2 >= 2048 * 1024) }' /proc/meminfo; then
+              swap_file="$RUNNER_TEMP/c1.swap"
+              (umask 077; fallocate -l 3G "$swap_file")
+              sudo mkswap "$swap_file"
+              sudo swapon "$swap_file"
+          fi
+          sudo loginctl enable-linger "$(id -un)"
+          sudo systemctl start "user@$(id -u).service"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          unit_dir="$XDG_RUNTIME_DIR/systemd/user"
+          mkdir -p "$unit_dir"
+          printf '[Slice]\nMemoryHigh=infinity\nMemoryMax=9600M\nMemorySwapMax=2048M\n' > "$unit_dir/$TINYCORGI_SLICE"
+          systemctl --user daemon-reload
+          systemctl --user start "$TINYCORGI_SLICE"
+          cgroup=$(systemctl --user show --property=ControlGroup --value "$TINYCORGI_SLICE")
+          test -n "$cgroup"
+          scope="/sys/fs/cgroup$cgroup"
+          test "$(<"$scope/memory.high")" = max
+          test "$(<"$scope/memory.max")" = 10066329600
+          test "$(<"$scope/memory.swap.max")" = 2147483648
+          {
+              echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR"
+              echo "DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS"
+              echo "SHARED_SLICE=$scope"
+          } >> "$GITHUB_ENV"
+          uname -r
+          nproc
+          awk '/^(MemTotal|SwapTotal):/' /proc/meminfo
+      - name: Build the harness and CLI
+        run: cargo +stable build --release --locked -p tinycorgi -p tinycorgi-bench
+      - name: Measure each arm in the assigned order
+        shell: bash
+        run: |
+          first_round=1
+          extra=()
+          case "$BENCH_MODE:$REQUESTED_ROUND" in
+              smoke:0) rounds=1; extra=(--smoke-hold-ms 23000) ;;
+              reference:0) rounds=6 ;;
+              reference:[1-6]) rounds=1; first_round=$REQUESTED_ROUND ;;
+              *) exit 64 ;;
+          esac
+          ./target/release/tinycorgi-bench compare-admission \
+              --shared-slice "$SHARED_SLICE" --mode "$BENCH_MODE" --workers 4 \
+              --repeat "$rounds" --first-round "$first_round" --probe-interval-ms 400 \
+              --timeout-secs 300 --settle-secs 120 --out "$RUNNER_TEMP/c1" "${extra[@]}"
+      - name: Stop the shared slice
+        if: always() && env.SHARED_SLICE != ''
+        run: systemctl --user stop "$TINYCORGI_SLICE"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: c1-${{ inputs.mode }}-round-${{ inputs.round }}
+          path: ${{ runner.temp }}/c1/
+          if-no-files-found: warn
+          retention-days: 7

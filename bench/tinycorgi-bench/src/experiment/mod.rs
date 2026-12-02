@@ -24,6 +24,7 @@ use crate::{
     start_bench_daemon, stop_bench_daemon, summarize_cell, wait_with_timeout, workload_command,
 };
 
+pub(crate) mod admission;
 pub(crate) mod memory_high;
 pub(crate) mod presets;
 mod probe;

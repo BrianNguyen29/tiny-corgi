@@ -88,6 +88,9 @@ enum Commands {
     /// Compare a static worker cap, machine presets, and machine presets with one command slot.
     #[cfg(target_os = "linux")]
     ComparePresets(experiment::presets::CompareArgs),
+    /// Compare preset one-slot, preset concurrent, and daemon admission on a shared cgroup slice.
+    #[cfg(target_os = "linux")]
+    CompareAdmission(experiment::admission::CompareAdmissionArgs),
     /// Compare a finite Linux `MemoryHigh` with an unlimited threshold under the same hard and swap caps.
     #[cfg(target_os = "linux")]
     CompareMemoryHigh(experiment::memory_high::CompareMemoryHighArgs),
@@ -358,6 +361,8 @@ async fn main() -> ExitCode {
         Commands::Experiment(args) => experiment::run(&args).await,
         #[cfg(target_os = "linux")]
         Commands::ComparePresets(args) => experiment::presets::run(&args).await,
+        #[cfg(target_os = "linux")]
+        Commands::CompareAdmission(args) => Box::pin(experiment::admission::run(&args)).await,
         #[cfg(target_os = "linux")]
         Commands::CompareMemoryHigh(args) => experiment::memory_high::run(&args).await,
         Commands::LeaseProbe => return run_lease_probe(),
@@ -792,21 +797,25 @@ async fn wait_with_timeout(
     if let Ok(status) = tokio::time::timeout(limit, child.wait()).await {
         return status;
     }
-    terminate_benchmark_job(child).await;
+    let _ = terminate_benchmark_job(child).await;
     Err(std::io::Error::new(
         std::io::ErrorKind::TimedOut,
         format!("job timed out after {limit:?}"),
     ))
 }
 
-async fn terminate_benchmark_job(child: &mut tokio::process::Child) {
+async fn terminate_benchmark_job(
+    child: &mut tokio::process::Child,
+) -> std::io::Result<std::process::ExitStatus> {
     #[cfg(target_os = "linux")]
     if let Some(group) = child.id().and_then(|id| i32::try_from(id).ok()) {
         // SAFETY: all benchmark jobs are spawned in a group led by this unreaped child.
         unsafe { libc::kill(-group, libc::SIGKILL) };
     }
     let _ = child.start_kill();
-    let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+    tokio::time::timeout(Duration::from_secs(3), child.wait())
+        .await
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::TimedOut, error))?
 }
 
 async fn wait_for_psi_settle(backend: &dyn PlatformBackend, max_wait: Duration) {
