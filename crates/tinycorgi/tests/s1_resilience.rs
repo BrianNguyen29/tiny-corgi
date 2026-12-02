@@ -703,7 +703,8 @@ async fn successful_root_exit_reaps_surviving_descendants_before_returning() {
         !process_alive(pid),
         "descendant {pid} still runs after root exit"
     );
-    assert!(query_status(&sock).await.expect("status").locks.is_empty());
+    let locks = query_status(&sock).await.expect("status").locks;
+    assert_eq!(locks.len(), 0, "locks remain after cleanup: {locks:?}");
     shutdown_daemon(daemon).await;
 }
 
@@ -956,13 +957,8 @@ async fn report_without_attachment_retains_lock_until_tree_is_reaped() {
     .expect("diagnosis");
     assert!(matches!(diagnosis, DaemonMsg::DiagnosisResult { .. }));
     assert!(!process_alive(descendant));
-    assert!(
-        query_status(&sock)
-            .await
-            .expect("final status")
-            .locks
-            .is_empty()
-    );
+    let locks = query_status(&sock).await.expect("final status").locks;
+    assert_eq!(locks.len(), 0, "locks remain after cleanup: {locks:?}");
     shutdown_daemon(daemon).await;
 }
 

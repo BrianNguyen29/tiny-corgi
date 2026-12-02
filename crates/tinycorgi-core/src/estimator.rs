@@ -201,7 +201,7 @@ fn runner_prior_model(runner: &str, unknown_job_mb: u64) -> MemoryModel {
 }
 
 fn nearest_rank_p90(sorted_ascending: &[u64]) -> u64 {
-    debug_assert!(!sorted_ascending.is_empty());
+    debug_assert_ne!(sorted_ascending.len(), 0);
     let len = sorted_ascending.len();
     let rank = ((0.90 * (len as f64)).ceil() as usize).clamp(1, len);
     sorted_ascending[rank - 1]

@@ -44,11 +44,12 @@ fn preset_cli_reads_host_policy_and_prints_runner_examples_without_writes() {
     for profile in profiles {
         if let Some(workers) = profile["workers_per_command"].as_u64() {
             assert_eq!(workers, 1);
-            assert!(
-                !profile["commands"]
+            assert_ne!(
+                profile["commands"]
                     .as_array()
                     .expect("runner examples")
-                    .is_empty()
+                    .len(),
+                0
             );
         } else {
             assert_eq!(profile["commands"], serde_json::json!([]));
@@ -138,12 +139,7 @@ fn assert_platform_block(report: &Value) {
         ["l0_observe", "l1_supervise", "l2_shape", "l3_contain"].contains(&level),
         "unexpected capability level {level}"
     );
-    assert!(
-        !platform["capability_label"]
-            .as_str()
-            .unwrap_or("")
-            .is_empty()
-    );
+    assert_ne!(platform["capability_label"].as_str().unwrap_or(""), "");
     assert!(platform["os_name"].is_string());
     assert!(platform["os_family"].is_string());
     assert!(platform["architecture"].is_string());
@@ -258,7 +254,7 @@ fn assert_workspace_ipc_shim_blocks(report: &Value) {
     assert!(workspace["windows_mount"].is_null() || workspace["windows_mount"].is_string());
 
     let ipc = &report["ipc"];
-    assert!(!ipc["transport"].as_str().unwrap_or("").is_empty());
+    assert_ne!(ipc["transport"].as_str().unwrap_or(""), "");
     assert!(ipc["endpoint"].is_string());
     assert!(
         ["reachable", "missing", "unavailable"].contains(&ipc["status"].as_str().unwrap_or("")),
@@ -284,7 +280,7 @@ fn assert_workspace_ipc_shim_blocks(report: &Value) {
 
 fn assert_checks_block(report: &Value) {
     let checks = report["checks"].as_array().expect("checks array");
-    assert!(!checks.is_empty());
+    assert_ne!(checks.len(), 0);
     for check in checks {
         assert!(check["id"].is_string());
         assert!(

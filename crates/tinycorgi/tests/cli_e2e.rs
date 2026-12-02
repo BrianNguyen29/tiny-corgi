@@ -360,7 +360,12 @@ async fn e2e_run_cargo_pytest_vitest_under_daemon() {
     match snap {
         DaemonMsg::StatusSnapshot(s) => {
             assert!(s.mem_total_mb > 0);
-            assert!(s.running.is_empty());
+            assert_eq!(
+                s.running.len(),
+                0,
+                "jobs remain after exit: {:?}",
+                s.running
+            );
         }
         other => panic!("unexpected status reply: {other:?}"),
     }

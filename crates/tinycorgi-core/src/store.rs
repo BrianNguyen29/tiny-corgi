@@ -749,7 +749,11 @@ mod tests {
         let stale_samples = store
             .load_samples_for_fingerprint(&fp_stale, 200)
             .expect("load stale");
-        assert!(stale_samples.is_empty());
+        assert_eq!(
+            stale_samples.len(),
+            0,
+            "stale samples remain: {stale_samples:?}"
+        );
         assert!(
             store
                 .get_diagnosis("tc_old_1")
