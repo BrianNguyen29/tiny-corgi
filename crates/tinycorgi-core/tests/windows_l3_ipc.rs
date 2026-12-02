@@ -33,7 +33,7 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION,
-    GetAce, GetAclInformation, PSECURITY_DESCRIPTOR, PSID,
+    GetAce, GetAclInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
 };
 use windows_sys::Win32::System::Console::{
     CTRL_BREAK_EVENT, GetConsoleProcessList, SetConsoleCtrlHandler,
@@ -547,21 +547,31 @@ async fn windows_nested_job_works_inside_parent_job_object() {
 
 fn assert_pipe_dacl_restricted(pipe_handle: std::os::windows::io::RawHandle, user_sid: &str) {
     let mut dacl_ptr: *mut ACL = std::ptr::null_mut();
+    let mut owner_sid: PSID = std::ptr::null_mut();
     let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-    // SAFETY: reads DACL from open Named Pipe handle.
+    // SAFETY: reads owner and DACL from an open Named Pipe handle.
     let sec_rc = unsafe {
         GetSecurityInfo(
             pipe_handle.cast(),
             SE_KERNEL_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            std::ptr::null_mut(),
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &raw mut owner_sid,
             std::ptr::null_mut(),
             &raw mut dacl_ptr,
             std::ptr::null_mut(),
             &raw mut sd,
         )
     };
-    assert_eq!(sec_rc, 0, "GetSecurityInfo(DACL) failed: {sec_rc}");
+    assert_eq!(
+        sec_rc, 0,
+        "GetSecurityInfo(owner and DACL) failed: {sec_rc}"
+    );
+    assert!(!owner_sid.is_null(), "pipe must have an owner SID");
+    assert_eq!(
+        sid_to_string(owner_sid),
+        user_sid,
+        "pipe owner must be the creating user"
+    );
     assert!(
         !dacl_ptr.is_null(),
         "pipe must have an explicit non-NULL DACL"

@@ -772,7 +772,8 @@ pub mod windows_pipe {
     }
 
     fn build_owner_and_system_sd(user_sid: &str) -> Result<LocalFreeGuard, IpcError> {
-        let sddl = format!("D:(A;;GA;;;{user_sid})(A;;GA;;;SY)");
+        // Elevated tokens can default to the Administrators group as object owner.
+        let sddl = format!("O:{user_sid}D:(A;;GA;;;{user_sid})(A;;GA;;;SY)");
         let wide_sddl = encode_wide(&sddl);
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         // SAFETY: `wide_sddl` is NUL-terminated SDDL string; allocates SD cleaned via `LocalFreeGuard`.
