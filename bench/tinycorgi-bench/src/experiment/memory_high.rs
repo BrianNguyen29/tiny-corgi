@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -12,7 +13,8 @@ use anyhow::{Context, ensure};
 use clap::{Args, ValueEnum};
 use serde::Serialize;
 use tinycorgi_core::platform::{
-    ContainmentSpec, PlatformBackend, PreparedCommand, StdioPolicy, current_backend,
+    ContainedChild, ContainmentSpec, ExitStatusSummary, PlatformBackend, PlatformError,
+    PreparedCommand, StdioPolicy, current_backend,
 };
 use tinycorgi_protocol::{CapabilityLevel, ContainmentHandle, LeaseId};
 use tokio::signal::unix::{SignalKind, signal};
@@ -104,6 +106,8 @@ struct JobMeasurement {
     exit_code: Option<i32>,
     signal: Option<i32>,
     scope: WorkerCgroupStats,
+    cleanup_error: Option<String>,
+    wait_error: Option<String>,
     applied_cpu_weight: Option<u32>,
     started_ms: u64,
     exited_ms: u64,
@@ -120,6 +124,8 @@ impl Measurement {
 impl JobMeasurement {
     fn has_required_telemetry(&self) -> bool {
         self.termination != "interrupted"
+            && self.cleanup_error.is_none()
+            && self.wait_error.is_none()
             && self.scope.high_events.is_some()
             && self.scope.oom_kill_events.is_some()
             && self.scope.observation.psi_full_total_us.is_some()
@@ -305,6 +311,14 @@ async fn measure_pairs(
                     "[MemoryHigh A/B] round {round} high={high:?} MiB {} after {} ms",
                     result.job.termination, result.job.elapsed_ms
                 );
+                if let Some(failure) = result
+                    .job
+                    .cleanup_error
+                    .as_ref()
+                    .or(result.job.wait_error.as_ref())
+                {
+                    error = Some(failure.clone());
+                }
             }
             let stop = arm
                 .result
@@ -443,16 +457,57 @@ async fn measure_job(
     if let Some(sample) = sample_scope(scope_path) {
         scope.merge(&sample);
     }
-    // A successful root can also leave descendants. Reap the scope before the next arm.
-    backend
-        .terminate_handle(&handle, Duration::ZERO)
-        .await
-        .with_context(|| format!("reap workload scope {}", scope_path.display()))?;
-    let exit = match exit {
-        Some(status) => status?,
-        None => tokio::time::timeout(Duration::from_secs(3), child.wait_for_exit()).await??,
+    let (exit, cleanup_error, wait_error) = finish_job(backend, child, exit, &mut scope).await;
+    let exit_code = exit.as_ref().and_then(|status| status.exit_code);
+    Ok(JobMeasurement {
+        applied_limits,
+        ancestor_limits,
+        setup_ms,
+        elapsed_ms,
+        successful_makespan_ms: (termination == "exited" && exit_code == Some(0))
+            .then_some(elapsed_ms),
+        termination,
+        exit_code,
+        signal: exit.and_then(|status| status.signal),
+        scope,
+        cleanup_error,
+        wait_error,
+        applied_cpu_weight,
+        started_ms: millis(start.duration_since(release)),
+        exited_ms: millis(exited.duration_since(release)),
+    })
+}
+
+async fn finish_job(
+    backend: &dyn PlatformBackend,
+    mut child: ContainedChild,
+    exit: Option<Result<ExitStatus, PlatformError>>,
+    scope: &mut WorkerCgroupStats,
+) -> (Option<ExitStatusSummary>, Option<String>, Option<String>) {
+    let handle = child.handle();
+    // A successful root can leave descendants. Retry reclamation before accepting the arm.
+    let cleanup_error = match backend.terminate_handle(handle, Duration::ZERO).await {
+        Ok(()) => None,
+        Err(first) => backend
+            .terminate_handle(handle, Duration::ZERO)
+            .await
+            .err()
+            .map(|last| format!("reap {handle:?}: {first}; retry: {last}")),
     };
-    let (exit, stats) = child.finish(exit).await;
+    let exit = match exit {
+        Some(Ok(status)) => Ok(status),
+        Some(Err(_)) | None => tokio::time::timeout(Duration::from_secs(3), child.wait_for_exit())
+            .await
+            .context("wait for root after reclaim")
+            .and_then(|result| result.context("read workload exit status")),
+    };
+    let (summary, stats, wait_error) = match exit {
+        Ok(status) => {
+            let (summary, collected) = child.finish(status).await;
+            (Some(summary), collected, None)
+        }
+        Err(error) => (None, child.stats(), Some(format!("{error:#}"))),
+    };
     scope.peak_mb = scope.peak_mb.max(stats.peak_mb);
     scope.high_events = scope
         .high_events
@@ -460,21 +515,7 @@ async fn measure_job(
     scope.oom_kill_events = scope
         .oom_kill_events
         .max((stats.cgroup_oom_kills > 0).then_some(stats.cgroup_oom_kills));
-    Ok(JobMeasurement {
-        applied_limits,
-        ancestor_limits,
-        setup_ms,
-        elapsed_ms,
-        successful_makespan_ms: (termination == "exited" && exit.exit_code == Some(0))
-            .then_some(elapsed_ms),
-        termination,
-        exit_code: exit.exit_code,
-        signal: exit.signal,
-        scope,
-        applied_cpu_weight,
-        started_ms: millis(start.duration_since(release)),
-        exited_ms: millis(exited.duration_since(release)),
-    })
+    (summary, cleanup_error, wait_error)
 }
 
 fn psi_delta(before: Option<&str>, after: Option<&str>, category: &str) -> Option<u64> {

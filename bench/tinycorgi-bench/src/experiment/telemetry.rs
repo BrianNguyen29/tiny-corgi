@@ -535,6 +535,8 @@ pub(crate) struct ScopeObservation {
     pub psi_some_total_us: Option<u64>,
     pub psi_full_total_us: Option<u64>,
     pub local_high_events: Option<u64>,
+    pub local_max_events: Option<u64>,
+    pub local_oom_events: Option<u64>,
     pub local_oom_kill_events: Option<u64>,
     /// Cumulative pages scanned and reclaimed since the scope was created.
     pub pgscan_pages: Option<u64>,
@@ -583,6 +585,8 @@ impl WorkerCgroupStats {
         current.psi_some_total_us = current.psi_some_total_us.max(newer.psi_some_total_us);
         current.psi_full_total_us = current.psi_full_total_us.max(newer.psi_full_total_us);
         current.local_high_events = current.local_high_events.max(newer.local_high_events);
+        current.local_max_events = current.local_max_events.max(newer.local_max_events);
+        current.local_oom_events = current.local_oom_events.max(newer.local_oom_events);
         current.local_oom_kill_events = current
             .local_oom_kill_events
             .max(newer.local_oom_kill_events);
@@ -636,6 +640,8 @@ pub(crate) fn sample_scope(group: &Path) -> Option<WorkerCgroupStats> {
             psi_some_total_us: psi.as_deref().and_then(|raw| psi_total(raw, "some")),
             psi_full_total_us: psi.as_deref().and_then(|raw| psi_total(raw, "full")),
             local_high_events: local.as_deref().and_then(|raw| counter(raw, "high")),
+            local_max_events: local.as_deref().and_then(|raw| counter(raw, "max")),
+            local_oom_events: local.as_deref().and_then(|raw| counter(raw, "oom")),
             local_oom_kill_events: local.as_deref().and_then(|raw| counter(raw, "oom_kill")),
             pgscan_pages: stat.as_deref().and_then(|raw| counter(raw, "pgscan")),
             pgsteal_pages: stat.as_deref().and_then(|raw| counter(raw, "pgsteal")),

@@ -25,12 +25,20 @@ use crate::experiment::telemetry::{
 const MIN_PROBE_SAMPLES: usize = 20;
 const MIB: u64 = 1024 * 1024;
 
+#[derive(Default)]
+struct Measurements {
+    arms: Vec<ConcurrentArm>,
+    interrupted: bool,
+    error: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 struct ConcurrentArm {
     round: usize,
     position: usize,
     configured_high_mib: Option<u64>,
     pre_run: PreRunPressure,
+    error: Option<String>,
     #[serde(flatten)]
     measurement: Option<ConcurrentMeasurement>,
 }
@@ -47,10 +55,13 @@ struct ConcurrentMeasurement {
     shared_peak_sampled_swap_mib: Option<u64>,
     shared_oom_kill_delta: Option<u64>,
     shared_max_events_delta: Option<u64>,
+    shared_local_max_events_delta: Option<u64>,
+    shared_local_oom_events_delta: Option<u64>,
     shared_pgsteal_pages_delta: Option<u64>,
     shared_psi_full_delta_us: Option<u64>,
     host_psi_full_delta_us: Option<u64>,
     probe_ticks: Vec<ProbeTickRecord>,
+    probe_error: Option<String>,
 }
 
 impl ConcurrentMeasurement {
@@ -61,9 +72,12 @@ impl ConcurrentMeasurement {
             && self.overlap_ms.is_some_and(|ms| ms > 0)
             && self.shared_oom_kill_delta.is_some()
             && self.shared_max_events_delta.is_some()
+            && self.shared_local_max_events_delta.is_some()
+            && self.shared_local_oom_events_delta.is_some()
             && self.shared_pgsteal_pages_delta.is_some()
             && self.shared_psi_full_delta_us.is_some()
             && self.host_psi_full_delta_us.is_some()
+            && self.probe_error.is_none()
             && self.probe_ticks.iter().filter(|tick| tick.ok).count() >= MIN_PROBE_SAMPLES
     }
 }
@@ -114,9 +128,20 @@ pub(super) async fn run(
         .create_new(true)
         .open(&args.json_out)
         .with_context(|| format!("create {}", args.json_out.display()))?;
-    let (arms, interrupted) = measure_rounds(args, cmd, backend, &slice, &limits).await?;
+    let Measurements {
+        arms,
+        interrupted,
+        error,
+    } = match measure_rounds(args, cmd, backend, &slice, &limits).await {
+        Ok(measurements) => measurements,
+        Err(error) => Measurements {
+            error: Some(format!("{error:#}")),
+            ..Measurements::default()
+        },
+    };
     let (pairs, remainder) = arms.as_chunks::<2>();
-    let complete = !interrupted
+    let complete = error.is_none()
+        && !interrupted
         && remainder.is_empty()
         && pairs.len() == args.repeat.get()
         && arms.iter().all(|arm| {
@@ -143,10 +168,14 @@ pub(super) async fn run(
             "requested_pairs": args.repeat,
             "min_probe_samples": MIN_PROBE_SAMPLES,
             "interrupted": interrupted,
+            "error": error,
             "comparison_complete": complete,
             "arms": arms,
         }),
     )?;
+    if let Some(error) = error {
+        anyhow::bail!(error);
+    }
     Ok(())
 }
 
@@ -156,12 +185,12 @@ async fn measure_rounds(
     backend: &dyn PlatformBackend,
     slice: &Path,
     limits: &ScopeMemoryLimits,
-) -> anyhow::Result<(Vec<ConcurrentArm>, bool)> {
+) -> anyhow::Result<Measurements> {
     let probe = Arc::new(GitIoProbeEnv::create()?);
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
-    let mut arms = Vec::new();
-    for round in 1..=args.repeat.get() {
+    let mut measurements = Measurements::default();
+    'rounds: for round in 1..=args.repeat.get() {
         let finite = Some(args.memory_high_mib.get());
         let order = if round % 2 == 1 {
             [finite, None]
@@ -171,8 +200,8 @@ async fn measure_rounds(
         for (index, high) in order.into_iter().enumerate() {
             let pre_run = tokio::select! {
                 result = wait_for_clean_settle(backend, Duration::from_secs(args.settle_secs.get()), true) => result,
-                _ = interrupt.recv() => return Ok((arms, true)),
-                _ = terminate.recv() => return Ok((arms, true)),
+                _ = interrupt.recv() => { measurements.interrupted = true; break 'rounds; }
+                _ = terminate.recv() => { measurements.interrupted = true; break 'rounds; }
             };
             eprintln!(
                 "[W1 concurrent] round {round} high={high:?} settled={}",
@@ -183,6 +212,7 @@ async fn measure_rounds(
                 position: index + 1,
                 configured_high_mib: high,
                 pre_run,
+                error: None,
                 measurement: None,
             };
             if arm.pre_run.settled_cleanly {
@@ -202,29 +232,43 @@ async fn measure_rounds(
                     })
                 });
                 let [first, second] = specs;
-                arm.measurement = Some(measure_arm(
-                    backend, cmd, [first?, second?], &probe, (slice, limits),
-                    Duration::from_secs(args.timeout_secs.get()),
-                    async { tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} } },
-                ).await?);
+                let result = async {
+                    measure_arm(
+                        backend, cmd, [first?, second?], &probe, (slice, limits),
+                        Duration::from_secs(args.timeout_secs.get()),
+                        async { tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} } },
+                    ).await
+                }.await;
+                match result {
+                    Ok(result) => arm.measurement = Some(result),
+                    Err(error) => arm.error = Some(format!("{error:#}")),
+                }
             }
-            let interrupted = arm
-                .measurement
-                .as_ref()
-                .is_some_and(|result| result.interrupted);
             if let Some(result) = &arm.measurement {
+                measurements.interrupted = result.interrupted;
+                if result
+                    .jobs
+                    .iter()
+                    .flatten()
+                    .any(|job| job.cleanup_error.is_some() || job.wait_error.is_some())
+                {
+                    measurements.error = Some("could not confirm all workloads were reaped".into());
+                }
                 eprintln!(
                     "[W1 concurrent] round {round} high={high:?} makespan={:?} overlap={:?} errors={:?}",
                     result.successful_makespan_ms, result.overlap_ms, result.errors
                 );
             }
-            arms.push(arm);
-            if interrupted {
-                return Ok((arms, true));
+            if let Some(error) = &arm.error {
+                measurements.error = Some(error.clone());
+            }
+            measurements.arms.push(arm);
+            if measurements.interrupted || measurements.error.is_some() {
+                break 'rounds;
             }
         }
     }
-    Ok((arms, false))
+    Ok(measurements)
 }
 
 async fn measure_arm(
@@ -268,7 +312,10 @@ async fn measure_arm(
     let host_after = fs::read_to_string("/proc/pressure/memory").ok();
     let parent_after = sample_scope(slice).unwrap_or_default();
     samples.merge(&parent_after);
-    let probe_ticks = probe_task.await?;
+    let (probe_ticks, probe_error) = match probe_task.await {
+        Ok(ticks) => (ticks, None),
+        Err(error) => (Vec::new(), Some(error.to_string())),
+    };
     let errors = results
         .each_ref()
         .map(|result| result.as_ref().err().map(|error| format!("{error:#}")));
@@ -287,6 +334,14 @@ async fn measure_arm(
         shared_peak_sampled_swap_mib: samples.observation.peak_sampled_swap_mib,
         shared_oom_kill_delta: delta(parent_before.oom_kill_events, parent_after.oom_kill_events),
         shared_max_events_delta: delta(parent_before.max_events, parent_after.max_events),
+        shared_local_max_events_delta: delta(
+            parent_before.observation.local_max_events,
+            parent_after.observation.local_max_events,
+        ),
+        shared_local_oom_events_delta: delta(
+            parent_before.observation.local_oom_events,
+            parent_after.observation.local_oom_events,
+        ),
         shared_pgsteal_pages_delta: delta(
             parent_before.observation.pgsteal_pages,
             parent_after.observation.pgsteal_pages,
@@ -297,6 +352,7 @@ async fn measure_arm(
         ),
         host_psi_full_delta_us: psi_delta(host_before.as_deref(), host_after.as_deref(), "full"),
         probe_ticks,
+        probe_error,
     })
 }
 
