@@ -536,6 +536,9 @@ pub(crate) struct ScopeObservation {
     pub psi_full_total_us: Option<u64>,
     pub local_high_events: Option<u64>,
     pub local_oom_kill_events: Option<u64>,
+    /// Cumulative pages scanned and reclaimed since the scope was created.
+    pub pgscan_pages: Option<u64>,
+    pub pgsteal_pages: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -583,6 +586,8 @@ impl WorkerCgroupStats {
         current.local_oom_kill_events = current
             .local_oom_kill_events
             .max(newer.local_oom_kill_events);
+        current.pgscan_pages = current.pgscan_pages.max(newer.pgscan_pages);
+        current.pgsteal_pages = current.pgsteal_pages.max(newer.pgsteal_pages);
     }
 }
 
@@ -610,6 +615,7 @@ pub(crate) fn sample_scope(group: &Path) -> Option<WorkerCgroupStats> {
     let events = fs::read_to_string(group.join("memory.events")).ok()?;
     let local = fs::read_to_string(group.join("memory.events.local")).ok();
     let psi = fs::read_to_string(group.join("memory.pressure")).ok();
+    let stat = fs::read_to_string(group.join("memory.stat")).ok();
     let read_mib = |name| {
         let bytes = fs::read_to_string(group.join(name))
             .ok()?
@@ -631,6 +637,8 @@ pub(crate) fn sample_scope(group: &Path) -> Option<WorkerCgroupStats> {
             psi_full_total_us: psi.as_deref().and_then(|raw| psi_total(raw, "full")),
             local_high_events: local.as_deref().and_then(|raw| counter(raw, "high")),
             local_oom_kill_events: local.as_deref().and_then(|raw| counter(raw, "oom_kill")),
+            pgscan_pages: stat.as_deref().and_then(|raw| counter(raw, "pgscan")),
+            pgsteal_pages: stat.as_deref().and_then(|raw| counter(raw, "pgsteal")),
         },
     })
 }
@@ -686,6 +694,14 @@ mod tests {
         assert_eq!(events.high_events, Some(7));
         assert_eq!(events.max_events, Some(0));
         assert_eq!(events.oom_kill_events, None);
+        let group = tempfile::tempdir().expect("test cgroup directory");
+        fs::write(group.path().join("memory.events"), "high 0\n").expect("events");
+        fs::write(group.path().join("memory.stat"), "pgscan 9\npgsteal 3\n").expect("stat");
+        events.merge(&sample_scope(group.path()).expect("scope sample"));
+        fs::remove_file(group.path().join("memory.stat")).expect("scope stat removed");
+        events.merge(&sample_scope(group.path()).expect("scope sample without stat"));
+        assert_eq!(events.observation.pgscan_pages, Some(9));
+        assert_eq!(events.observation.pgsteal_pages, Some(3));
         assert_eq!(counter("high 0\noom_kill 3\n", "high"), Some(0));
         assert_eq!(counter("high 0\n", "oom_kill"), None);
         assert_eq!(
