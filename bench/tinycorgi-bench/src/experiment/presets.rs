@@ -26,9 +26,12 @@ pub(crate) struct CompareArgs {
     /// New directory for report.json and per-job logs.
     #[arg(long)]
     out: PathBuf,
-    /// Number of paired rounds. Six rounds cover every order.
-    #[arg(long, default_value = "6")]
-    repeat: std::num::NonZeroUsize,
+    /// Number of paired rounds. Defaults to six, or four with `--with-static-slot`.
+    #[arg(long)]
+    repeat: Option<std::num::NonZeroUsize>,
+    /// Include -j2 with a shared slot in a four-round counterbalanced comparison.
+    #[arg(long)]
+    with_static_slot: bool,
     /// First round number (1-based). Use with `--repeat 1` to repeat a missing order.
     #[arg(long, default_value = "1")]
     first_round: std::num::NonZeroUsize,
@@ -109,6 +112,7 @@ impl Case {
 #[serde(rename_all = "snake_case")]
 enum Arm {
     StaticJ2,
+    StaticJ2OneSlot,
     HostPreset,
     HostPresetOneSlot,
 }
@@ -117,25 +121,54 @@ impl Arm {
     const fn description(self) -> &'static str {
         match self {
             Self::StaticJ2 => "fixed j2 worker controls, concurrent commands",
+            Self::StaticJ2OneSlot => "fixed j2 worker controls, a shared command slot",
             Self::HostPreset => "preset worker controls, concurrent commands",
             Self::HostPresetOneSlot => "preset worker controls, a shared command slot",
         }
+    }
+    const fn one_slot(self) -> bool {
+        matches!(self, Self::StaticJ2OneSlot | Self::HostPresetOneSlot)
+    }
+
+    const fn static_workers(self) -> bool {
+        matches!(self, Self::StaticJ2 | Self::StaticJ2OneSlot)
     }
 }
 
 const MIN_PROBE_SAMPLES: usize = 40;
 
-const ORDERS: [[Arm; 3]; 6] = {
+const ORDERS: [&[Arm]; 6] = {
     use Arm::{HostPreset as P, HostPresetOneSlot as S, StaticJ2 as J};
     [
-        [J, P, S],
-        [P, S, J],
-        [S, J, P],
-        [S, P, J],
-        [P, J, S],
-        [J, S, P],
+        &[J, P, S],
+        &[P, S, J],
+        &[S, J, P],
+        &[S, P, J],
+        &[P, J, S],
+        &[J, S, P],
     ]
 };
+
+// Each arm occurs once per position and precedes each other arm once.
+const STATIC_SLOT_ORDERS: [&[Arm]; 4] = {
+    use Arm::{HostPreset as P, HostPresetOneSlot as S, StaticJ2 as J, StaticJ2OneSlot as T};
+    [&[J, P, T, S], &[P, S, J, T], &[S, T, P, J], &[T, J, S, P]]
+};
+
+impl CompareArgs {
+    fn orders(&self) -> &[&[Arm]] {
+        if self.with_static_slot {
+            &STATIC_SLOT_ORDERS
+        } else {
+            &ORDERS
+        }
+    }
+
+    fn rounds(&self) -> usize {
+        self.repeat
+            .map_or(self.orders().len(), std::num::NonZeroUsize::get)
+    }
+}
 
 #[derive(Debug, Serialize)]
 struct JobRecord {
@@ -181,11 +214,7 @@ impl ArmRecord {
             position,
             arm,
             arm_description: arm.description(),
-            max_concurrent_commands: if arm == Arm::HostPresetOneSlot {
-                1
-            } else {
-                jobs
-            },
+            max_concurrent_commands: if arm.one_slot() { 1 } else { jobs },
             pre_run,
             errors: Vec::new(),
             elapsed_ms: None,
@@ -219,7 +248,7 @@ pub(crate) async fn run(args: &CompareArgs) -> anyhow::Result<()> {
     let start = args.first_round.get() - 1;
     let rounds = start
         ..start
-            .checked_add(args.repeat.get())
+            .checked_add(args.rounds())
             .context("round range exceeds usize")?;
     let out_parent = args
         .out
@@ -242,8 +271,9 @@ pub(crate) async fn run(args: &CompareArgs) -> anyhow::Result<()> {
         let _ = cancel.send(true);
     });
     let mut records = Vec::new();
+    let orders = args.orders();
     for round in rounds {
-        for (position, arm) in ORDERS[round % ORDERS.len()].into_iter().enumerate() {
+        for (position, &arm) in orders[round % orders.len()].iter().enumerate() {
             if *cancelled.borrow() {
                 break;
             }
@@ -297,17 +327,16 @@ fn comparison_report(
     records: &[ArmRecord],
     interrupted: bool,
 ) -> serde_json::Value {
+    let orders = args.orders();
     let eligible_rounds = records
-        .as_chunks::<3>()
-        .0
-        .iter()
+        .chunks_exact(orders[0].len())
         .filter(|round| round.iter().all(ArmRecord::eligible))
         .map(|round| round[0].round)
         .collect::<Vec<_>>();
-    let balanced = (0..ORDERS.len()).all(|order| {
+    let balanced = (0..orders.len()).all(|order| {
         eligible_rounds
             .iter()
-            .any(|round| (round - 1) % ORDERS.len() == order)
+            .any(|round| (round - 1) % orders.len() == order)
     });
     serde_json::json!({
         "schema_version": 1,
@@ -315,7 +344,8 @@ fn comparison_report(
         "all_orders_measured": balanced,
         "case": case.label,
         "cache_state": case.cache_state,
-        "requested_rounds": args.repeat,
+        "requested_rounds": args.rounds(),
+        "planned_orders": orders,
         "first_round": args.first_round,
         "probe_interval_ms": args.probe_interval_ms,
         "min_probe_samples": MIN_PROBE_SAMPLES,
@@ -361,7 +391,7 @@ async fn run_arm(
         let result = JobRecord {
             label: job.label,
             cwd: job.cwd,
-            argv: if arm == Arm::StaticJ2 {
+            argv: if arm.static_workers() {
                 job.j2
             } else {
                 job.preset
@@ -375,7 +405,7 @@ async fn run_arm(
             log,
         };
         let run = execute_job(result, stdout, stderr, limit, cancelled.clone(), start);
-        if arm == Arm::HostPresetOneSlot {
+        if arm.one_slot() {
             record.jobs.push(run.await);
         } else {
             active.spawn(run);
@@ -478,7 +508,7 @@ mod tests {
     fn six_rounds_balance_every_arm_order() {
         assert_eq!(ORDERS.into_iter().collect::<BTreeSet<_>>().len(), 6);
         for position in 0..3 {
-            for arm in ORDERS[0] {
+            for &arm in ORDERS[0] {
                 assert_eq!(
                     ORDERS.iter().filter(|order| order[position] == arm).count(),
                     2
@@ -488,11 +518,32 @@ mod tests {
     }
 
     #[test]
+    fn static_slot_orders_balance_positions_and_adjacent_pairs() {
+        let mut pairs = BTreeSet::new();
+        for order in STATIC_SLOT_ORDERS {
+            for pair in order.windows(2) {
+                assert!(pairs.insert((pair[0], pair[1])));
+            }
+        }
+        assert_eq!(pairs.len(), 12);
+        for position in 0..4 {
+            let arms: BTreeSet<_> = STATIC_SLOT_ORDERS
+                .iter()
+                .map(|order| order[position])
+                .collect();
+            assert_eq!(arms.len(), 4);
+        }
+        assert!(Arm::StaticJ2OneSlot.static_workers());
+        assert!(Arm::StaticJ2OneSlot.one_slot());
+    }
+
+    #[test]
     fn report_requires_forty_successful_probe_ticks_on_every_arm() {
         let args = CompareArgs {
             case: PathBuf::new(),
             out: PathBuf::new(),
-            repeat: 6.try_into().expect("nonzero repeat"),
+            repeat: None,
+            with_static_slot: false,
             first_round: 1.try_into().expect("nonzero first round"),
             probe_interval_ms: 500.try_into().expect("nonzero interval"),
             settle_secs: 40.try_into().expect("nonzero settle window"),
@@ -514,7 +565,7 @@ mod tests {
         };
         let mut records = Vec::new();
         for (round, order) in ORDERS.into_iter().enumerate() {
-            for (position, arm) in order.into_iter().enumerate() {
+            for (position, &arm) in order.iter().enumerate() {
                 let pressure = PreRunPressure {
                     settled_cleanly: true,
                     ..PreRunPressure::default()
