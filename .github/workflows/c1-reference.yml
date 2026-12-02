@@ -6,7 +6,7 @@ on:
       mode:
         description: Workload scale
         type: choice
-        default: smoke
+        default: reference
         options: [smoke, reference]
       round:
         description: Reference order to repeat (0 runs all six)
