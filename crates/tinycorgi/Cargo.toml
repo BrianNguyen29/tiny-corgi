@@ -1,0 +1,30 @@
+[package]
+name = "tinycorgi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Local-first resource-aware execution control plane CLI, daemon, shim, and MCP server"
+
+[[bin]]
+name = "tinycorgi"
+path = "src/main.rs"
+
+[dependencies]
+tinycorgi-protocol = { version = "0.1.0", path = "../tinycorgi-protocol" }
+tinycorgi-core = { version = "0.1.0", path = "../tinycorgi-core" }
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

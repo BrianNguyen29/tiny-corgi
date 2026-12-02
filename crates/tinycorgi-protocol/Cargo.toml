@@ -1,0 +1,16 @@
+[package]
+name = "tinycorgi-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure IPC wire contracts, configuration schemas, and diagnostic models for tinycorgi"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

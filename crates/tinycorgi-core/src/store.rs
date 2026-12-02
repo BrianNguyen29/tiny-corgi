@@ -1,0 +1,760 @@
+//! Persistent SQLite WAL store for run history and evidence diagnostics (`ADR-004`).
+//!
+//! Features:
+//! - WAL mode (`synchronous = NORMAL`, `busy_timeout = 3000`) for fast concurrent reads/writes.
+//! - Self-healing corruption recovery: corrupt or unreadable DBs are moved to `.corrupt.<ts>` and
+//!   recreated cleanly without blocking execution.
+//! - Bounded retention compaction: enforces at most [`DEFAULT_MAX_SAMPLES_PER_FINGERPRINT`] (`100`)
+//!   samples per fingerprint plus `log_retention_days` expiry.
+
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection, OptionalExtension, params};
+use thiserror::Error;
+use tinycorgi_protocol::{DiagnosisPayload, Fingerprint, OutcomeClass};
+
+use crate::estimator::HistoricalRunSample;
+
+/// Maximum persisted run history samples kept per command [`Fingerprint`].
+pub const DEFAULT_MAX_SAMPLES_PER_FINGERPRINT: usize = 100;
+
+/// Schema version stored inside `schema_meta`.
+const STORE_SCHEMA_VERSION: &str = "1";
+
+const SCHEMA_SQL: &str = r"
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS run_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    lease_id TEXT NOT NULL,
+    fingerprint_key TEXT NOT NULL,
+    repo_id TEXT NOT NULL,
+    runner TEXT NOT NULL,
+    subcommand TEXT NOT NULL,
+    normalized_target TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    allocated_workers INTEGER NOT NULL,
+    peak_mb INTEGER NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    outcome_class TEXT NOT NULL,
+    recorded_at_unix_s INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_run_history_fp_id
+    ON run_history (fingerprint_key, id DESC);
+CREATE INDEX IF NOT EXISTS idx_run_history_ts
+    ON run_history (recorded_at_unix_s);
+
+CREATE TABLE IF NOT EXISTS job_diagnostics (
+    job_id TEXT PRIMARY KEY,
+    fingerprint_key TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    outcome_class TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    recorded_at_unix_s INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_job_diagnostics_ts
+    ON job_diagnostics (recorded_at_unix_s DESC);
+";
+
+/// Errors returned by SQLite persistence operations.
+#[derive(Debug, Error)]
+pub enum StoreError {
+    /// Failed preparing data directory or file permissions.
+    #[error("store I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    /// SQLite engine error.
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    /// Corrupt database failed post-quarantine recreation or `quick_check`.
+    #[error("database integrity check failed: {0}")]
+    Corrupt(String),
+    /// JSON serialization/deserialization failed for [`DiagnosisPayload`].
+    #[error("diagnostics JSON codec error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// Summary of opening or recovering the SQLite history store.
+#[derive(Debug)]
+pub struct StoreOpenOutcome {
+    /// Live SQLite WAL store handle.
+    pub store: HistoryStore,
+    /// `true` if a corrupt existing DB file was quarantined to `.corrupt.<ts>` during open.
+    pub recovered_from_corrupt: bool,
+    /// Quarantine path when recovery occurred.
+    pub quarantined_path: Option<PathBuf>,
+}
+
+/// Parameters for persisting one finished workload run and its optional diagnosis.
+#[derive(Debug, Clone)]
+pub struct RecordedRun<'a> {
+    /// Unique lease identifier (`job_id`).
+    pub lease_id: &'a str,
+    /// Canonical workload fingerprint.
+    pub fingerprint: &'a Fingerprint,
+    /// Originating session identifier.
+    pub session_id: &'a str,
+    /// Worker count used when peak memory was measured.
+    pub allocated_workers: u32,
+    /// Peak RSS / commit MB observed (`0` if unavailable; only positive samples feed estimator).
+    pub peak_mb: u64,
+    /// Total duration in milliseconds.
+    pub duration_ms: u64,
+    /// Normalized diagnostic classification.
+    pub outcome_class: OutcomeClass,
+    /// Optional serialized diagnosis payload persisted for `tinycorgi explain`.
+    pub diagnosis: Option<&'a DiagnosisPayload>,
+    /// Unix timestamp in seconds when recorded.
+    pub recorded_at_unix_s: i64,
+}
+
+/// Summary returned after running retention and sample-cap compaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CompactionStats {
+    /// Rows pruned because per-fingerprint count exceeded the cap.
+    pub pruned_excess_samples: usize,
+    /// Run history rows pruned because age exceeded `retention_days`.
+    pub pruned_expired_runs: usize,
+    /// Diagnostics rows pruned because age exceeded `retention_days`.
+    pub pruned_expired_diagnostics: usize,
+}
+
+/// Persistent SQLite WAL history and diagnostics store.
+#[derive(Debug)]
+pub struct HistoryStore {
+    path: PathBuf,
+    conn: Connection,
+}
+
+impl HistoryStore {
+    /// Resolves the default user-scoped SQLite database path (`$TINYCORGI_DB` or state dir).
+    #[must_use]
+    pub fn default_db_path() -> PathBuf {
+        if let Ok(raw) = std::env::var("TINYCORGI_DB")
+            && !raw.trim().is_empty()
+        {
+            return PathBuf::from(raw);
+        }
+        #[cfg(windows)]
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA")
+            && !local_app_data.trim().is_empty()
+        {
+            return PathBuf::from(local_app_data)
+                .join("tinycorgi")
+                .join("state.db");
+        }
+        if let Ok(xdg_state) = std::env::var("XDG_STATE_HOME")
+            && !xdg_state.trim().is_empty()
+        {
+            return PathBuf::from(xdg_state).join("tinycorgi").join("state.db");
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return PathBuf::from(home).join(".tinycorgi").join("state.db");
+        }
+        std::env::temp_dir().join("tinycorgi-state.db")
+    }
+
+    /// Opens the SQLite WAL store at `path`, automatically quarantining corrupt files (`ADR-004`).
+    pub fn open_or_recover(path: &Path) -> Result<StoreOpenOutcome, StoreError> {
+        ensure_private_parent_dir(path)?;
+
+        match open_verified_connection(path) {
+            Ok(conn) => {
+                restrict_db_permissions(path);
+                Ok(StoreOpenOutcome {
+                    store: Self {
+                        path: path.to_path_buf(),
+                        conn,
+                    },
+                    recovered_from_corrupt: false,
+                    quarantined_path: None,
+                })
+            }
+            Err(first_err) if path.exists() && is_corruption_error(&first_err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %first_err,
+                    "SQLite history store corrupted or unreadable; quarantining and recreating clean DB"
+                );
+                let quarantined = quarantine_corrupt_db(path)?;
+                let conn = open_verified_connection(path)?;
+                restrict_db_permissions(path);
+                Ok(StoreOpenOutcome {
+                    store: Self {
+                        path: path.to_path_buf(),
+                        conn,
+                    },
+                    recovered_from_corrupt: true,
+                    quarantined_path: Some(quarantined),
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Returns the path backing this store.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Records a finished run (and optional diagnosis) in one WAL transaction.
+    pub fn record_run(&mut self, run: &RecordedRun<'_>) -> Result<(), StoreError> {
+        let fp_key = fingerprint_storage_key(run.fingerprint);
+        let workers = i64::from(run.allocated_workers.max(1));
+        let peak_mb = i64::try_from(run.peak_mb).unwrap_or(i64::MAX);
+        let duration_ms = i64::try_from(run.duration_ms).unwrap_or(i64::MAX);
+        let outcome = run.outcome_class.as_str();
+
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO run_history (
+                lease_id, fingerprint_key, repo_id, runner, subcommand, normalized_target,
+                session_id, allocated_workers, peak_mb, duration_ms, outcome_class,
+                recorded_at_unix_s
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                run.lease_id,
+                &fp_key,
+                &run.fingerprint.repo_id,
+                &run.fingerprint.runner,
+                &run.fingerprint.subcommand,
+                &run.fingerprint.normalized_target,
+                run.session_id,
+                workers,
+                peak_mb,
+                duration_ms,
+                outcome,
+                run.recorded_at_unix_s,
+            ],
+        )?;
+
+        if let Some(diag) = run.diagnosis {
+            let payload_json = serde_json::to_string(diag)?;
+            tx.execute(
+                "INSERT INTO job_diagnostics (
+                    job_id, fingerprint_key, session_id, outcome_class,
+                    payload_json, recorded_at_unix_s
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                ON CONFLICT(job_id) DO UPDATE SET
+                    outcome_class = excluded.outcome_class,
+                    payload_json = excluded.payload_json,
+                    recorded_at_unix_s = excluded.recorded_at_unix_s",
+                params![
+                    diag.job_id.as_str(),
+                    &fp_key,
+                    diag.session_id.as_str(),
+                    outcome,
+                    payload_json,
+                    run.recorded_at_unix_s,
+                ],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Loads the most recent successful positive-peak samples in oldest-to-newest order.
+    pub fn load_samples_for_fingerprint(
+        &self,
+        fingerprint: &Fingerprint,
+        limit: usize,
+    ) -> Result<Vec<HistoricalRunSample>, StoreError> {
+        let fp_key = fingerprint_storage_key(fingerprint);
+        let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+        let mut stmt = self.conn.prepare(
+            "SELECT allocated_workers, peak_mb FROM run_history
+             WHERE fingerprint_key = ?1 AND peak_mb > 0 AND outcome_class = ?3
+             ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![fp_key, limit_i64, OutcomeClass::Passed.as_str()],
+            |row| {
+                let workers = u32::try_from(row.get::<_, i64>(0)?.max(1)).unwrap_or(1);
+                let peak_mb = u64::try_from(row.get::<_, i64>(1)?.max(0)).unwrap_or(0);
+                Ok(HistoricalRunSample {
+                    allocated_workers: workers,
+                    peak_mb,
+                })
+            },
+        )?;
+
+        let mut rev = Vec::new();
+        for item in rows {
+            rev.push(item?);
+        }
+        rev.reverse();
+        Ok(rev)
+    }
+
+    /// Preloads recent successful positive-peak samples grouped by [`Fingerprint`].
+    pub fn load_all_recent_samples(
+        &self,
+        per_fp_cap: usize,
+    ) -> Result<HashMap<Fingerprint, VecDeque<HistoricalRunSample>>, StoreError> {
+        let cap = per_fp_cap.max(1);
+        let mut stmt = self.conn.prepare(
+            "SELECT repo_id, runner, subcommand, normalized_target, allocated_workers, peak_mb
+             FROM run_history
+             WHERE peak_mb > 0 AND outcome_class = ?1
+             ORDER BY id ASC",
+        )?;
+        let mut grouped: HashMap<Fingerprint, VecDeque<HistoricalRunSample>> = HashMap::new();
+        let rows = stmt.query_map([OutcomeClass::Passed.as_str()], |row| {
+            let fp = Fingerprint {
+                repo_id: row.get(0)?,
+                runner: row.get(1)?,
+                subcommand: row.get(2)?,
+                normalized_target: row.get(3)?,
+            };
+            let workers = u32::try_from(row.get::<_, i64>(4)?.max(1)).unwrap_or(1);
+            let peak_mb = u64::try_from(row.get::<_, i64>(5)?.max(0)).unwrap_or(0);
+            Ok((
+                fp,
+                HistoricalRunSample {
+                    allocated_workers: workers,
+                    peak_mb,
+                },
+            ))
+        })?;
+
+        for row in rows {
+            let (fp, sample) = row?;
+            let ring = grouped.entry(fp).or_default();
+            if ring.len() >= cap {
+                ring.pop_front();
+            }
+            ring.push_back(sample);
+        }
+        Ok(grouped)
+    }
+
+    /// Retrieves a stored diagnosis payload by job/lease identifier.
+    pub fn get_diagnosis(&self, job_id: &str) -> Result<Option<DiagnosisPayload>, StoreError> {
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT payload_json FROM job_diagnostics WHERE job_id = ?1",
+                params![job_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match json {
+            Some(raw) => Ok(Some(serde_json::from_str(&raw)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Returns the most recently persisted diagnosis payload, if any.
+    pub fn get_latest_diagnosis(&self) -> Result<Option<DiagnosisPayload>, StoreError> {
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT payload_json FROM job_diagnostics ORDER BY recorded_at_unix_s DESC, rowid DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match json {
+            Some(raw) => Ok(Some(serde_json::from_str(&raw)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Compacts history by age and per-fingerprint cap, prioritizing usable estimator samples.
+    pub fn compact(
+        &mut self,
+        max_samples_per_fingerprint: usize,
+        retention_days: u32,
+        now_unix_s: i64,
+    ) -> Result<CompactionStats, StoreError> {
+        let retention_secs = i64::from(retention_days).saturating_mul(86_400);
+        let cutoff = now_unix_s.saturating_sub(retention_secs);
+        let keep_cap = i64::try_from(max_samples_per_fingerprint.max(1)).unwrap_or(i64::MAX);
+
+        let tx = self.conn.transaction()?;
+        let pruned_expired_runs = tx.execute(
+            "DELETE FROM run_history WHERE recorded_at_unix_s < ?1",
+            params![cutoff],
+        )?;
+        let pruned_expired_diagnostics = tx.execute(
+            "DELETE FROM job_diagnostics WHERE recorded_at_unix_s < ?1",
+            params![cutoff],
+        )?;
+
+        let fingerprints: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT DISTINCT fingerprint_key FROM run_history")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut pruned_excess_samples = 0usize;
+        for fp_key in fingerprints {
+            let removed = tx.execute(
+                "DELETE FROM run_history
+                 WHERE fingerprint_key = ?1
+                   AND id NOT IN (
+                       SELECT id FROM run_history
+                       WHERE fingerprint_key = ?1
+                       ORDER BY (outcome_class = ?3 AND peak_mb > 0) DESC, id DESC
+                       LIMIT ?2
+                   )",
+                params![fp_key, keep_cap, OutcomeClass::Passed.as_str()],
+            )?;
+            pruned_excess_samples = pruned_excess_samples.saturating_add(removed);
+        }
+
+        tx.commit()?;
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+
+        Ok(CompactionStats {
+            pruned_excess_samples,
+            pruned_expired_runs,
+            pruned_expired_diagnostics,
+        })
+    }
+}
+
+/// Builds the canonical storage key for a command [`Fingerprint`].
+#[must_use]
+pub fn fingerprint_storage_key(fp: &Fingerprint) -> String {
+    format!(
+        "{}\x1f{}\x1f{}\x1f{}",
+        fp.repo_id, fp.runner, fp.subcommand, fp.normalized_target
+    )
+}
+
+fn is_corruption_error(err: &StoreError) -> bool {
+    match err {
+        StoreError::Corrupt(_) => true,
+        StoreError::Sqlite(sql_err) => !matches!(
+            sql_err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        ),
+        StoreError::Io(_) | StoreError::Json(_) => false,
+    }
+}
+
+fn open_verified_connection(path: &Path) -> Result<Connection, StoreError> {
+    let conn = Connection::open(path)?;
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 3000;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;",
+    )?;
+
+    let mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        let _: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+    }
+
+    let check: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+    if check != "ok" {
+        return Err(StoreError::Corrupt(check));
+    }
+
+    conn.execute_batch(SCHEMA_SQL)?;
+    conn.execute(
+        "INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('schema_version', ?1)",
+        params![STORE_SCHEMA_VERSION],
+    )?;
+    Ok(conn)
+}
+
+fn ensure_private_parent_dir(path: &Path) -> Result<(), StoreError> {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    fs::create_dir_all(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn restrict_db_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        if let Some(raw) = path.to_str() {
+            for suffix in ["-wal", "-shm"] {
+                let sidecar = PathBuf::from(format!("{raw}{suffix}"));
+                if sidecar.exists() {
+                    let _ = fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+fn quarantine_corrupt_db(path: &Path) -> Result<PathBuf, StoreError> {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("state.db");
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let mut target = parent.join(format!("{file_name}.corrupt.{ts}"));
+    for attempt in 1..=100u32 {
+        if !target.exists() {
+            break;
+        }
+        target = parent.join(format!("{file_name}.corrupt.{ts}.{attempt}"));
+    }
+
+    fs::rename(path, &target)?;
+
+    // Move or remove stale WAL/SHM sidecars so the freshly recreated DB starts clean.
+    if let Some(raw) = path.to_str() {
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = PathBuf::from(format!("{raw}{suffix}"));
+            if sidecar.exists() {
+                let target_sidecar = PathBuf::from(format!("{}{}", target.display(), suffix));
+                if fs::rename(&sidecar, &target_sidecar).is_err() {
+                    let _ = fs::remove_file(&sidecar);
+                }
+            }
+        }
+    }
+
+    Ok(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+    use tinycorgi_protocol::{
+        ExecutionSummary, LeaseId, RecommendedAction, RecommendedActionType, SessionId,
+    };
+
+    use super::*;
+
+    fn sample_fp(name: &str) -> Fingerprint {
+        Fingerprint {
+            repo_id: "repo_store".to_string(),
+            runner: "cargo".to_string(),
+            subcommand: "test".to_string(),
+            normalized_target: name.to_string(),
+        }
+    }
+
+    fn sample_diag(job_id: &str, fp: &Fingerprint) -> DiagnosisPayload {
+        DiagnosisPayload {
+            schema_version: 1,
+            job_id: LeaseId::try_new(job_id.to_string()).expect("lease id"),
+            session_id: SessionId::try_new("s_store").expect("session id"),
+            fingerprint: fp.clone(),
+            execution: ExecutionSummary {
+                command: vec!["cargo".to_string(), "test".to_string()],
+                cwd: "/tmp/repo".to_string(),
+                allocated_workers: 4,
+                explicit_workers: None,
+                reservation_mb: 1024,
+                duration_ms: 450,
+                exit_code: Some(0),
+                signal: None,
+            },
+            classification: OutcomeClass::Passed,
+            retried: false,
+            flaky_candidate: false,
+            evidence: Vec::new(),
+            recommended_action: RecommendedAction {
+                action_type: RecommendedActionType::None,
+                suggested_workers: None,
+                suggested_locks: Vec::new(),
+                message: String::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn store_corrupt_file_auto_recovers_without_blocking() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("sub/state.db");
+        fs::create_dir_all(db_path.parent().expect("parent")).expect("mkdir");
+        fs::write(&db_path, b"not-a-valid-sqlite-database-file-0000").expect("write garbage");
+        fs::write(format!("{}-wal", db_path.display()), b"garbage-wal").expect("write garbage wal");
+
+        let opened = HistoryStore::open_or_recover(&db_path).expect("self-healing open succeeds");
+        assert!(opened.recovered_from_corrupt);
+        let q = opened.quarantined_path.expect("quarantined path recorded");
+        assert!(q.exists(), "corrupt artifact must be preserved at {q:?}");
+        assert!(
+            db_path.exists(),
+            "clean replacement database must be created"
+        );
+
+        let mut store = opened.store;
+        let fp = sample_fp("all");
+        let diag = sample_diag("tc_recover_1", &fp);
+        store
+            .record_run(&RecordedRun {
+                lease_id: "tc_recover_1",
+                fingerprint: &fp,
+                session_id: "s_store",
+                allocated_workers: 4,
+                peak_mb: 880,
+                duration_ms: 450,
+                outcome_class: OutcomeClass::Passed,
+                diagnosis: Some(&diag),
+                recorded_at_unix_s: 1_700_000_000,
+            })
+            .expect("insert after recovery succeeds");
+
+        let loaded = store
+            .load_samples_for_fingerprint(&fp, 100)
+            .expect("query samples");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].peak_mb, 880);
+        let got_diag = store
+            .get_diagnosis("tc_recover_1")
+            .expect("query diag")
+            .expect("diag exists");
+        assert_eq!(got_diag.execution.duration_ms, 450);
+    }
+
+    #[test]
+    fn estimator_ignores_failed_history_after_reopen() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = tmp.path().join("history.db");
+        let fp = sample_fp("mixed-outcomes");
+        let mut store = HistoryStore::open_or_recover(&db)
+            .expect("open history")
+            .store;
+        for (id, peak_mb, outcome_class) in [
+            ("passed", 100, OutcomeClass::Passed),
+            ("failed", 2_000, OutcomeClass::OomKilledUnknown),
+        ] {
+            store
+                .record_run(&RecordedRun {
+                    lease_id: id,
+                    fingerprint: &fp,
+                    session_id: "history_test",
+                    allocated_workers: 1,
+                    peak_mb,
+                    duration_ms: 100,
+                    outcome_class,
+                    diagnosis: None,
+                    recorded_at_unix_s: 1_800_000_000,
+                })
+                .expect("record run");
+        }
+        drop(store);
+        let mut store = HistoryStore::open_or_recover(&db)
+            .expect("reopen history")
+            .store;
+        let samples = store
+            .load_samples_for_fingerprint(&fp, 100)
+            .expect("load history");
+        let preloaded = store.load_all_recent_samples(100).expect("preload history");
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].peak_mb, 100);
+        assert!(preloaded[&fp].iter().eq(samples.iter()));
+
+        let stats = store
+            .compact(1, 7, 1_800_000_000)
+            .expect("compact mixed outcomes");
+        assert_eq!(stats.pruned_excess_samples, 1);
+        assert_eq!(
+            store
+                .load_samples_for_fingerprint(&fp, 100)
+                .expect("compacted samples"),
+            samples
+        );
+    }
+
+    #[test]
+    fn store_compaction_respects_retention_and_100_sample_cap() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("state.db");
+        let mut store = HistoryStore::open_or_recover(&db_path)
+            .expect("open clean store")
+            .store;
+
+        let fp_hot = sample_fp("hot");
+        let fp_stale = sample_fp("stale");
+        let now = 1_800_000_000i64;
+        let old_ts = now - (15 * 86_400);
+
+        for i in 1..=135u64 {
+            store
+                .record_run(&RecordedRun {
+                    lease_id: &format!("tc_hot_{i}"),
+                    fingerprint: &fp_hot,
+                    session_id: "s_store",
+                    allocated_workers: 4,
+                    peak_mb: 100 + i,
+                    duration_ms: 100,
+                    outcome_class: OutcomeClass::Passed,
+                    diagnosis: None,
+                    recorded_at_unix_s: now - 60,
+                })
+                .expect("record hot sample");
+        }
+
+        for i in 1..=10u64 {
+            let id = format!("tc_old_{i}");
+            let diag = sample_diag(&id, &fp_stale);
+            store
+                .record_run(&RecordedRun {
+                    lease_id: &id,
+                    fingerprint: &fp_stale,
+                    session_id: "s_store",
+                    allocated_workers: 2,
+                    peak_mb: 500 + i,
+                    duration_ms: 50,
+                    outcome_class: OutcomeClass::Passed,
+                    diagnosis: Some(&diag),
+                    recorded_at_unix_s: old_ts,
+                })
+                .expect("record stale sample");
+        }
+
+        let summary = store
+            .compact(DEFAULT_MAX_SAMPLES_PER_FINGERPRINT, 14, now)
+            .expect("compact succeeds");
+        assert_eq!(summary.pruned_expired_runs, 10);
+        assert_eq!(summary.pruned_expired_diagnostics, 10);
+        assert_eq!(summary.pruned_excess_samples, 35);
+
+        let hot_samples = store
+            .load_samples_for_fingerprint(&fp_hot, 200)
+            .expect("load hot");
+        assert_eq!(hot_samples.len(), 100);
+        // Oldest kept sample must be 100 + 36 = 136, newest 235.
+        assert_eq!(hot_samples[0].peak_mb, 136);
+        assert_eq!(hot_samples[99].peak_mb, 235);
+
+        let stale_samples = store
+            .load_samples_for_fingerprint(&fp_stale, 200)
+            .expect("load stale");
+        assert!(stale_samples.is_empty());
+        assert!(
+            store
+                .get_diagnosis("tc_old_1")
+                .expect("get old diag")
+                .is_none()
+        );
+    }
+}

@@ -1,0 +1,74 @@
+//! `tinycorgi run -- <cmd>` — CLI wrapper delegating to [`crate::executor`].
+
+use std::path::PathBuf;
+
+use clap::{Args, ValueEnum};
+use tinycorgi_protocol::{IngressOrigin, Priority};
+
+use crate::executor::{ExecutionRequest, execute_managed_command};
+
+/// CLI priority selector mapped to [`tinycorgi_protocol::Priority`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum PriorityArg {
+    /// Interactive / fast developer test priority (`CPUWeight=100`).
+    Interactive,
+    /// Standard workload priority (`CPUWeight=50`).
+    #[default]
+    Normal,
+    /// Low-urgency background workload (`CPUWeight=20`).
+    Background,
+}
+
+impl From<PriorityArg> for Priority {
+    fn from(value: PriorityArg) -> Self {
+        match value {
+            PriorityArg::Interactive => Self::Interactive,
+            PriorityArg::Normal => Self::Normal,
+            PriorityArg::Background => Self::Background,
+        }
+    }
+}
+
+/// CLI flags for `tinycorgi run -- <command> [args...]`.
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// Scheduling priority class.
+    #[arg(long, value_enum, default_value_t = PriorityArg::Normal)]
+    pub priority: PriorityArg,
+    /// Exclusive lock key(s) required while executing (`host:...`, `repo:...`, `worktree:...`).
+    #[arg(long = "lock")]
+    pub locks: Vec<String>,
+    /// Disable automatic `tinycorgi daemon` startup if socket is absent.
+    #[arg(long)]
+    pub no_autostart: bool,
+    /// Override daemon IPC socket path.
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
+    /// Override host policy config path.
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+    /// Cap suggested workers (`1..=default_max_workers`); never overrides explicit runner flags (`INV-05`).
+    #[arg(long)]
+    pub max_workers: Option<u32>,
+    /// Target command and arguments (e.g. `tinycorgi run -- cargo test --workspace`).
+    #[arg(trailing_var_arg = true, required = true, allow_hyphen_values = true)]
+    pub command: Vec<String>,
+}
+
+/// Executes `args.command` under a daemon lease and OS containment, failing open on daemon outage.
+pub async fn execute(args: RunArgs) -> anyhow::Result<i32> {
+    let cwd = std::env::current_dir()?;
+    let req = ExecutionRequest {
+        program: PathBuf::from(&args.command[0]),
+        raw_args: args.command[1..].to_vec(),
+        cwd,
+        priority: Priority::from(args.priority),
+        locks: args.locks,
+        no_autostart: args.no_autostart,
+        socket: args.socket,
+        config: args.config,
+        max_workers: args.max_workers,
+        origin: IngressOrigin::CliRun,
+    };
+    execute_managed_command(req).await
+}

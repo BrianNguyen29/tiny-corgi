@@ -1,0 +1,186 @@
+//! Command normalization and fingerprint derivation shared across Git worktrees.
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::Path;
+use std::process::Command;
+
+use tinycorgi_protocol::Fingerprint;
+
+const WORKER_VALUE_FLAGS: &[&str] = &[
+    "-j",
+    "--jobs",
+    "--test-threads",
+    "-n",
+    "--numprocesses",
+    "--maxWorkers",
+    "-w",
+    "-parallel",
+    "--build-jobs",
+];
+
+const WORKER_PREFIX_FLAGS: &[&str] = &[
+    "--jobs=",
+    "--test-threads=",
+    "--numprocesses=",
+    "--maxWorkers=",
+    "--build-jobs=",
+];
+
+/// Resolves the canonical repository identifier using `git rev-parse --git-common-dir`.
+///
+/// Using `--git-common-dir` guarantees that all Git worktrees of the same repository share
+/// one `repo_id` and therefore share historical peak memory estimates (`ADMISSION_POLICY.md` §3.1).
+/// Falls back to hashing the canonical working directory when not inside a Git repository.
+#[must_use]
+pub fn resolve_repo_id(cwd: &Path) -> String {
+    let git_dir = Command::new("git")
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .current_dir(cwd)
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let canonical = git_dir.unwrap_or_else(|| {
+        std::fs::canonicalize(cwd)
+            .unwrap_or_else(|_| cwd.to_path_buf())
+            .to_string_lossy()
+            .into_owned()
+    });
+
+    format!("repo_{:016x}", stable_hash(&canonical))
+}
+
+/// Resolves the current Git tree hash if `cwd` is inside a Git worktree.
+#[must_use]
+pub fn resolve_git_tree_hash(cwd: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .args(["rev-parse", "HEAD^{tree}"])
+        .current_dir(cwd)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let hash = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    if hash.is_empty() { None } else { Some(hash) }
+}
+
+/// Builds a normalized [`Fingerprint`] stripping worker flags and collapsing leaf test file paths.
+#[must_use]
+pub fn build_fingerprint(
+    repo_id: &str,
+    runner: &str,
+    subcommand: &str,
+    raw_args: &[String],
+) -> Fingerprint {
+    let normalized_target = normalize_target_args(raw_args);
+    Fingerprint {
+        repo_id: repo_id.to_string(),
+        runner: runner.to_string(),
+        subcommand: subcommand.to_string(),
+        normalized_target,
+    }
+}
+
+/// Strips worker flags and groups leaf test file paths by parent directory (`tests/api/*`).
+#[must_use]
+pub fn normalize_target_args(raw_args: &[String]) -> String {
+    let mut tokens = Vec::new();
+    let mut skip_next = false;
+
+    for arg in raw_args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if WORKER_VALUE_FLAGS.contains(&arg.as_str()) {
+            skip_next = true;
+            continue;
+        }
+        if WORKER_PREFIX_FLAGS.iter().any(|p| arg.starts_with(p))
+            || is_short_attached_worker_flag(arg)
+        {
+            continue;
+        }
+        tokens.push(collapse_leaf_test_path(arg));
+    }
+
+    if tokens.is_empty() {
+        "default".to_string()
+    } else {
+        tokens.join(" ")
+    }
+}
+
+fn is_short_attached_worker_flag(arg: &str) -> bool {
+    (arg.starts_with("-j") && arg.len() > 2 && arg[2..].bytes().all(|b| b.is_ascii_digit()))
+        || (arg.starts_with("-n")
+            && arg.len() > 2
+            && (arg[2..].bytes().all(|b| b.is_ascii_digit()) || &arg[2..] == "auto"))
+}
+
+fn collapse_leaf_test_path(arg: &str) -> String {
+    if arg.starts_with('-') || !arg.contains('/') {
+        return arg.to_string();
+    }
+    let path = Path::new(arg);
+    let has_test_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext,
+                "py" | "rs" | "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "go"
+            )
+        });
+    if has_test_ext && let Some(parent) = path.parent() {
+        let parent_str = parent.to_string_lossy();
+        if !parent_str.is_empty() {
+            return format!("{parent_str}/*");
+        }
+    }
+    arg.to_string()
+}
+
+fn stable_hash(input: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    input.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_strips_worker_flags_and_groups_leaf_files() {
+        let args_a = vec![
+            "-n".to_string(),
+            "auto".to_string(),
+            "tests/api/test_users.py".to_string(),
+        ];
+        let args_b = vec!["-n4".to_string(), "tests/api/test_orders.py".to_string()];
+
+        let fp_a = build_fingerprint("repo_1", "pytest", "run", &args_a);
+        let fp_b = build_fingerprint("repo_1", "pytest", "run", &args_b);
+        assert_eq!(fp_a, fp_b);
+        assert_eq!(fp_a.normalized_target, "tests/api/*");
+    }
+
+    #[test]
+    fn normalize_preserves_package_selectors_and_workspace_flags() {
+        let args = vec![
+            "nextest".to_string(),
+            "run".to_string(),
+            "--workspace".to_string(),
+            "-j".to_string(),
+            "8".to_string(),
+            "--test-threads=4".to_string(),
+        ];
+        assert_eq!(normalize_target_args(&args), "nextest run --workspace");
+    }
+}

