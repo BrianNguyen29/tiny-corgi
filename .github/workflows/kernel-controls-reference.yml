@@ -43,6 +43,29 @@ jobs:
                       systemctl show "$unit" --property=Delegate --property=DelegateControllers >> "$out/delegation.log"
                       bash "$script/probe-kernel-io.sh" "$cli" "$out/io-weight-delegated"
                       TINYCORGI_IO_LATENCY_MS=10 bash "$script/probe-kernel-io.sh" "$cli" "$out/io-latency-delegated"
+                      qos=/sys/fs/cgroup/io.cost.qos
+                      if [[ -f "$qos" && -f "$out/io-weight-delegated/device.json" ]]; then
+                          device=$(jq -r .queue_device "$out/io-weight-delegated/device.json")
+                          if [[ "$device" =~ ^[0-9]+:[0-9]+$ ]]; then
+                              awk -v device="$device" '$1 == device' "$qos" > "$out/iocost-before.log"
+                              restore=0
+                              if ! grep -qw enable=1 "$out/iocost-before.log"; then
+                                  if printf '%s enable=1 ctrl=auto\n' "$device" | sudo tee "$qos" > "$out/iocost-write.log" 2>&1; then
+                                      restore=1
+                                  fi
+                              fi
+                              restore_iocost() {
+                                  if [[ "$restore" == 1 ]]; then
+                                      printf '%s enable=0\n' "$device" | sudo tee "$qos" > "$out/iocost-restore.log"
+                                  fi
+                              }
+                              trap restore_iocost EXIT
+                              awk -v device="$device" '$1 == device' "$qos" > "$out/iocost-enabled.log"
+                              if grep -qw enable=1 "$out/iocost-enabled.log"; then
+                                  bash "$script/probe-kernel-io.sh" "$cli" "$out/io-weight-iocost"
+                              fi
+                          fi
+                      fi
                   fi
               else
                   printf 'workflow process runs inside %s and cannot restart it\n' "$unit" > "$out/delegation.log"
