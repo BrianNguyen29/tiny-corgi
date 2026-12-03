@@ -481,7 +481,7 @@ struct MixedJobRecord {
     applied_limits: Option<ScopeLimits>,
     scope: WorkerCgroupStats,
     client_trace: Option<ClientJobTrace>,
-    /// Release-to-start time: the launcher slot wait on preset arms, the grant wait on the daemon.
+    /// Time from arm start to slot dispatch in a preset arm, or request-to-grant in the daemon arm.
     queue_wait_ms: Option<u64>,
     /// Client-measured workload execution on the daemon arm; spawn-to-exit on preset arms.
     exec_ms: Option<u64>,
@@ -1212,8 +1212,7 @@ async fn execute_job(
     limit: Duration,
     cancelled: &watch::Receiver<bool>,
 ) -> MixedJobRecord {
-    let release_ms = elapsed_ms(arm_start);
-    let mut record = new_job_record(&invocation, release_ms);
+    let mut record = new_job_record(&invocation, 0);
     if *cancelled.borrow() {
         record.termination = "interrupted";
         record.error = Some("comparison interrupted before launch".into());
@@ -1294,7 +1293,7 @@ async fn wait_for_job(
     tokio::pin!(deadline);
     let mut cancelled = cancelled.clone();
     let cancellation = async {
-        let _ = cancelled.changed().await;
+        let _ = cancelled.wait_for(|cancelled| *cancelled).await;
     };
     tokio::pin!(cancellation);
     let (termination, waited) = tokio::select! {
@@ -1535,7 +1534,8 @@ struct RoundComparison {
     round: usize,
     order_position: BTreeMap<&'static str, usize>,
     common_window_ms: u64,
-    window_probe_ticks: usize,
+    one_slot_window_probe_ticks: usize,
+    managed_window_probe_ticks: usize,
     one_slot_probe_p95_ms: f64,
     managed_probe_p95_ms: f64,
     probe_p95_ratio: f64,
@@ -1588,7 +1588,8 @@ fn paired_comparisons(records: &[MixedArmRecord]) -> Vec<RoundComparison> {
                 .map(|record| (record.arm.slug(), record.position))
                 .collect(),
             common_window_ms,
-            window_probe_ticks: slot_ticks.min(managed_ticks),
+            one_slot_window_probe_ticks: slot_ticks,
+            managed_window_probe_ticks: managed_ticks,
             one_slot_probe_p95_ms: slot_p95,
             managed_probe_p95_ms: managed_p95,
             probe_p95_ratio: managed_p95 / slot_p95,
@@ -2051,7 +2052,7 @@ fn comparison_report(
         "requested_rounds": ctx.args.repeat.map_or(ORDERS.len(), NonZeroUsize::get),
         "probe_interval_ms": ctx.args.probe_interval_ms,
         "min_probe_ticks": MIN_PROBE_TICKS,
-        "common_window_policy": "min(one_slot_makespan, daemon_makespan) per paired round; probe ticks truncated by index at the fixed cadence",
+        "common_window_policy": "min(one_slot_makespan, daemon_makespan) per paired round; include probes that completed inside the common window",
         "registered_ratio_limits": {
             "probe_p95": ctx.args.p95_ratio_limit,
             "makespan": ctx.args.makespan_ratio_limit,
@@ -2708,7 +2709,8 @@ mod tests {
         let comparison = &comparisons[0];
         assert_eq!(comparison.round, 1);
         assert_eq!(comparison.common_window_ms, 4_000);
-        assert_eq!(comparison.window_probe_ticks, 41);
+        assert_eq!(comparison.one_slot_window_probe_ticks, 41);
+        assert_eq!(comparison.managed_window_probe_ticks, 41);
         assert!((comparison.probe_p95_ratio - 0.5).abs() < 1e-9);
         assert!((comparison.makespan_ratio - 0.5).abs() < 1e-9);
     }
@@ -2732,7 +2734,7 @@ mod tests {
             RunnerKind::Cargo,
             Some(granted_limits(&expected)),
         );
-        assert!(cap_mismatches(std::iter::once(&job)).is_empty());
+        assert_eq!(cap_mismatches(std::iter::once(&job)), Vec::<String>::new());
         let mut grant = GrantRecord {
             lease_id: "lease-build_a".to_string(),
             session_id: "mixed_build_a".to_string(),
@@ -2748,7 +2750,10 @@ mod tests {
         assert!(errors.iter().any(|error| error.contains("degraded mode")));
         grant.workers = expected.workers;
         grant.degraded_mode = false;
-        assert!(grant_mismatches(std::slice::from_ref(&grant), std::iter::once(&job)).is_empty());
+        assert_eq!(
+            grant_mismatches(std::slice::from_ref(&grant), std::iter::once(&job)),
+            Vec::<String>::new()
+        );
         let missing = grant_mismatches(&[], std::iter::once(&job));
         assert!(missing[0].contains("missing from the scheduler trace"));
     }

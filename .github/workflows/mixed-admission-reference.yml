@@ -20,7 +20,8 @@ permissions:
 jobs:
   compare:
     runs-on: ubuntu-24.04
-    timeout-minutes: 110
+    # Allow a full set of per-job deadlines even when three jobs take turns in the one-slot arm.
+    timeout-minutes: 250
     env:
       TINYCORGI_SLICE: tinycorgi_mixed_reference.slice
       BENCH_MODE: ${{ inputs.mode }}
