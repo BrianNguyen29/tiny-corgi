@@ -135,7 +135,7 @@ jobs:
           rounds=4
           if [[ "$BENCH_MODE" == smoke ]]; then rounds=1; fi
           command=(./target/release/tinycorgi-bench compare-mixed-admission
-              --shared-slice "$SHARED_SLICE" --case "$base/case.json" --scratch-dir "$base/scratch"
+              --shared-slice "$SHARED_SLICE" --case "$base/case.json"
               --mode "$BENCH_MODE" --workers 4 --probe-interval-ms 400 --timeout-secs 360 --settle-secs 120)
           criteria=(--p95-ratio-limit 1.05 --makespan-ratio-limit 0.90)
           case "$BENCH_COMPARISON" in
@@ -150,9 +150,11 @@ jobs:
                       variants=(control micro-stagger)
                       if ((round % 2 == 0)); then variants=(micro-stagger control); fi
                       for variant in "${variants[@]}"; do
-                          "${command[@]}" --out "$out/r$round-$variant" --repeat 1 --first-round "$round" \
-                              --interactive-admission --interactive-probe-variant "$variant" \
-                              --dispatch-plan "$dispatch" --ordered-lead-ms 250
+                          scratch=$(mktemp -d "$base/stagger-r$round-$variant.XXXXXX")
+                          "${command[@]}" --out "$out/r$round-$variant" --scratch-dir "$scratch" \
+                              --repeat 1 --first-round "$round" --interactive-admission \
+                              --interactive-probe-variant "$variant" --dispatch-plan "$dispatch" --ordered-lead-ms 250
+                          rm -rf -- "$scratch"
                       done
                   done
                   python3 bench/tinycorgi-bench/scripts/summarize-interactive-stagger.py "$out" "$rounds" \
@@ -161,7 +163,7 @@ jobs:
                   ;;
               *) exit 64 ;;
           esac
-          "${command[@]}" --out "$RUNNER_TEMP/mixed" --repeat "$rounds" "${criteria[@]}"
+          "${command[@]}" --out "$RUNNER_TEMP/mixed" --scratch-dir "$base/scratch" --repeat "$rounds" "${criteria[@]}"
       - name: Stop the shared slice
         if: always() && env.SHARED_SLICE != ''
         run: systemctl --user stop "$TINYCORGI_SLICE"

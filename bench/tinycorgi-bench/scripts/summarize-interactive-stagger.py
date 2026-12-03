@@ -14,8 +14,12 @@ def arm_data(directory, round_number, variant):
         steps = [json.loads(line) for line in traces]
     except (OSError, ValueError) as error:
         raise ValueError(f'{variant}: unreadable report or trace: {error}') from error
+    if not steps or steps[-1].get('record') != 'end':
+        raise ValueError(f'{variant}: scheduler trace is incomplete')
     if not report['reference_contract_met'] or round_number not in report['eligible_rounds']:
         raise ValueError(f'{variant}: reference arms are incomplete')
+    if report['interactive_probe_variant'] != variant.replace('-', '_'):
+        raise ValueError(f'{variant}: unexpected policy recorded')
     if report['release_mismatches'] or report['errors']:
         raise ValueError(f'{variant}: inconsistent release or arm errors')
     arm = next(arm for arm in report['arms'] if arm['arm'] == 'managed_interactive_probe')
@@ -33,11 +37,17 @@ def arm_data(directory, round_number, variant):
     if not followers or any(timing['workload_started_ms'] is None for timing in arm['dispatch']['timings']):
         raise ValueError(f'{variant}: missing workload-start evidence')
     interactive = next(job for job in jobs.values() if job['priority'] == 'interactive')
+    waits = interactive['client_trace']['queue_reasons']
+    stagger_waited = any(reason.startswith('interactive probe micro-stagger') for reason in waits)
+    should_wait = variant == 'micro-stagger' and report['dispatch_plan'] == 'cargo_first'
+    if stagger_waited != should_wait:
+        raise ValueError(f'{variant}: expected micro-stagger wait={should_wait}, observed={stagger_waited}')
     return report['release_schedule_ms'], arm, {
         'first_granted': first,
         'grant_order': [jobs[lease]['label'] for _, lease in trace_grants],
         'grant_delta_ms': (trace_grants[1][0] - trace_grants[0][0]) / 1_000_000,
         'interactive_ms': interactive['finished_ms'] - interactive['release_ms'],
+        'stagger_waited': stagger_waited,
     }
 
 
