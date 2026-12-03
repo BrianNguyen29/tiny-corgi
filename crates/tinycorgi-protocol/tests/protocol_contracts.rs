@@ -55,6 +55,70 @@ fn rejection_from_older_daemon_omits_diagnosis_id() {
     );
 }
 
+#[test]
+fn retry_provenance_defaults_to_absent_for_older_clients() {
+    let legacy = serde_json::json!({
+        "type": "lease_request",
+        "fingerprint": {
+            "repo_id": "repo_9f8a1c2b",
+            "runner": "cargo",
+            "subcommand": "test",
+            "normalized_target": "workspace"
+        },
+        "session_id": "cli_1",
+        "worktree_path": "/home/dev/repo",
+        "git_tree_hash": null,
+        "raw_command": ["cargo", "test"],
+        "priority": "normal",
+        "explicit_workers": null,
+        "max_workers_cap": 4,
+        "memory_mb_hint": null,
+        "locks": [],
+        "origin": "cli_run",
+        "client_pid": 4321,
+        "client_start_time": 55_123
+    });
+    let decoded: ClientMsg =
+        serde_json::from_value(legacy.clone()).expect("older lease request decodes");
+    assert!(matches!(
+        decoded,
+        ClientMsg::LeaseRequest { retried: false, .. }
+    ));
+    assert_eq!(
+        serde_json::to_value(decoded).expect("encode lease request"),
+        legacy,
+        "an absent retry flag must not be re-emitted on the wire"
+    );
+
+    let legacy_reannounce = serde_json::json!({
+        "type": "reannounce",
+        "active_leases": [{
+            "lease_id": "tc_01J8Z9K4M2",
+            "fingerprint": {
+                "repo_id": "repo_9f8a1c2b",
+                "runner": "cargo",
+                "subcommand": "test",
+                "normalized_target": "workspace"
+            },
+            "session_id": "cli_1",
+            "reservation_mb": 2580,
+            "allocated_workers": 4,
+            "locks": [],
+            "handle": {"kind": "process_group", "pgid": 4242, "root_pid": 4242, "start_time_ticks": 99},
+            "started_at_unix_s": 1_763_480_112
+        }]
+    });
+    let decoded: ClientMsg =
+        serde_json::from_value(legacy_reannounce).expect("older reannounce decodes");
+    assert!(matches!(
+        decoded,
+        ClientMsg::Reannounce { ref active_leases }
+            if active_leases.len() == 1
+                && !active_leases[0].retried
+                && active_leases[0].deadline_sec.is_none()
+    ));
+}
+
 fn sample_fingerprint() -> Fingerprint {
     Fingerprint {
         repo_id: "repo_9f8a1c2b".to_string(),
@@ -92,6 +156,7 @@ fn sample_client_messages(
             origin: IngressOrigin::DirectShim,
             client_pid: 4321,
             client_start_time: 55_123,
+            retried: true,
         },
         ClientMsg::Attached {
             lease_id: lease_id.clone(),
@@ -134,6 +199,7 @@ fn sample_client_messages(
                 handle,
                 started_at_unix_s: 1_763_480_112,
                 deadline_sec: Some(600),
+                retried: true,
             }],
         },
         ClientMsg::QueryStatus {
@@ -227,6 +293,7 @@ fn sample_daemon_messages(
         },
         DaemonMsg::DiagnosisResult {
             diagnosis: Box::new(diagnosis),
+            retry_allowed: true,
         },
         DaemonMsg::StatusSnapshot(HostStatusSnapshot {
             mem_total_mb: 16384,
@@ -238,6 +305,31 @@ fn sample_daemon_messages(
             locks: Vec::new(),
         }),
     ]
+}
+
+#[test]
+fn diagnosis_from_older_daemon_does_not_authorize_retry() {
+    let lease_id = LeaseId::try_new("tc_legacy").expect("valid lease id");
+    let session_id = SessionId::try_new("old-session").expect("valid session id");
+    let fingerprint = sample_fingerprint();
+    let reply = sample_daemon_messages(&lease_id, &session_id, &fingerprint)
+        .into_iter()
+        .find(|reply| matches!(reply, DaemonMsg::DiagnosisResult { .. }))
+        .expect("diagnosis reply");
+    let mut legacy = serde_json::to_value(reply).expect("encode diagnosis");
+    legacy
+        .as_object_mut()
+        .expect("diagnosis object")
+        .remove("retry_allowed");
+    let decoded: DaemonMsg = serde_json::from_value(legacy.clone()).expect("decode older daemon");
+    assert!(matches!(
+        decoded,
+        DaemonMsg::DiagnosisResult {
+            retry_allowed: false,
+            ..
+        }
+    ));
+    assert_eq!(serde_json::to_value(decoded).expect("encode reply"), legacy);
 }
 
 #[test]

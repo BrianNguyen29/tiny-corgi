@@ -433,6 +433,7 @@ async fn send_dummy_lease_request(stream: &mut tokio::net::UnixStream, worktree:
             origin: IngressOrigin::CliRun,
             client_pid: std::process::id(),
             client_start_time: 0,
+            retried: false,
         },
     )
     .await
@@ -838,6 +839,7 @@ async fn request_fixture_lease(
             client_pid: std::process::id(),
             client_start_time: tinycorgi_core::platform::process_start_time(std::process::id())
                 .expect("fixture owns the lease"),
+            retried: false,
         },
     )
     .await

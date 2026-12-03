@@ -402,7 +402,7 @@ where
         origin,
         client_pid,
         client_start_time,
-        ..
+        retried,
     } = msg
     else {
         return Ok(false);
@@ -433,6 +433,7 @@ where
             locks,
             origin,
             client_identity: (client_start_time != 0).then_some((client_pid, client_start_time)),
+            retried,
             wait_tx,
         }))
         .await
@@ -560,6 +561,7 @@ struct EnqueuePayload {
     locks: Vec<LockKey>,
     origin: IngressOrigin,
     client_identity: Option<(u32, u64)>,
+    retried: bool,
     wait_tx: mpsc::Sender<DaemonMsg>,
 }
 
@@ -589,6 +591,7 @@ struct PendingMeta {
     git_tree_hash: Option<String>,
     raw_command: Vec<String>,
     explicit_workers: Option<u32>,
+    retried: bool,
     wait_tx: mpsc::Sender<DaemonMsg>,
     last_notice: Option<(Duration, u32, String)>,
 }
@@ -599,6 +602,7 @@ struct ActiveMeta {
     git_tree_hash: Option<String>,
     raw_command: Vec<String>,
     explicit_workers: Option<u32>,
+    retried: bool,
     memory_max_mb: Option<u64>,
     handle: Option<ContainmentHandle>,
     cancel_reason: Option<String>,
@@ -706,6 +710,7 @@ impl DaemonActor {
                 git_tree_hash: payload.git_tree_hash,
                 raw_command: payload.raw_command,
                 explicit_workers: payload.explicit_workers,
+                retried: payload.retried,
                 wait_tx: payload.wait_tx,
                 last_notice: None,
             },
@@ -815,6 +820,7 @@ impl DaemonActor {
                                     git_tree_hash: meta.git_tree_hash,
                                     raw_command: meta.raw_command,
                                     explicit_workers: meta.explicit_workers,
+                                    retried: meta.retried,
                                     memory_max_mb,
                                     handle: None,
                                     cancel_reason: None,
@@ -1181,12 +1187,14 @@ impl DaemonActor {
                             git_tree_hash: None,
                             raw_command: Vec::new(),
                             explicit_workers: None,
+                            retried: announced.retried,
                             memory_max_mb: None,
                             handle: Some(announced.handle.clone()),
                             cancel_reason: None,
                             shadow_grant: None,
                         });
                     meta.handle = Some(announced.handle.clone());
+                    meta.retried |= announced.retried;
                 }
                 Err(err) => {
                     rejection_reason = Some(format!("reannounce rejected: {err}"));
@@ -1265,7 +1273,7 @@ impl DaemonActor {
                 signal: None,
             },
             classification: OutcomeClass::Timeout,
-            retried: false,
+            retried: meta.retried,
             flaky_candidate: false,
             evidence: vec![Evidence::AdmissionWaitExpired {
                 queue_limit_sec: self.cfg.policy.agent_max_queue_wait_sec,
@@ -1342,10 +1350,18 @@ impl DaemonActor {
                     .and_then(|active| active.git_tree_hash.as_ref())
                     == Some(tree)
         });
+        let retry_candidate = diagnosis.classification
+            == OutcomeClass::OomKilledEnvironmentalPressure
+            && leased.is_some()
+            && !report.launch_failed
+            && meta
+                .as_ref()
+                .is_some_and(|active| active.cancel_reason.is_none());
         self.persist_diagnosis(PersistTask {
             diagnosis,
             recorded_at_unix_s: unix_timestamp_secs(),
             completion: PersistCompletion::Run {
+                retry_candidate,
                 peak_mb: report.peak_mb.unwrap_or(0),
                 verified_tree,
                 reply: report.reply,
@@ -1458,7 +1474,7 @@ impl DaemonActor {
                 signal: report.signal.clone(),
             },
             classification,
-            retried: false,
+            retried: meta.is_some_and(|meta| meta.retried),
             flaky_candidate: false,
             evidence,
             recommended_action,
@@ -1942,6 +1958,7 @@ struct PersistTask {
 
 enum PersistCompletion {
     Run {
+        retry_candidate: bool,
         peak_mb: u64,
         verified_tree: Option<String>,
         reply: oneshot::Sender<DaemonMsg>,
@@ -1956,9 +1973,14 @@ enum PersistCompletion {
 impl PersistTask {
     fn complete(self, persisted: bool) {
         match self.completion {
-            PersistCompletion::Run { reply, .. } => {
+            PersistCompletion::Run {
+                retry_candidate,
+                reply,
+                ..
+            } => {
                 let _ = reply.send(DaemonMsg::DiagnosisResult {
                     diagnosis: Box::new(self.diagnosis),
+                    retry_allowed: retry_candidate && persisted,
                 });
             }
             PersistCompletion::Admission {

@@ -298,6 +298,7 @@ impl ReplayCtx {
                     },
                     started_at_unix_s: 0,
                     deadline_sec: None,
+                    retried: false,
                 },
             ),
         }

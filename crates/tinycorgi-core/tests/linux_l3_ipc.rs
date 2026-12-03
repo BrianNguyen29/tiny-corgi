@@ -424,6 +424,7 @@ fn sample_lease_request() -> ClientMsg {
         origin: IngressOrigin::CliRun,
         client_pid: std::process::id(),
         client_start_time: 1,
+        retried: false,
     }
 }
 

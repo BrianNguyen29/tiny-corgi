@@ -809,6 +809,7 @@ fn daemon_scopes_raw_ipc_lock_keys_before_admission() {
         client_pid: std::process::id(),
         client_start_time: tinycorgi_core::platform::process_start_time(std::process::id())
             .unwrap_or(0),
+        retried: false,
     };
     status_runtime().block_on(async {
         let mut stream = tinycorgi_core::ipc::unix::connect_verified(&sock)

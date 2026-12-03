@@ -684,6 +684,7 @@ async fn windows_named_pipe_rejects_remote_and_enforces_dacl() {
             origin: IngressOrigin::CliRun,
             client_pid: std::process::id(),
             client_start_time: 0,
+            retried: false,
         },
     )
     .await

@@ -4,7 +4,9 @@
 //! OS-level containment spawning, daemon-crash reconnection + `Reannounce`, and
 //! `SIGINT`/`SIGTERM` signal forwarding to the contained process tree.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -27,9 +29,9 @@ use tinycorgi_core::platform::{
 };
 use tinycorgi_core::scheduler::ratchet_reservation_mb;
 use tinycorgi_protocol::{
-    ClampedProfileHints, ClientMsg, ContainmentHandle, DaemonMsg, DeadlineCpuWindow, Fingerprint,
-    HostConfig, IngressOrigin, LeaseId, LockKey, Priority, ReannouncedLease, SessionId,
-    UnavailablePolicy,
+    ClampedProfileHints, ClientMsg, ContainmentHandle, DaemonMsg, DeadlineCpuWindow,
+    DiagnosisPayload, Fingerprint, HostConfig, IngressOrigin, LeaseId, LockKey, Priority,
+    ReannouncedLease, SessionId, UnavailablePolicy,
 };
 use tokio::process::Command;
 use tokio::time::timeout;
@@ -37,7 +39,9 @@ use tokio::time::timeout;
 use crate::config::{load_host_config, resolve_socket_path};
 
 mod diagnostic_capture;
+mod retry;
 use diagnostic_capture::{CpuSample, DiagnosticCapture, DiagnosticTails};
+use retry::{RetryInputs, RetryPlan, plan_retry};
 
 const AUTOSTART_DEADLINE: Duration = Duration::from_secs(2);
 const AUTOSTART_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -132,6 +136,8 @@ struct ReannounceContext {
     socket_path: PathBuf,
     config_path: Option<PathBuf>,
     allow_autostart: bool,
+    retried: bool,
+    retry_deadline: Option<Instant>,
 }
 
 impl ReannounceContext {
@@ -146,6 +152,7 @@ impl ReannounceContext {
             handle: self.handle.clone(),
             started_at_unix_s: self.started_at_unix_s,
             deadline_sec: Some(self.deadline_sec),
+            retried: self.retried,
         }
     }
 }
@@ -279,6 +286,7 @@ async fn build_lease_meta(
         origin: req.origin,
         client_pid: std::process::id(),
         client_start_time: process_start_time(std::process::id()).unwrap_or(0),
+        retried: false,
     };
 
     Ok(PreparedLeaseMeta {
@@ -348,10 +356,18 @@ struct JobTrace {
 }
 
 impl JobTrace {
-    /// Returns a trace handle when `TINYCORGI_BENCH_JOB_TRACE` names a non-empty file.
-    fn from_env() -> Option<Self> {
-        let path = std::env::var_os(JOB_TRACE_ENV).filter(|value| !value.is_empty())?;
-        Some(Self::at_path(PathBuf::from(path)))
+    /// Returns the opt-in trace path when `TINYCORGI_BENCH_JOB_TRACE` names a non-empty file.
+    fn path_from_env() -> Option<PathBuf> {
+        std::env::var_os(JOB_TRACE_ENV)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    }
+
+    /// Names the retry attempt's sibling artifact so the first attempt keeps the configured path.
+    fn retry_path(path: &Path) -> PathBuf {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(".retry");
+        PathBuf::from(name)
     }
 
     fn at_path(path: PathBuf) -> Self {
@@ -445,24 +461,188 @@ impl JobTrace {
     }
 }
 
+/// Terminal state of one managed attempt.
+enum AttemptOutcome {
+    /// The daemon classified the finished workload, so an opt-in retry may still apply.
+    Classified(Box<ClassifiedAttempt>),
+    /// The attempt ended without a classification; the exit code is final.
+    Finished(i32),
+}
+
+/// Evidence about a finished attempt that the opt-in retry decision is made from.
+struct ClassifiedAttempt {
+    exit_code: i32,
+    granted: GrantedLease,
+    /// Instant the original request was sent; the daemon counts the lease deadline from its own
+    /// grant, so anchoring the budget here stays on the conservative side of the real deadline.
+    requested_at: Instant,
+    retry_diagnosis: Option<Box<DiagnosisPayload>>,
+}
+
+/// Opt-in retry request bound to the exit code the earlier attempt already earned.
+#[derive(Debug, Clone, Copy)]
+struct RetryRequest<'a> {
+    plan: &'a RetryPlan,
+    previous_exit: i32,
+}
+
+type SignalWait = Pin<Box<dyn Future<Output = ()> + Send>>;
+
 async fn run_managed(
-    mut stream: LocalIpcStream,
+    stream: LocalIpcStream,
     cfg: &HostConfig,
     req: &ExecutionRequest,
     socket_path: &Path,
     allow_autostart: bool,
 ) -> anyhow::Result<i32> {
-    let mut trace = JobTrace::from_env();
     let backend = current_backend();
     let inspected = inspect_command(&req.program, &req.raw_args);
     let lease_meta = build_lease_meta(cfg, req, &inspected, backend.as_ref()).await?;
-
     let caps = probe_adapter_capabilities(req, &inspected).await;
+    let trace_path = JobTrace::path_from_env();
+
+    let mut signals: SignalWait = Box::pin(wait_forward_signal());
+    let mut trace = trace_path.clone().map(JobTrace::at_path);
+    let first = match run_attempt(
+        stream,
+        cfg,
+        req,
+        &inspected,
+        caps,
+        &lease_meta,
+        backend.as_ref(),
+        socket_path,
+        allow_autostart,
+        &mut trace,
+        &mut signals,
+        None,
+    )
+    .await?
+    {
+        AttemptOutcome::Classified(attempt) => attempt,
+        AttemptOutcome::Finished(exit_code) => return Ok(exit_code),
+    };
+
+    let plan = first.retry_diagnosis.as_deref().and_then(|diagnosis| {
+        let deadline = first
+            .requested_at
+            .checked_add(Duration::from_secs(first.granted.deadline_sec))?;
+        plan_retry(
+            &cfg.policy.retry_on,
+            &inspected,
+            diagnosis,
+            RetryInputs {
+                requested_args: &req.raw_args,
+                caps,
+                granted_workers: first.granted.allocated_workers,
+                deadline,
+                now: Instant::now(),
+            },
+        )
+    });
+    let Some(plan) = plan else {
+        return Ok(first.exit_code);
+    };
+    eprintln!(
+        "[tinycorgi] environmental OOM pressure; retrying once with at most {} worker(s)",
+        plan.max_workers_cap
+    );
+
+    // Report completes its IPC connection. Negotiate a fresh lease on a new connection.
+    let connection = tokio::select! {
+        biased;
+        () = &mut signals => return Ok(first.exit_code),
+        connection = connect_local_verified(socket_path) => connection,
+    };
+    let Ok(stream) = connection else {
+        eprintln!("[tinycorgi] retry skipped: daemon unavailable");
+        return Ok(first.exit_code);
+    };
+    let mut retry_trace = trace_path.map(|path| JobTrace::at_path(JobTrace::retry_path(&path)));
+    let outcome = run_attempt(
+        stream,
+        cfg,
+        req,
+        &inspected,
+        caps,
+        &lease_meta,
+        backend.as_ref(),
+        socket_path,
+        allow_autostart,
+        &mut retry_trace,
+        &mut signals,
+        Some(RetryRequest {
+            plan: &plan,
+            previous_exit: first.exit_code,
+        }),
+    )
+    .await?;
+    Ok(match outcome {
+        AttemptOutcome::Classified(attempt) => attempt.exit_code,
+        AttemptOutcome::Finished(exit_code) => exit_code,
+    })
+}
+
+/// Builds this attempt's lease request; a retry keeps the original invocation, session, and locks.
+fn lease_request_for_attempt(base: &ClientMsg, plan: Option<&RetryPlan>) -> ClientMsg {
+    let mut request = base.clone();
+    let Some(plan) = plan else {
+        return request;
+    };
+    if let ClientMsg::LeaseRequest {
+        max_workers_cap,
+        deadline_sec,
+        retried,
+        ..
+    } = &mut request
+    {
+        *max_workers_cap = plan.max_workers_cap;
+        *deadline_sec = Some(plan.deadline_sec);
+        *retried = true;
+    }
+    request
+}
+
+/// Negotiates one lease, supervises its workload, and reports the outcome.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one attempt reuses the caller's prepared request, adapter capabilities, and telemetry"
+)]
+async fn run_attempt(
+    mut stream: LocalIpcStream,
+    cfg: &HostConfig,
+    req: &ExecutionRequest,
+    inspected: &InspectedCommand,
+    caps: AdapterCapabilities,
+    lease_meta: &PreparedLeaseMeta,
+    backend: &dyn PlatformBackend,
+    socket_path: &Path,
+    allow_autostart: bool,
+    trace: &mut Option<JobTrace>,
+    signals: &mut SignalWait,
+    retry: Option<RetryRequest<'_>>,
+) -> anyhow::Result<AttemptOutcome> {
+    let requested_at = Instant::now();
     if let Some(trace) = trace.as_mut() {
         trace.mark_request();
     }
-    let granted = match wait_for_lease_grant(&mut stream, &lease_meta.request_msg, &mut trace).await
-    {
+    let request = lease_request_for_attempt(&lease_meta.request_msg, retry.map(|r| r.plan));
+    let negotiation = wait_for_lease_grant(
+        &mut stream,
+        &request,
+        trace,
+        retry.map(|request| request.plan.queue_reserve),
+    );
+    let grant = if let Some(retry) = retry {
+        tokio::select! {
+            biased;
+            () = &mut *signals => return Ok(AttemptOutcome::Finished(retry.previous_exit)),
+            grant = negotiation => grant,
+        }
+    } else {
+        negotiation.await
+    };
+    let granted = match grant {
         Ok(LeaseNegotiation::Granted(granted)) => granted,
         Ok(LeaseNegotiation::Rejected {
             reason,
@@ -470,44 +650,127 @@ async fn run_managed(
             agent_hint,
             diagnosis_id,
         }) => {
-            return Ok(print_rejection(
+            let exit_code = print_rejection(
                 &reason,
                 &agent_hint,
                 diagnosis_id.as_ref(),
                 exit_code_suggestion,
-                trace,
+                trace.take(),
+            );
+            return Ok(AttemptOutcome::Finished(
+                retry.map_or(exit_code, |request| request.previous_exit),
             ));
         }
         Err(NegotiationError::Unavailable(err)) => {
-            // Unleased fail-open: no trace file is written so consumers see missing telemetry.
-            drop(stream);
-            tracing::debug!(%err, "daemon did not acknowledge the lease request");
-            return handle_daemon_unavailable(cfg, req).await;
+            let Some(request) = retry else {
+                // Unleased fail-open: no trace file is written so consumers see missing telemetry.
+                drop(stream);
+                tracing::debug!(%err, "daemon did not acknowledge the lease request");
+                return Ok(AttemptOutcome::Finished(
+                    handle_daemon_unavailable(cfg, req).await?,
+                ));
+            };
+            eprintln!("[tinycorgi] retry skipped: daemon unavailable ({err:#})");
+            return Ok(AttemptOutcome::Finished(request.previous_exit));
         }
         Err(NegotiationError::QueueDisconnected(err)) => {
-            eprintln!("[tinycorgi] lease queue disconnected: {err:#}; retry the command");
-            if let Some(trace) = trace {
-                trace.finish(75, &ContainmentStats::default());
-            }
-            return Ok(75);
+            let Some(request) = retry else {
+                eprintln!("[tinycorgi] lease queue disconnected: {err:#}; retry the command");
+                if let Some(trace) = trace.take() {
+                    trace.finish(75, &ContainmentStats::default());
+                }
+                return Ok(AttemptOutcome::Finished(75));
+            };
+            eprintln!("[tinycorgi] retry skipped: {err:#}");
+            return Ok(AttemptOutcome::Finished(request.previous_exit));
         }
     };
-    let mut invocation = match build_prepared_invocation(req, &inspected, &granted, caps) {
+
+    let invocation = match build_prepared_invocation(req, inspected, &granted, caps) {
         Ok(invocation) => invocation,
-        Err(error) => return Ok(fail_launch(&mut stream, &granted, &error, &mut trace).await),
+        Err(error) => {
+            let exit_code = fail_launch(&mut stream, &granted, &error, trace).await;
+            return Ok(AttemptOutcome::Finished(
+                retry.map_or(exit_code, |request| request.previous_exit),
+            ));
+        }
     };
+    run_granted_attempt(
+        stream,
+        cfg,
+        req,
+        inspected,
+        lease_meta,
+        backend,
+        socket_path,
+        allow_autostart,
+        trace,
+        signals,
+        retry,
+        granted,
+        invocation,
+        requested_at,
+    )
+    .await
+}
+
+/// Launches, supervises, and reports the workload of an already negotiated lease.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the granted attempt only forwards the caller's prepared request and telemetry"
+)]
+async fn run_granted_attempt(
+    mut stream: LocalIpcStream,
+    cfg: &HostConfig,
+    req: &ExecutionRequest,
+    inspected: &InspectedCommand,
+    lease_meta: &PreparedLeaseMeta,
+    backend: &dyn PlatformBackend,
+    socket_path: &Path,
+    allow_autostart: bool,
+    trace: &mut Option<JobTrace>,
+    signals: &mut SignalWait,
+    retry: Option<RetryRequest<'_>>,
+    granted: GrantedLease,
+    mut invocation: PreparedInvocation,
+    requested_at: Instant,
+) -> anyhow::Result<AttemptOutcome> {
     invocation.prepared.stdio = diagnostic_capture::stdio(cfg, inspected.runner);
+    if let Some(retry) = retry {
+        let cancelled = tokio::select! {
+            biased;
+            () = &mut *signals => true,
+            () = std::future::ready(()) => false,
+        };
+        if cancelled {
+            report_launch_failed(&mut stream, &granted.lease_id, requested_at, trace).await;
+            return Ok(AttemptOutcome::Finished(retry.previous_exit));
+        }
+        if !retry
+            .plan
+            .grant_fits_budget(granted.deadline_sec, Instant::now())
+        {
+            let error = anyhow::anyhow!(
+                "retry skipped: granted {}s lease exceeds the original deadline budget",
+                granted.deadline_sec
+            );
+            fail_launch(&mut stream, &granted, &error, trace).await;
+            return Ok(AttemptOutcome::Finished(retry.previous_exit));
+        }
+    }
 
     let started = Instant::now();
     let started_unix_s = unix_timestamp_secs();
-    let mut child = spawn_managed(
-        backend.as_ref(),
-        invocation,
-        &mut stream,
-        &mut trace,
-        started,
-    )
-    .await?;
+    let mut child = match spawn_managed(backend, invocation, &mut stream, trace, started).await {
+        Ok(child) => child,
+        Err(error) => {
+            let Some(request) = retry else {
+                return Err(error);
+            };
+            eprintln!("[tinycorgi] retry launch failed: {error:#}");
+            return Ok(AttemptOutcome::Finished(request.previous_exit));
+        }
+    };
     let capture = DiagnosticCapture::start(&mut child, cfg.policy.max_log_bytes_per_job);
     if let Some(trace) = trace.as_mut() {
         trace.mark_workload_started();
@@ -517,40 +780,52 @@ async fn run_managed(
 
     let mut reannounce_ctx = ReannounceContext {
         lease_id: granted.lease_id.clone(),
-        fingerprint: lease_meta.fingerprint,
-        session_id: lease_meta.session_id,
+        fingerprint: lease_meta.fingerprint.clone(),
+        session_id: lease_meta.session_id.clone(),
         reservation_mb: granted.reservation_mb,
         allocated_workers: granted.allocated_workers,
-        locks: lease_meta.locks,
+        locks: lease_meta.locks.clone(),
         handle,
         started,
         started_at_unix_s: started_unix_s,
         deadline_cpu: None,
-        clean_tree: lease_meta.clean_tree,
+        clean_tree: lease_meta.clean_tree.clone(),
         deadline_sec: granted.deadline_sec,
         socket_path: socket_path.to_path_buf(),
         config_path: req.config.clone(),
         allow_autostart,
+        retried: retry.is_some(),
+        retry_deadline: retry.map(|request| request.plan.budget_end),
     };
 
-    let ((summary, stats), cleanup_confirmed) = supervise_child(
+    let ((summary, stats), cleanup_confirmed, stopped) = supervise_child(
         &mut child,
         &mut active_stream,
-        backend.as_ref(),
+        backend,
         &mut reannounce_ctx,
         Duration::from_secs(cfg.policy.kill_grace_sec),
-        &mut trace,
+        trace,
+        signals,
     )
     .await?;
 
     let tails = capture.finish(cleanup_confirmed).await;
-    report_completed_job(active_stream, &reannounce_ctx, &summary, &stats, tails).await;
+    let retry_diagnosis =
+        report_completed_job(active_stream, &reannounce_ctx, &summary, &stats, tails).await;
 
     let exit_code = exit_code_from_summary(&summary);
-    if let Some(trace) = trace {
+    if let Some(trace) = trace.take() {
         trace.finish(exit_code, &stats);
     }
-    Ok(exit_code)
+    if stopped || retry.is_some() {
+        return Ok(AttemptOutcome::Finished(exit_code));
+    }
+    Ok(AttemptOutcome::Classified(Box::new(ClassifiedAttempt {
+        exit_code,
+        granted,
+        requested_at,
+        retry_diagnosis,
+    })))
 }
 
 struct PreparedInvocation {
@@ -667,7 +942,9 @@ async fn wait_for_lease_grant(
     stream: &mut LocalIpcStream,
     request: &ClientMsg,
     trace: &mut Option<JobTrace>,
+    queue_limit: Option<Duration>,
 ) -> Result<LeaseNegotiation, NegotiationError> {
+    let queue_deadline = queue_limit.map(|limit| Instant::now() + limit);
     let first_reply = timeout(DAEMON_RESPONSE_TIMEOUT, send_and_recv(stream, request))
         .await
         .context("timed out waiting for the first lease reply")
@@ -735,7 +1012,19 @@ async fn wait_for_lease_grant(
                 )));
             }
         }
-        reply = timeout(QUEUE_NOTICE_TIMEOUT, read_frame(stream))
+        let notice_wait = match queue_deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(NegotiationError::QueueDisconnected(anyhow::anyhow!(
+                        "retry queue window closed before a grant"
+                    )));
+                }
+                remaining.min(QUEUE_NOTICE_TIMEOUT)
+            }
+            None => QUEUE_NOTICE_TIMEOUT,
+        };
+        reply = timeout(notice_wait, read_frame(stream))
             .await
             .context("timed out waiting for a queue update")
             .and_then(|result| result.context("reading a queue update"))
@@ -750,18 +1039,30 @@ async fn supervise_child(
     ctx: &mut ReannounceContext,
     kill_grace: Duration,
     trace: &mut Option<JobTrace>,
-) -> anyhow::Result<((ExitStatusSummary, ContainmentStats), bool)> {
+    signals: &mut SignalWait,
+) -> anyhow::Result<((ExitStatusSummary, ContainmentStats), bool, bool)> {
     let stats_reader = child.stats_reader();
-    let exited = tokio::select! {
-        status = child.wait_for_exit() => Some(status),
-        () = wait_forward_signal() => None,
+    let retry_deadline = ctx.retry_deadline;
+    let (exited, grace) = tokio::select! {
+        status = child.wait_for_exit() => (Some(status), Duration::ZERO),
+        () = &mut *signals => (None, kill_grace),
         reason = watch_daemon(stream, ctx, stats_reader.as_ref()) => {
             if let Some(reason) = reason {
                 eprintln!("[tinycorgi] cancelling workload: {reason}");
             }
-            None
+            (None, kill_grace)
+        }
+        () = async {
+            match retry_deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                None => std::future::pending().await,
+            }
+        } => {
+            eprintln!("[tinycorgi] cancelling retry: original deadline exceeded");
+            (None, Duration::ZERO)
         }
     };
+    let stopped = exited.is_none();
     let (status, cleanup_confirmed) = if let Some(status) = exited {
         // Root exit time is recorded before cleanup so it excludes termination/grace work.
         if let Some(trace) = trace.as_mut() {
@@ -774,14 +1075,14 @@ async fn supervise_child(
         }
         (status, cleanup.is_ok())
     } else {
-        backend.terminate_handle(&ctx.handle, kill_grace).await?;
+        backend.terminate_handle(&ctx.handle, grace).await?;
         let status = child.wait_for_exit().await;
         if let Some(trace) = trace.as_mut() {
             trace.mark_workload_exited();
         }
         (status, true)
     };
-    Ok((child.finish(status?).await, cleanup_confirmed))
+    Ok((child.finish(status?).await, cleanup_confirmed, stopped))
 }
 
 async fn watch_daemon(
@@ -988,13 +1289,15 @@ async fn report_completed_job(
     summary: &ExitStatusSummary,
     stats: &ContainmentStats,
     tails: DiagnosticTails,
-) {
+) -> Option<Box<DiagnosisPayload>> {
     let duration_ms = u64::try_from(ctx.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let _ = timeout(
+    timeout(
         DAEMON_RESPONSE_TIMEOUT,
         report_completion(stream, ctx, duration_ms, summary, stats, tails),
     )
-    .await;
+    .await
+    .ok()
+    .flatten()
 }
 
 async fn report_completion(
@@ -1004,13 +1307,10 @@ async fn report_completion(
     summary: &ExitStatusSummary,
     stats: &ContainmentStats,
     tails: DiagnosticTails,
-) {
+) -> Option<Box<DiagnosisPayload>> {
     let mut stream = match stream {
         Some(stream) => stream,
-        None => match try_reconnect_and_reannounce(ctx).await {
-            Ok(Some(stream)) => stream,
-            _ => return,
-        },
+        None => try_reconnect_and_reannounce(ctx).await.ok()??,
     };
     let report = ClientMsg::Report {
         lease_id: ctx.lease_id.clone(),
@@ -1030,13 +1330,18 @@ async fn report_completion(
         stdout_tail: tails.stdout,
     };
 
-    if write_frame(&mut stream, &report).await.is_err() {
-        return;
+    write_frame(&mut stream, &report).await.ok()?;
+    let DaemonMsg::DiagnosisResult {
+        diagnosis,
+        retry_allowed,
+    } = read_frame(&mut stream).await.ok()?
+    else {
+        return None;
+    };
+    if diagnosis.job_id != ctx.lease_id {
+        return None;
     }
-    if let Ok(DaemonMsg::DiagnosisResult { diagnosis }) =
-        read_frame::<_, DaemonMsg>(&mut stream).await
-        && diagnosis.classification.should_emit_stderr_diagnosis()
-    {
+    if diagnosis.classification.should_emit_stderr_diagnosis() {
         eprintln!(
             "[tinycorgi] outcome={} job={} action={}",
             diagnosis.classification.as_str(),
@@ -1044,6 +1349,7 @@ async fn report_completion(
             diagnosis.recommended_action.message
         );
     }
+    retry_allowed.then_some(diagnosis)
 }
 
 async fn verified_completed_tree(clean_tree: Option<(PathBuf, String)>) -> Option<String> {

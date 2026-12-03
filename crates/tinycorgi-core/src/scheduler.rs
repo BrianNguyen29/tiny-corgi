@@ -1662,6 +1662,7 @@ mod tests {
             },
             started_at_unix_s: 1_700_000_000,
             deadline_sec: None,
+            retried: false,
         };
         restarted
             .reannounce_lease(

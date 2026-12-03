@@ -88,6 +88,9 @@ pub struct ReannouncedLease {
     /// Runtime limit originally granted by the daemon, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_sec: Option<u64>,
+    /// `true` when this lease is the opt-in retry of an earlier lease.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retried: bool,
 }
 
 /// Messages sent from client executors/CLI/MCP to `tinycorgi daemon`.
@@ -125,6 +128,9 @@ pub enum ClientMsg {
         client_pid: u32,
         /// Client start timestamp in ticks to guard against PID reuse.
         client_start_time: u64,
+        /// `true` when this request is the single opt-in retry of an earlier lease.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        retried: bool,
     },
     /// Step 2: Client confirms child is contained and spawned under `handle`.
     Attached {
@@ -260,6 +266,9 @@ pub enum DaemonMsg {
     DiagnosisResult {
         /// Full diagnosis payload.
         diagnosis: Box<DiagnosisPayload>,
+        /// A durable environmental OOM diagnosis for a released, uncancelled lease.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        retry_allowed: bool,
     },
     /// Snapshot returned in response to [`ClientMsg::QueryStatus`].
     StatusSnapshot(HostStatusSnapshot),
