@@ -35,10 +35,17 @@ jobs:
           bash "$script/capture-sched-ext.sh" "$cli" "$out/sched-ext-disabled" disabled -- "$cli" doctor --json
           if grep -qw io /sys/fs/cgroup/cgroup.controllers; then
               unit="user@$(id -u).service"
-              if sudo systemctl set-property --runtime "$unit" 'Delegate=cpu cpuset io memory pids' IOAccounting=yes > "$out/delegation.log" 2>&1; then
-                  systemctl show "$unit" --property=Delegate --property=DelegateControllers >> "$out/delegation.log"
-                  bash "$script/probe-kernel-io.sh" "$cli" "$out/io-weight-delegated"
-                  TINYCORGI_IO_LATENCY_MS=10 bash "$script/probe-kernel-io.sh" "$cli" "$out/io-latency-delegated"
+              if ! grep -Fq "/$unit/" /proc/self/cgroup; then
+                  dropin="/run/systemd/system/$unit.d"
+                  sudo mkdir -p "$dropin"
+                  printf '[Service]\nDelegate=cpu cpuset io memory pids\nIOAccounting=yes\n' | sudo tee "$dropin/90-tinycorgi-io-experiment.conf" > /dev/null
+                  if sudo systemctl daemon-reload > "$out/delegation.log" 2>&1 && sudo systemctl restart "$unit" >> "$out/delegation.log" 2>&1; then
+                      systemctl show "$unit" --property=Delegate --property=DelegateControllers >> "$out/delegation.log"
+                      bash "$script/probe-kernel-io.sh" "$cli" "$out/io-weight-delegated"
+                      TINYCORGI_IO_LATENCY_MS=10 bash "$script/probe-kernel-io.sh" "$cli" "$out/io-latency-delegated"
+                  fi
+              else
+                  printf 'workflow process runs inside %s and cannot restart it\n' "$unit" > "$out/delegation.log"
               fi
           fi
           {
