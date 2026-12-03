@@ -8,6 +8,10 @@ on:
         type: choice
         default: single
         options: [single, concurrent-linker]
+      treatment_high_mib:
+        description: Concurrent treatment MemoryHigh in MiB (0 means unlimited)
+        type: number
+        default: 0
 
 permissions:
   contents: read
@@ -46,6 +50,7 @@ jobs:
       - name: Measure four paired rounds
         env:
           CASE: ${{ matrix.case }}
+          TREATMENT_HIGH_MIB: ${{ inputs.treatment_high_mib }}
           TINYCORGI_SLICE: tinycorgi_w1_reference.slice
         shell: bash
         run: |
@@ -68,6 +73,10 @@ jobs:
               test "$(<"$scope/memory.max")" = "$((shared_max * 1024 * 1024))"
               test "$(<"$scope/memory.swap.max")" = 2147483648
               extra=(--shared-slice "$scope")
+          fi
+          if [[ "$TREATMENT_HIGH_MIB" != 0 ]]; then
+              test -n "${shared_max:-}"
+              extra+=(--treatment-high-mib "$TREATMENT_HIGH_MIB")
           fi
           ./target/release/tinycorgi-bench compare-memory-high \
               --label "w1-$CASE-$GITHUB_SHA" --w1-fixture "$fixture" --workers 4 \

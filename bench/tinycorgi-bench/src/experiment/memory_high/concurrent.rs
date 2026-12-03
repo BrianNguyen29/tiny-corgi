@@ -163,6 +163,8 @@ pub(super) async fn run(
             "host_logical_cores": host.logical_cores,
             "shared_slice": slice,
             "shared_limits": limits,
+            "control_memory_high_mib": args.memory_high_mib,
+            "treatment_memory_high_mib": args.treatment_high_mib,
             "configured_memory_max_mib": args.memory_max_mib,
             "configured_memory_swap_max_mib": args.memory_swap_max_mib,
             "requested_pairs": args.repeat,
@@ -191,11 +193,12 @@ async fn measure_rounds(
     let mut terminate = signal(SignalKind::terminate())?;
     let mut measurements = Measurements::default();
     'rounds: for round in 1..=args.repeat.get() {
-        let finite = Some(args.memory_high_mib.get());
+        let control = Some(args.memory_high_mib.get());
+        let treatment = args.treatment_high_mib.map(std::num::NonZeroU64::get);
         let order = if round % 2 == 1 {
-            [finite, None]
+            [control, treatment]
         } else {
-            [None, finite]
+            [treatment, control]
         };
         for (index, high) in order.into_iter().enumerate() {
             let pre_run = tokio::select! {

@@ -37,6 +37,9 @@ pub(crate) struct CompareMemoryHighArgs {
     /// Current finite `MemoryHigh`, in MiB.
     #[arg(long)]
     memory_high_mib: NonZeroU64,
+    /// Higher finite treatment threshold for two-job comparisons. Defaults to unlimited.
+    #[arg(long, requires = "shared_slice")]
+    treatment_high_mib: Option<NonZeroU64>,
     /// Shared hard limit, in MiB.
     #[arg(long)]
     memory_max_mib: NonZeroU64,
@@ -136,6 +139,11 @@ pub(crate) async fn run(args: &CompareMemoryHighArgs) -> anyhow::Result<()> {
     ensure!(
         args.memory_high_mib < args.memory_max_mib,
         "MemoryHigh must be below MemoryMax"
+    );
+    ensure!(
+        args.treatment_high_mib
+            .is_none_or(|high| args.memory_high_mib < high && high < args.memory_max_mib),
+        "treatment MemoryHigh must be above control MemoryHigh and below MemoryMax"
     );
     ensure!(
         args.memory_max_mib.get().max(args.memory_swap_max_mib) <= u64::MAX / (1024 * 1024),
