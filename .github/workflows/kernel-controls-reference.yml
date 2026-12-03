@@ -33,6 +33,14 @@ jobs:
           bash "$script/probe-kernel-io.sh" "$cli" "$out/io-weight"
           TINYCORGI_IO_LATENCY_MS=10 bash "$script/probe-kernel-io.sh" "$cli" "$out/io-latency"
           bash "$script/capture-sched-ext.sh" "$cli" "$out/sched-ext-disabled" disabled -- "$cli" doctor --json
+          if grep -qw io /sys/fs/cgroup/cgroup.controllers; then
+              unit="user@$(id -u).service"
+              if sudo systemctl set-property --runtime "$unit" 'Delegate=cpu cpuset io memory pids' IOAccounting=yes > "$out/delegation.log" 2>&1; then
+                  systemctl show "$unit" --property=Delegate --property=DelegateControllers >> "$out/delegation.log"
+                  bash "$script/probe-kernel-io.sh" "$cli" "$out/io-weight-delegated"
+                  TINYCORGI_IO_LATENCY_MS=10 bash "$script/probe-kernel-io.sh" "$cli" "$out/io-latency-delegated"
+              fi
+          fi
           {
               git rev-parse HEAD
               uname -r

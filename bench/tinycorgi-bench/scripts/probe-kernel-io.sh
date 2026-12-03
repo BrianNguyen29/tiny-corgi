@@ -14,11 +14,37 @@ fi
 "$cli" doctor --json > host.json
 controller=$(python3 - "$latency_ms" <<'PY'
 import json, sys
+from pathlib import Path
 info = json.load(open('host.json')).get('cgroup') or {}
 controls = info.get('latency_controls') or {}
 required = 'io_latency_exposed' if sys.argv[1] else 'io_weight_exposed'
 if controls.get(required) and controls.get('io_stat_readable'):
-    print(controls.get('workspace_block_device') or '')
+    logical = controls.get('workspace_block_device')
+    if logical:
+        target = Path('/sys/dev/block', logical).resolve()
+        visited = set()
+        while target not in visited:
+            visited.add(target)
+            slaves = list((target / 'slaves').glob('*'))
+            if len(slaves) > 1:
+                break
+            if slaves:
+                target = slaves[0].resolve()
+            elif (target / 'partition').exists():
+                target = target.parent
+            else:
+                try:
+                    device = (target / 'dev').read_text().strip()
+                except OSError:
+                    break
+                scheduler = target / 'queue' / 'scheduler'
+                cost = Path('/sys/fs/cgroup/io.cost.qos')
+                queue_scheduler = scheduler.read_text().strip() if scheduler.is_file() else None
+                cost_row = next((line for line in cost.read_text().splitlines() if line.startswith(device + ' ')), None) if cost.is_file() else None
+                Path('device.json').write_text(json.dumps(dict(workspace_device=logical, queue_device=device,
+                                                              queue_scheduler=queue_scheduler, io_cost_qos=cost_row)))
+                print(device)
+                break
 PY
 )
 if [[ -z "$controller" ]]; then
@@ -59,9 +85,9 @@ if role == 'sample':
         for scope in (probe, load):
             try:
                 root = Path(parent) / scope
-                stat = next((line for line in (root / 'io.stat').read_text().splitlines()
-                             if line.split()[0] == device), None)
-                fields = dict(stat=stat)
+                all_stats = (root / 'io.stat').read_text().splitlines()
+                stat = next((line for line in all_stats if line.split()[0] == device), None)
+                fields = dict(stat=stat, all_device_rows=all_stats)
                 for name in ('weight', 'latency'):
                     path = root / ('io.' + name)
                     if path.exists():
@@ -115,7 +141,7 @@ for pair in 1 2 3 4; do
         probe_properties=(-p IOWeight=100)
         if [[ "$policy" == treatment ]]; then
             if [[ -n "$latency_ms" ]]; then
-                probe_properties+=(-p "IODeviceLatencyTargetSec=$work/host.json ${latency_ms}ms")
+                probe_properties+=(-p "IODeviceLatencyTargetSec=/dev/block/$controller ${latency_ms}ms")
             else
                 probe_properties=(-p IOWeight=1000)
             fi
@@ -195,7 +221,8 @@ for pair in range(1, 5):
     if base and treatment and base['eligible'] and treatment['eligible']:
         pairs.append(dict(pair=pair, p95=treatment['p95_ns'] / base['p95_ns'],
                           makespan=treatment['makespan_ns'] / base['makespan_ns']))
-report = dict(status='MEASURED' if len(pairs) == 4 else 'INCOMPLETE', workspace_device=device,
+devices = json.loads(Path('device.json').read_text())
+report = dict(status='MEASURED' if len(pairs) == 4 else 'INCOMPLETE', **devices,
               control='latency' if latency_ms else 'weight', arms=list(arms.values()), pairs=pairs)
 Path('report.json').write_text(json.dumps(report, indent=2) + '\n')
 PY

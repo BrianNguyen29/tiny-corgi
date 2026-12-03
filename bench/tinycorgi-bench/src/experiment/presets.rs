@@ -228,6 +228,8 @@ struct ArmRecord {
     probe_scheduling_p95_ms: Option<f64>,
     probe_failed_ticks: Option<u32>,
     probe_ticks: Vec<ProbeTickRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    activity_phases: Option<Vec<ActivityPhase>>,
     min_available_mib: Option<u64>,
     peak_psi_memory_full_avg10: Option<f64>,
     pswpin_delta: Option<u64>,
@@ -260,6 +262,7 @@ impl ArmRecord {
             probe_scheduling_p95_ms: None,
             probe_failed_ticks: None,
             probe_ticks: Vec::new(),
+            activity_phases: None,
             min_available_mib: None,
             peak_psi_memory_full_avg10: None,
             pswpin_delta: None,
@@ -445,10 +448,91 @@ fn adaptive_slot_pairs(records: &[ArmRecord]) -> Vec<serde_json::Value> {
                 "baseline": baseline,
                 "full_batch_probe_p95_ratio": adaptive.probe_p95_ms.expect("eligible treatment has p95") / baseline_p95,
                 "makespan_ratio": adaptive.successful_makespan_ms.expect("eligible treatment has makespan") as f64 / baseline_makespan as f64,
+                "activity_phase_pairs": compare_activity_phases(adaptive, record),
             }));
         }
     }
     pairs
+}
+
+#[derive(Debug, Serialize)]
+struct ActivityPhase {
+    active_commands: usize,
+    duration_ms: u64,
+    probe_samples: usize,
+    probe_p95_ms: Option<f64>,
+}
+
+fn activity_phases(jobs: &[JobRecord], ticks: &[ProbeTickRecord]) -> Vec<ActivityPhase> {
+    let mut edges = jobs
+        .iter()
+        .filter_map(|job| job.start_ms.map(|start| [start, job.finished_ms]))
+        .flatten()
+        .collect::<Vec<_>>();
+    edges.sort_unstable();
+    edges.dedup();
+    let mut phases = std::collections::BTreeMap::<usize, (u64, Vec<ProbeTickRecord>)>::new();
+    for span in edges.windows(2) {
+        let (start, end) = (span[0], span[1]);
+        let active = jobs
+            .iter()
+            .filter(|job| job.start_ms.is_some_and(|time| time <= start) && job.finished_ms >= end)
+            .count();
+        let (duration, samples) = phases.entry(active).or_default();
+        *duration += end - start;
+        samples.extend(
+            ticks
+                .iter()
+                .filter(|tick| {
+                    tick.finished_ms.is_some_and(|finished| {
+                        finished > start
+                            && finished <= end
+                            && (finished - start) as f64 >= tick.total_ms.ceil()
+                    })
+                })
+                .cloned(),
+        );
+    }
+    phases
+        .into_iter()
+        .map(|(active_commands, (duration_ms, ticks))| {
+            let summary = summarize_probe_ticks(&ticks);
+            ActivityPhase {
+                active_commands,
+                duration_ms,
+                probe_samples: summary.samples,
+                probe_p95_ms: (summary.samples > 0).then_some(summary.p95_ms),
+            }
+        })
+        .collect()
+}
+
+fn compare_activity_phases(treatment: &ArmRecord, baseline: &ArmRecord) -> Vec<serde_json::Value> {
+    let (Some(treatment), Some(baseline)) = (&treatment.activity_phases, &baseline.activity_phases)
+    else {
+        return Vec::new();
+    };
+    treatment
+        .iter()
+        .filter_map(|test| {
+            let control = baseline
+                .iter()
+                .find(|base| base.active_commands == test.active_commands)?;
+            let p95_ratio =
+                control
+                    .probe_p95_ms
+                    .zip(test.probe_p95_ms)
+                    .and_then(|(base, treatment)| {
+                        (base > 0.0
+                            && test.probe_samples.min(control.probe_samples)
+                                >= MIN_PROBE_SAMPLES / 2)
+                            .then(|| treatment / base)
+                    });
+            Some(serde_json::json!({"active_commands": test.active_commands,
+            "duration_ms": [control.duration_ms, test.duration_ms],
+            "probe_samples": [control.probe_samples, test.probe_samples], "p95_ratio": p95_ratio}))
+        })
+        .collect()
 }
 
 async fn run_arm(
@@ -474,12 +558,13 @@ async fn run_arm(
         .collect::<Result<_, _>>()?;
     let stop = Arc::new(AtomicBool::new(false));
     let pressure = super::spawn_pressure_sampler(backend, Arc::clone(&stop)).await?;
-    let probe = probe_env.spawn_probe(
+    let start = Instant::now();
+    let probe = probe_env.spawn_probe_from(
         Duration::from_millis(args.probe_interval_ms.get()),
         Arc::clone(&stop),
+        args.adaptive_slots.then_some(start),
     );
     let limit = Duration::from_secs(args.timeout_secs.get());
-    let start = Instant::now();
     run_pending_jobs(
         record,
         jobs.iter().cloned().zip(logs),
@@ -495,6 +580,9 @@ async fn run_arm(
     }
     stop.store(true, Ordering::Relaxed);
     record.probe_ticks = probe.await?;
+    if args.adaptive_slots {
+        record.activity_phases = Some(activity_phases(&record.jobs, &record.probe_ticks));
+    }
     let probe = summarize_probe_ticks(&record.probe_ticks);
     let (available, _, psi_full) = pressure.await?;
     let post_swap = read_vmstat_swap();
@@ -754,6 +842,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn activity_phases_count_real_overlap_and_exclude_boundary_ticks() {
+        let job = |start, end| JobRecord {
+            label: String::new(),
+            cwd: PathBuf::new(),
+            argv: vec![],
+            release_ms: 0,
+            start_ms: Some(start),
+            finished_ms: end,
+            exit_code: Some(0),
+            signal: None,
+            error: None,
+            log: PathBuf::new(),
+        };
+        let tick = |end, duration| ProbeTickRecord {
+            total_ms: duration,
+            git_ms: duration,
+            io_ms: 0.0,
+            scheduling_ms: 0.0,
+            finished_ms: Some(end),
+            ok: true,
+        };
+        let phases = activity_phases(
+            &[job(0, 50), job(20, 60)],
+            &[tick(15, 3.0), tick(24, 10.0), tick(40, 5.0), tick(57, 2.0)],
+        );
+        let durations = phases
+            .iter()
+            .map(|phase| {
+                (
+                    phase.active_commands,
+                    phase.duration_ms,
+                    phase.probe_samples,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(durations, [(1, 30, 2), (2, 30, 1)]);
     }
 
     #[test]
