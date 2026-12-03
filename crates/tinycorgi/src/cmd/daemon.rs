@@ -4,7 +4,7 @@
 //! `std::process::Command::new`; user workloads are always spawned locally by client executors.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -398,6 +398,15 @@ where
         return Ok(false);
     };
 
+    // Older clients can send unqualified worktree locks. Resolve their path outside the actor.
+    let locks = if locks.is_empty() {
+        locks
+    } else {
+        let lock_repo = fingerprint.repo_id.clone();
+        let lock_path = PathBuf::from(&worktree_path);
+        tokio::task::spawn_blocking(move || normalize_lock_keys(&locks, &lock_repo, &lock_path))
+            .await?
+    };
     let (wait_tx, mut wait_rx) = mpsc::channel::<DaemonMsg>(8);
     cmd_tx
         .send(ActorCommand::EnqueueLease(EnqueuePayload {
@@ -630,12 +639,6 @@ impl DaemonActor {
             payload.explicit_workers.unwrap_or(capped_workers),
             self.cfg.host.unknown_job_mb,
         );
-        let locks = normalize_lock_keys(
-            &payload.locks,
-            &payload.fingerprint.repo_id,
-            Path::new(&payload.worktree_path),
-        );
-
         self.pending.insert(
             req_id,
             PendingMeta {
@@ -656,7 +659,7 @@ impl DaemonActor {
             explicit_workers: payload.explicit_workers,
             max_workers_cap: capped_workers,
             memory_model,
-            locks,
+            locks: payload.locks,
             origin: payload.origin,
             deadline_sec: self.runtime_limit(payload.deadline_sec),
             enqueued_at: now,

@@ -40,18 +40,25 @@ pub fn resolve_repo_id(cwd: &Path) -> String {
         .output()
         .ok()
         .filter(|out| out.status.success())
-        .and_then(|out| String::from_utf8(out.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .and_then(|out| {
+            let path = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
+            #[cfg(windows)]
+            let path = path.strip_suffix(b"\r").unwrap_or(path);
+            if path.is_empty() {
+                return None;
+            }
+            // Keep existing identifiers for UTF-8 paths and hash raw Git output otherwise.
+            Some(std::str::from_utf8(path).map_or_else(|_| stable_hash(path), stable_hash))
+        });
 
-    let canonical = git_dir.unwrap_or_else(|| {
-        std::fs::canonicalize(cwd)
-            .unwrap_or_else(|_| cwd.to_path_buf())
-            .to_string_lossy()
-            .into_owned()
+    let hash = git_dir.unwrap_or_else(|| {
+        let canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        canonical.to_str().map_or_else(
+            || stable_hash(canonical.as_os_str().as_encoded_bytes()),
+            stable_hash,
+        )
     });
-
-    format!("repo_{:016x}", stable_hash(&canonical))
+    format!("repo_{hash:016x}")
 }
 
 /// Resolves the current Git tree hash if `cwd` is inside a Git worktree.
@@ -146,7 +153,7 @@ fn collapse_leaf_test_path(arg: &str) -> String {
     arg.to_string()
 }
 
-pub(crate) fn stable_hash(input: &str) -> u64 {
+pub(crate) fn stable_hash<T: Hash + ?Sized>(input: &T) -> u64 {
     let mut hasher = DefaultHasher::new();
     input.hash(&mut hasher);
     hasher.finish()

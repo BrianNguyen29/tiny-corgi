@@ -14,6 +14,7 @@
 //! Expansion is idempotent: keys that already carry a scope-qualified identity are kept as-is, so
 //! a client that normalized its request before a daemon restart can reannounce the same keys.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use tinycorgi_protocol::LockKey;
@@ -51,7 +52,7 @@ pub fn worktree_identity(start_dir: &Path) -> String {
     let root = worktree_root(start_dir);
     format!(
         "{WORKTREE_TOKEN_PREFIX}{:016x}",
-        stable_hash(&root.to_string_lossy())
+        stable_hash(root.as_os_str().as_encoded_bytes())
     )
 }
 
@@ -59,7 +60,7 @@ pub fn worktree_identity(start_dir: &Path) -> String {
 ///
 /// `repo_id` must be the value returned by [`crate::fingerprint::resolve_repo_id`] for the same
 /// invocation, and `start_dir` the directory the command runs in. Keys that already carry a
-/// qualified `repo_<hex>`/`wt_<hex>` identity are returned unchanged.
+/// qualified `repo_<hex>`/`wt_<hex>` identity use lowercase hex and retain the resource name.
 #[must_use]
 pub fn normalize_lock_key(key: &LockKey, repo_id: &str, start_dir: &Path) -> LockKey {
     let mut identity: Option<String> = None;
@@ -70,14 +71,12 @@ pub fn normalize_lock_key(key: &LockKey, repo_id: &str, start_dir: &Path) -> Loc
 #[must_use]
 pub fn normalize_lock_keys(locks: &[LockKey], repo_id: &str, start_dir: &Path) -> Vec<LockKey> {
     let mut identity: Option<String> = None;
-    let mut normalized: Vec<LockKey> = Vec::with_capacity(locks.len());
-    for key in locks {
-        let expanded = normalize_lock_key_memoized(key, repo_id, start_dir, &mut identity);
-        if !normalized.contains(&expanded) {
-            normalized.push(expanded);
-        }
-    }
-    normalized
+    let mut seen = HashSet::with_capacity(locks.len());
+    locks
+        .iter()
+        .map(|key| normalize_lock_key_memoized(key, repo_id, start_dir, &mut identity))
+        .filter(|key| seen.insert(key.clone()))
+        .collect()
 }
 
 fn normalize_lock_key_memoized(
@@ -91,32 +90,34 @@ fn normalize_lock_key_memoized(
         return key.clone();
     }
     if let Some(name) = raw.strip_prefix("repo:") {
-        if is_qualified_name(name, REPO_TOKEN_PREFIX) {
-            return key.clone();
+        if let Some(key) = canonical_qualified("repo:", name, REPO_TOKEN_PREFIX) {
+            return key;
         }
         let canonical_id = if is_scope_identity(repo_id, REPO_TOKEN_PREFIX) {
-            std::borrow::Cow::Borrowed(repo_id)
+            repo_id.to_ascii_lowercase()
         } else {
-            std::borrow::Cow::Owned(format!("{REPO_TOKEN_PREFIX}{:016x}", stable_hash(repo_id)))
+            format!("{REPO_TOKEN_PREFIX}{:016x}", stable_hash(repo_id))
         };
         return scoped("repo:", &format!("{canonical_id}:{name}"));
     }
-    let (name, already_qualified) = raw.strip_prefix("worktree:").map_or((raw, false), |name| {
-        (name, is_qualified_name(name, WORKTREE_TOKEN_PREFIX))
-    });
-    if already_qualified {
-        return key.clone();
+    let name = raw.strip_prefix("worktree:").unwrap_or(raw);
+    if let Some(key) = canonical_qualified("worktree:", name, WORKTREE_TOKEN_PREFIX) {
+        return key;
     }
     // Resolve the worktree identity at most once per request; host and repo keys never touch it.
     let token = identity.get_or_insert_with(|| worktree_identity(start_dir));
     scoped("worktree:", &format!("{token}:{name}"))
 }
 
-fn is_qualified_name(name: &str, token_prefix: &str) -> bool {
-    let Some((token, rest)) = name.split_once(':') else {
-        return false;
-    };
-    !rest.is_empty() && is_scope_identity(token, token_prefix)
+fn canonical_qualified(scope: &str, name: &str, token_prefix: &str) -> Option<LockKey> {
+    let (token, resource) = name.split_once(':')?;
+    if !is_scope_identity(token, token_prefix) {
+        return None;
+    }
+    Some(scoped(
+        scope,
+        &format!("{}:{resource}", token.to_ascii_lowercase()),
+    ))
 }
 
 fn is_scope_identity(token: &str, token_prefix: &str) -> bool {
@@ -260,10 +261,58 @@ mod tests {
         let normalized = normalize_lock_keys(&locks, "repo_x", root);
         assert_eq!(normalized.len(), 3);
         assert_eq!(normalized[0], key("host:port:5432"));
-        assert_eq!(normalized[1], key("repo:repo_x:migrations"));
+        assert_eq!(
+            normalized[1],
+            key(&format!(
+                "repo:repo_{:016x}:migrations",
+                stable_hash("repo_x")
+            ))
+        );
         assert_eq!(
             normalized[2],
             key(&format!("worktree:{}:fixtures", worktree_identity(root)))
+        );
+    }
+
+    #[test]
+    fn qualified_identity_is_case_canonical_and_valid_for_untrusted_labels() {
+        let locks = [
+            key("repo:repo_0123456789ABCDEF:Migration"),
+            key("repo:Migration"),
+            key("worktree:wt_0123456789ABCDEF:Build"),
+            key("worktree:wt_0123456789abcdef:Build"),
+        ];
+        assert_eq!(
+            normalize_lock_keys(&locks, "repo_0123456789ABCDEF", Path::new(".")),
+            [
+                key("repo:repo_0123456789abcdef:Migration"),
+                key("worktree:wt_0123456789abcdef:Build"),
+            ]
+        );
+        let raw = normalize_lock_key(&key("repo:build"), "raw client label\n", Path::new("."));
+        assert_eq!(
+            normalize_lock_key(&raw, "raw client label\n", Path::new(".")),
+            raw
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_paths_have_distinct_worktree_and_repo_identities() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let first = tmp
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"fixture-\xff"));
+        let second = tmp
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"fixture-\xfe"));
+        std::fs::create_dir(&first).expect("first directory");
+        std::fs::create_dir(&second).expect("second directory");
+        assert_ne!(worktree_identity(&first), worktree_identity(&second));
+        assert_ne!(
+            crate::fingerprint::resolve_repo_id(&first),
+            crate::fingerprint::resolve_repo_id(&second)
         );
     }
 

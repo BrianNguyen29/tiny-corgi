@@ -232,7 +232,12 @@ locks = ["host:port:5432", "repo:migrations"]
         let RepoHintsLoad::Loaded { path, hints } = load else {
             panic!("expected hints, got {load:?}");
         };
-        assert_eq!(path, root.join(REPO_HINTS_FILE_NAME));
+        assert_eq!(
+            path,
+            root.canonicalize()
+                .expect("canonical repo")
+                .join(REPO_HINTS_FILE_NAME)
+        );
         assert_eq!(hints.profile.len(), 2);
     }
 
@@ -249,6 +254,20 @@ locks = ["host:port:5432", "repo:migrations"]
             matches!(load_repo_hints(&nested), RepoHintsLoad::NotFound),
             "a document above the repository root must never apply"
         );
+    }
+
+    #[test]
+    fn accepts_only_local_hints_outside_git() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        write_hints(tmp.path(), VALID_HINTS);
+        let nested = tmp.path().join("nested");
+        std::fs::create_dir(&nested).expect("nested dir");
+        assert!(matches!(load_repo_hints(&nested), RepoHintsLoad::NotFound));
+        write_hints(&nested, VALID_HINTS);
+        assert!(matches!(
+            load_repo_hints(&nested),
+            RepoHintsLoad::Loaded { .. }
+        ));
     }
 
     #[test]
