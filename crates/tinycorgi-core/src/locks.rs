@@ -296,7 +296,8 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    // APFS rejects invalid UTF-8 path components before the application can inspect them.
+    #[cfg(target_os = "linux")]
     #[test]
     fn non_utf8_paths_have_distinct_worktree_and_repo_identities() {
         use std::os::unix::ffi::OsStrExt;

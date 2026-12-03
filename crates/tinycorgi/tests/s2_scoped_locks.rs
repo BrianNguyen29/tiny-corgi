@@ -803,7 +803,7 @@ fn daemon_scopes_raw_ipc_lock_keys_before_admission() {
         explicit_workers: Some(1),
         max_workers_cap: 1,
         memory_mb_hint: None,
-        deadline_sec: None,
+        deadline_sec: Some(u64::MAX),
         locks: raw_locks,
         origin: tinycorgi_protocol::IngressOrigin::CliRun,
         client_pid: std::process::id(),
@@ -826,7 +826,15 @@ fn daemon_scopes_raw_ipc_lock_keys_before_admission() {
             .expect("lease reply within 10s")
             .expect("read lease reply");
             match reply {
-                DaemonMsg::Granted { .. } => break,
+                DaemonMsg::Granted { deadline_sec, .. } => {
+                    assert_eq!(
+                        deadline_sec,
+                        tinycorgi_protocol::HostConfig::default()
+                            .policy
+                            .default_deadline_sec
+                    );
+                    break;
+                }
                 DaemonMsg::Queued { .. } => {}
                 other => panic!("unexpected lease reply: {other:?}"),
             }
