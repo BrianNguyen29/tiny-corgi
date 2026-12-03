@@ -1660,13 +1660,14 @@ fn deadline_cpu_evidence(
     window: Option<tinycorgi_protocol::DeadlineCpuWindow>,
     meta: Option<&ActiveMeta>,
 ) -> Option<Evidence> {
-    let window = window?;
+    let mut window = window?;
     let handle = meta?.handle.as_ref()?;
+    // PSI accounting and userspace monotonic time can differ slightly on virtual machines.
+    // Preserve CPU usage when the PSI counter exceeds the tolerated clock difference.
+    let max_stall = window.elapsed_us.saturating_add(window.elapsed_us / 10);
+    window.stall_us = window.stall_us.filter(|stall| *stall <= max_stall);
     (matches!(handle, ContainmentHandle::SystemdScope { .. })
-        && (500_000..=10_000_000).contains(&window.elapsed_us)
-        && window
-            .stall_us
-            .is_none_or(|stall| stall <= window.elapsed_us))
+        && (500_000..=10_000_000).contains(&window.elapsed_us))
     .then_some(Evidence::DeadlineCpu { window })
 }
 

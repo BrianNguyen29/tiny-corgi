@@ -110,8 +110,7 @@ impl CpuSample {
         let stall_us = self
             .stall_us
             .zip(first.stall_us)
-            .and_then(|(last, first)| last.checked_sub(first))
-            .filter(|stall| *stall <= elapsed_us);
+            .and_then(|(last, first)| last.checked_sub(first));
         Some(DeadlineCpuWindow {
             elapsed_us,
             usage_us: self.usage_us.checked_sub(first.usage_us)?,
