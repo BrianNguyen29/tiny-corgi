@@ -1,53 +1,25 @@
-name: CI
+name: Native macOS retry reference
 
 on:
   push:
-  pull_request:
-  workflow_dispatch:
+    branches: [bench/macos-retry-fallback]
 
 permissions:
   contents: read
 
 jobs:
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt --no-self-update
-      - name: Start the Linux user systemd manager for L3 tests
-        if: runner.os == 'Linux'
+        with:
+          ref: d26630e281585f29e9cb5aa8e98617b48c52643e
+      - name: Verify checkout and runner
         run: |
-          sudo loginctl enable-linger "$(id -un)"
-          sudo systemctl start "user@$(id -u).service"
-          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
-          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
+          test "$(git rev-parse HEAD)" = d26630e281585f29e9cb5aa8e98617b48c52643e
+          sw_vers
+          uname -m
+      - run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt --no-self-update
       - run: cargo +stable fmt --all -- --check
       - run: cargo +stable clippy --locked --workspace --all-targets --all-features -- -D warnings
       - run: cargo +stable test --locked --workspace --no-fail-fast
-      - name: G1 scheduler property tests
-        if: runner.os == 'Linux'
-        env:
-          PROPTEST_CASES: '50000'
-        run: cargo +stable test --locked -p tinycorgi-core --test proptest_scheduler
-
-  msrv:
-    strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install 1.95.0 --profile minimal --no-self-update
-      - run: cargo +1.95.0 check --locked --workspace --all-targets
-
-  audit:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: cargo +stable install cargo-deny --locked
-      - run: cargo +stable deny check
-      - run: python3 scripts/audit_docs.py
