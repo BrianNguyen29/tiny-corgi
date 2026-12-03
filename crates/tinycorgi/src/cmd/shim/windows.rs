@@ -15,6 +15,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
     OPEN_EXISTING,
 };
+use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler};
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
 use super::DEPTH_ENV;
@@ -88,11 +89,34 @@ pub(super) fn locate_real_runner(name: &str, executable: &Path) -> anyhow::Resul
 
 /// Runs `program` with argv, streams, and exit status preserved.
 pub(super) fn run(program: &Path, args: &[OsString], cwd: &Path, depth: u8) -> i32 {
+    let _console_handler = ConsoleWaitHandler::install();
     if is_batch_file(program) {
         run_via_cmd(program, args, cwd, depth)
     } else {
         run_executable(program, args, cwd, depth)
     }
+}
+
+/// Keep the waiting shim alive so the runner determines the result of a console interrupt.
+struct ConsoleWaitHandler;
+
+impl ConsoleWaitHandler {
+    fn install() -> Option<Self> {
+        // SAFETY: the handler is a static function and uses no process state.
+        // Child processes receive their own console events independently.
+        (unsafe { SetConsoleCtrlHandler(Some(ignore_console_interrupt), 1) } != 0).then_some(Self)
+    }
+}
+
+impl Drop for ConsoleWaitHandler {
+    fn drop(&mut self) {
+        // SAFETY: this removes the same static handler registered in `install`.
+        unsafe { SetConsoleCtrlHandler(Some(ignore_console_interrupt), 0) };
+    }
+}
+
+extern "system" fn ignore_console_interrupt(event: u32) -> i32 {
+    i32::from(matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT))
 }
 
 fn run_executable(program: &Path, args: &[OsString], cwd: &Path, depth: u8) -> i32 {
