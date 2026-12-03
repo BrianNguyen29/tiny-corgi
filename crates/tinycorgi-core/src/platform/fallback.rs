@@ -217,7 +217,7 @@ pub(crate) async fn terminate_process_group_handle(
 ) -> Result<(), PlatformError> {
     #[cfg(unix)]
     {
-        if let Some(pgid) = signal_process_group(handle, grace).await? {
+        if let Some(pgid) = signal_process_group(handle, grace, false).await? {
             confirm_process_group_empty(pgid).await?;
         }
         Ok(())
@@ -236,6 +236,7 @@ pub(crate) async fn terminate_process_group_handle(
 async fn signal_process_group(
     handle: &ContainmentHandle,
     grace: Duration,
+    verify_after_denied_kill: bool,
 ) -> Result<Option<nix::unistd::Pid>, PlatformError> {
     use nix::errno::Errno;
     use nix::sys::signal::{Signal, killpg};
@@ -277,6 +278,9 @@ async fn signal_process_group(
         }
         match killpg(nix_pgid, signal) {
             Ok(()) | Err(Errno::ESRCH) => Ok(()),
+            // Darwin may deny a signal to a group containing only the unreaped root.
+            // Still require the caller to prove the group is empty after reaping it.
+            Err(Errno::EPERM) if verify_after_denied_kill && signal == Signal::SIGKILL => Ok(()),
             Err(err) => Err(PlatformError::TerminateFailed(format!(
                 "killpg {signal} failed for pgid {pgid}: {err}"
             ))),
@@ -311,7 +315,7 @@ pub(super) async fn terminate_process_group_child(
 ) -> Result<std::process::ExitStatus, PlatformError> {
     // Keep the root PID reserved through the final signal. The subsequent probe only
     // observes the group, so the root can be reaped without risking a signal to a reused PGID.
-    let remaining = signal_process_group(child.handle(), grace).await?;
+    let remaining = signal_process_group(child.handle(), grace, true).await?;
     if let Some(pgid) = remaining {
         let (status, ()) =
             tokio::try_join!(child.wait_for_exit(), confirm_process_group_empty(pgid))?;
