@@ -237,7 +237,7 @@ fn write_config(path: &Path, retry_on: &[&str]) {
         path,
         format!(
             "[host]\nmemory_reserve_mb = 256\nunknown_job_mb = 256\ndefault_max_workers = 8\n\
-             \n[policy]\ndefault_deadline_sec = 120\nretry_on = [{retry_list}]\n"
+             \n[policy]\ndefault_deadline_sec = 120\nkill_grace_sec = 1\nretry_on = [{retry_list}]\n"
         ),
     )
     .expect("write host config");

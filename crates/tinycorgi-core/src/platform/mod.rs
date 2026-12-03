@@ -242,6 +242,20 @@ impl ContainedChild {
         Ok(self.child.wait().await?)
     }
 
+    /// Stops the containment and reaps the root before returning its exit status.
+    pub async fn terminate_and_wait(
+        &mut self,
+        backend: &dyn PlatformBackend,
+        grace: Duration,
+    ) -> Result<ExitStatus, PlatformError> {
+        #[cfg(target_os = "macos")]
+        if matches!(self.handle, ContainmentHandle::ProcessGroup { .. }) {
+            return fallback::terminate_process_group_child(self, grace).await;
+        }
+        backend.terminate_handle(&self.handle, grace).await?;
+        self.wait_for_exit().await
+    }
+
     /// Finalizes telemetry after the root has exited and the backend has cleaned the containment.
     pub async fn finish(
         &mut self,

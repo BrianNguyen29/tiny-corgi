@@ -217,66 +217,10 @@ pub(crate) async fn terminate_process_group_handle(
 ) -> Result<(), PlatformError> {
     #[cfg(unix)]
     {
-        use nix::errno::Errno;
-        use nix::sys::signal::{Signal, killpg};
-        use nix::unistd::Pid as NixPid;
-
-        let (pgid, root_pid, expected_start_time) = match handle {
-            ContainmentHandle::ProcessGroup {
-                pgid,
-                root_pid,
-                start_time_ticks,
-            } => (*pgid, *root_pid, *start_time_ticks),
-            ContainmentHandle::SystemdScope {
-                root_pid,
-                start_time_ticks,
-                ..
-            } => (*root_pid, *root_pid, *start_time_ticks),
-            ContainmentHandle::Win32Job { .. } => {
-                return Err(PlatformError::TerminateFailed(
-                    "cannot terminate Win32Job handle on POSIX fallback backend".to_string(),
-                ));
-            }
-        };
-
-        if pgid <= 1 || pgid != root_pid {
-            return Err(PlatformError::TerminateFailed(format!(
-                "invalid workload process group {pgid}"
-            )));
+        if let Some(pgid) = signal_process_group(handle, grace).await? {
+            confirm_process_group_empty(pgid).await?;
         }
-        let pgid_i32 = i32::try_from(pgid)
-            .map_err(|_| PlatformError::TerminateFailed(format!("pgid {pgid} overflows i32")))?;
-        let nix_pgid = NixPid::from_raw(pgid_i32);
-        let signal_group = |signal| {
-            let current = read_process_start_time(root_pid);
-            if expected_start_time != 0 && current != 0 && current != expected_start_time {
-                return Err(PlatformError::HandleMismatch {
-                    expected: expected_start_time,
-                    actual: current,
-                });
-            }
-            match killpg(nix_pgid, signal) {
-                Ok(()) | Err(Errno::ESRCH) => Ok(()),
-                Err(err) => Err(PlatformError::TerminateFailed(format!(
-                    "killpg {signal} failed for pgid {pgid}: {err}"
-                ))),
-            }
-        };
-
-        if !grace.is_zero() {
-            signal_group(Signal::SIGTERM)?;
-            if wait_for_empty_process_group(nix_pgid, grace).await? {
-                return Ok(());
-            }
-        }
-        signal_group(Signal::SIGKILL)?;
-        if wait_for_empty_process_group(nix_pgid, Duration::from_secs(2)).await? {
-            Ok(())
-        } else {
-            Err(PlatformError::TerminateFailed(format!(
-                "process group {pgid} remains populated"
-            )))
-        }
+        Ok(())
     }
 
     #[cfg(not(unix))]
@@ -285,6 +229,95 @@ pub(crate) async fn terminate_process_group_handle(
         Err(PlatformError::TerminateFailed(
             "process group termination is only implemented on Unix".to_string(),
         ))
+    }
+}
+
+#[cfg(unix)]
+async fn signal_process_group(
+    handle: &ContainmentHandle,
+    grace: Duration,
+) -> Result<Option<nix::unistd::Pid>, PlatformError> {
+    use nix::errno::Errno;
+    use nix::sys::signal::{Signal, killpg};
+    use nix::unistd::Pid as NixPid;
+
+    let (pgid, root_pid, expected_start_time) = match handle {
+        ContainmentHandle::ProcessGroup {
+            pgid,
+            root_pid,
+            start_time_ticks,
+        } => (*pgid, *root_pid, *start_time_ticks),
+        ContainmentHandle::SystemdScope {
+            root_pid,
+            start_time_ticks,
+            ..
+        } => (*root_pid, *root_pid, *start_time_ticks),
+        ContainmentHandle::Win32Job { .. } => {
+            return Err(PlatformError::TerminateFailed(
+                "cannot terminate Win32Job handle on POSIX fallback backend".to_string(),
+            ));
+        }
+    };
+
+    if pgid <= 1 || pgid != root_pid {
+        return Err(PlatformError::TerminateFailed(format!(
+            "invalid workload process group {pgid}"
+        )));
+    }
+    let pgid_i32 = i32::try_from(pgid)
+        .map_err(|_| PlatformError::TerminateFailed(format!("pgid {pgid} overflows i32")))?;
+    let nix_pgid = NixPid::from_raw(pgid_i32);
+    let signal_group = |signal| {
+        let current = read_process_start_time(root_pid);
+        if expected_start_time != 0 && current != 0 && current != expected_start_time {
+            return Err(PlatformError::HandleMismatch {
+                expected: expected_start_time,
+                actual: current,
+            });
+        }
+        match killpg(nix_pgid, signal) {
+            Ok(()) | Err(Errno::ESRCH) => Ok(()),
+            Err(err) => Err(PlatformError::TerminateFailed(format!(
+                "killpg {signal} failed for pgid {pgid}: {err}"
+            ))),
+        }
+    };
+
+    if !grace.is_zero() {
+        signal_group(Signal::SIGTERM)?;
+        if wait_for_empty_process_group(nix_pgid, grace).await? {
+            return Ok(None);
+        }
+    }
+    signal_group(Signal::SIGKILL)?;
+    Ok(Some(nix_pgid))
+}
+
+#[cfg(unix)]
+async fn confirm_process_group_empty(pgid: nix::unistd::Pid) -> Result<(), PlatformError> {
+    if wait_for_empty_process_group(pgid, Duration::from_secs(2)).await? {
+        Ok(())
+    } else {
+        Err(PlatformError::TerminateFailed(format!(
+            "process group {pgid} remains populated"
+        )))
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) async fn terminate_process_group_child(
+    child: &mut ContainedChild,
+    grace: Duration,
+) -> Result<std::process::ExitStatus, PlatformError> {
+    // Keep the root PID reserved through the final signal. The subsequent probe only
+    // observes the group, so the root can be reaped without risking a signal to a reused PGID.
+    let remaining = signal_process_group(child.handle(), grace).await?;
+    if let Some(pgid) = remaining {
+        let (status, ()) =
+            tokio::try_join!(child.wait_for_exit(), confirm_process_group_empty(pgid))?;
+        Ok(status)
+    } else {
+        child.wait_for_exit().await
     }
 }
 
