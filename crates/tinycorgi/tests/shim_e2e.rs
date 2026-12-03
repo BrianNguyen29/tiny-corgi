@@ -101,4 +101,30 @@ fn shim_blocks_cwd_hijacking_and_recursive_depth() {
         .expect("bounded shim");
     assert_eq!(recursion.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&recursion.stderr).contains("recursion limit"));
+    let invalid = command()
+        .arg("--version")
+        .env("TINYCORGI_SHIM_DEPTH", "300")
+        .output()
+        .expect("invalid recursion depth");
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid shim recursion depth"));
+}
+
+#[test]
+fn shim_install_preserves_existing_files() {
+    let sandbox = tempfile::TempDir::new().expect("sandbox");
+    let occupied = sandbox.path().join("cargo");
+    fs::write(&occupied, "existing executable").expect("create existing file");
+    let output = Command::new(env!("CARGO_BIN_EXE_tinycorgi"))
+        .args(["shim", "install", "--dir"])
+        .arg(sandbox.path())
+        .output()
+        .expect("run install");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("already exists"));
+    assert_eq!(
+        fs::read_to_string(&occupied).expect("preserved file"),
+        "existing executable"
+    );
+    assert!(!sandbox.path().join("pytest").exists());
 }

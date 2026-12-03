@@ -74,10 +74,13 @@ pub(crate) fn invocation() -> Option<(String, Vec<OsString>)> {
 }
 
 pub(crate) fn dispatch(name: &str, args: Vec<OsString>) -> anyhow::Result<i32> {
-    let depth = std::env::var(DEPTH_ENV)
-        .ok()
-        .and_then(|value| value.parse::<u8>().ok())
-        .unwrap_or(0);
+    let depth = match std::env::var(DEPTH_ENV) {
+        Ok(value) => value
+            .parse::<u8>()
+            .context("invalid shim recursion depth")?,
+        Err(std::env::VarError::NotPresent) => 0,
+        Err(error) => return Err(error).context("invalid shim recursion depth"),
+    };
     ensure!(depth < 4, "shim recursion limit reached for {name}");
     let program = locate_real_runner(name, &std::env::current_exe()?)?;
     let cwd = std::env::current_dir()?;
