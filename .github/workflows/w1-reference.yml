@@ -7,7 +7,7 @@ on:
         description: Workloads to measure
         type: choice
         default: single
-        options: [single, concurrent-linker, three-way-linker, offset-linker, real-cargo-linker]
+        options: [single, concurrent-linker, three-way-linker, offset-linker, real-cargo-linker, live-linker]
       treatment_high_mib:
         description: Concurrent treatment MemoryHigh in MiB (0 means unlimited)
         type: number
@@ -16,6 +16,11 @@ on:
         description: Second job delay selected from held-out phase profiling (offset-linker only)
         type: number
         default: 0
+      live_treatment:
+        description: Live memory treatment (live-linker only)
+        type: choice
+        default: soft-limit
+        options: [soft-limit, reclaim, freeze]
 
 permissions:
   contents: read
@@ -57,6 +62,7 @@ jobs:
           CASE: ${{ matrix.case }}
           TREATMENT_HIGH_MIB: ${{ inputs.treatment_high_mib }}
           SECOND_JOB_OFFSET_MS: ${{ inputs.second_job_offset_ms }}
+          LIVE_TREATMENT: ${{ inputs.live_treatment }}
           TINYCORGI_SLICE: tinycorgi_w1_reference.slice
         shell: bash
         run: |
@@ -93,6 +99,10 @@ jobs:
                   test "$TREATMENT_HIGH_MIB" = 0
                   control_high=3900
                   extra+=(--compare-offset-ms "$SECOND_JOB_OFFSET_MS") ;;
+              live-linker)
+                  test "$TREATMENT_HIGH_MIB" = 0
+                  control_high=3900
+                  extra+=(--live-controller "$LIVE_TREATMENT") ;;
           esac
           if [[ "$COMPARISON" == real-cargo-linker ]]; then
               cargo +1.100.0 fetch --locked

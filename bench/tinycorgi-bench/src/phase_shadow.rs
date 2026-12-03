@@ -39,6 +39,8 @@ struct Report {
     args: Vec<String>,
     workers: Option<u32>,
     fixture_parameters: Option<Value>,
+    #[serde(default)]
+    shared_slice_smoke: bool,
     configured_memory_max_mib: u64,
     configured_memory_swap_max_mib: u64,
     shared_limits: Value,
@@ -71,6 +73,7 @@ struct Trace {
 #[derive(Deserialize)]
 struct Sample {
     elapsed_ms: u64,
+    shared: Option<Charge>,
     jobs: [Option<Charge>; 2],
 }
 
@@ -127,7 +130,12 @@ impl Profile {
     }
 }
 
-fn profiles(report: &Report, high_mib: u64) -> (Vec<[Profile; 2]>, usize) {
+struct PhasePair {
+    jobs: [Profile; 2],
+    observed_parent_peak: Option<SampledPeak>,
+}
+
+fn profiles(report: &Report, high_mib: u64) -> (Vec<PhasePair>, usize) {
     let candidates = report.arms.iter().filter(|arm| {
         arm.configured_high_mib == Some(high_mib) && arm.second_job_offset_ms.unwrap_or(0) == 0
     });
@@ -144,10 +152,29 @@ fn profiles(report: &Report, high_mib: u64) -> (Vec<[Profile; 2]>, usize) {
                     return None;
                 };
                 let trace = arm.phase_trace.as_ref()?;
-                Some([
-                    Profile::from_trace(first, trace, 0)?,
-                    Profile::from_trace(second, trace, 1)?,
-                ])
+                let observed_parent_peak = trace
+                    .samples
+                    .iter()
+                    .filter_map(|sample| {
+                        let elapsed_ms = sample
+                            .elapsed_ms
+                            .checked_sub(first.started_ms.min(second.started_ms))?;
+                        if sample.elapsed_ms > first.exited_ms.max(second.exited_ms) {
+                            return None;
+                        }
+                        Some(SampledPeak {
+                            elapsed_ms,
+                            charge_mib: sample.shared.as_ref()?.current_mib?,
+                        })
+                    })
+                    .max_by_key(SampledPeak::rank);
+                Some(PhasePair {
+                    jobs: [
+                        Profile::from_trace(first, trace, 0)?,
+                        Profile::from_trace(second, trace, 1)?,
+                    ],
+                    observed_parent_peak,
+                })
             })();
             skipped += usize::from(result.is_none());
             result
@@ -156,7 +183,19 @@ fn profiles(report: &Report, high_mib: u64) -> (Vec<[Profile; 2]>, usize) {
     (profiles, skipped)
 }
 
-fn aggregate_peak([first, second]: &[Profile; 2], offset_ms: u64) -> u64 {
+#[derive(Clone, Copy, Default, Debug, Serialize)]
+struct SampledPeak {
+    charge_mib: u64,
+    elapsed_ms: u64,
+}
+
+impl SampledPeak {
+    fn rank(&self) -> (u64, std::cmp::Reverse<u64>) {
+        (self.charge_mib, std::cmp::Reverse(self.elapsed_ms))
+    }
+}
+
+fn aggregate_peak([first, second]: &[Profile; 2], offset_ms: u64) -> SampledPeak {
     // Each profile is piecewise constant between samples and at release/exit boundaries.
     [
         0,
@@ -167,14 +206,16 @@ fn aggregate_peak([first, second]: &[Profile; 2], offset_ms: u64) -> u64 {
     .into_iter()
     .chain(first.samples.iter().map(|sample| sample.0))
     .chain(second.samples.iter().map(|sample| offset_ms + sample.0))
-    .map(|t| {
-        first.charge_at(t).saturating_add(
-            t.checked_sub(offset_ms)
+    .map(|elapsed_ms| SampledPeak {
+        elapsed_ms,
+        charge_mib: first.charge_at(elapsed_ms).saturating_add(
+            elapsed_ms
+                .checked_sub(offset_ms)
                 .map_or(0, |since_start| second.charge_at(since_start)),
-        )
+        ),
     })
-    .max()
-    .unwrap_or(0)
+    .max_by_key(SampledPeak::rank)
+    .unwrap_or_default()
 }
 
 #[derive(Debug, Serialize)]
@@ -183,14 +224,16 @@ struct OffsetScore {
     pairs: usize,
     excess_pairs: usize,
     sampled_peaks_mib: Vec<u64>,
+    sampled_peak_times_ms: Vec<u64>,
 }
 
 impl OffsetScore {
-    fn score(profiles: &[[Profile; 2]], offset_ms: u64, budget_mib: u64) -> Self {
-        let sampled_peaks_mib = profiles
+    fn score(profiles: &[PhasePair], offset_ms: u64, budget_mib: u64) -> Self {
+        let (sampled_peaks_mib, sampled_peak_times_ms): (Vec<_>, Vec<_>) = profiles
             .iter()
-            .map(|pair| aggregate_peak(pair, offset_ms))
-            .collect::<Vec<_>>();
+            .map(|pair| aggregate_peak(&pair.jobs, offset_ms))
+            .map(|peak| (peak.charge_mib, peak.elapsed_ms))
+            .unzip();
         Self {
             offset_ms,
             pairs: sampled_peaks_mib.len(),
@@ -199,6 +242,7 @@ impl OffsetScore {
                 .filter(|&&peak| peak > budget_mib)
                 .count(),
             sampled_peaks_mib,
+            sampled_peak_times_ms,
         }
     }
 
@@ -252,7 +296,7 @@ pub(crate) fn run(args: &PhaseShadowArgs) -> anyhow::Result<()> {
     offsets.push(0);
     offsets.sort_unstable();
     offsets.dedup();
-    let score = |profiles: &[[Profile; 2]], offset| {
+    let score = |profiles: &[PhasePair], offset| {
         OffsetScore::score(profiles, offset, args.budget_mib.get())
     };
     let calibration_scores = offsets
@@ -268,6 +312,19 @@ pub(crate) fn run(args: &PhaseShadowArgs) -> anyhow::Result<()> {
         "method": "shadow superposition of sampled per-job curves; excludes sibling overhead and any contention-induced phase changes",
         "calibration_report": args.calibration_report,
         "evaluation_report": args.evaluation_report,
+        "calibration_smoke": cal.shared_slice_smoke,
+        "evaluation_smoke": eval.shared_slice_smoke,
+        "evaluation_zero_peak_errors": evaluation.iter().map(|pair| {
+            pair.observed_parent_peak.map(|observed| {
+                let predicted = aggregate_peak(&pair.jobs, 0);
+                serde_json::json!({
+                    "observed_parent": observed,
+                    "predicted": predicted,
+                    "absolute_charge_error_mib": observed.charge_mib.abs_diff(predicted.charge_mib),
+                    "absolute_time_error_ms": observed.elapsed_ms.abs_diff(predicted.elapsed_ms),
+                })
+            })
+        }).collect::<Vec<_>>(),
         "configured_high_mib": args.high_mib,
         "budget_mib": args.budget_mib,
         "empirical_risk_limit": args.risk,
@@ -288,12 +345,15 @@ mod tests {
 
     #[test]
     fn separated_sampled_peaks_reduce_aggregate_peak() {
-        let pair = std::array::from_fn(|_| Profile {
-            duration_ms: 1000,
-            samples: vec![(0, 1), (250, 2), (500, 20), (750, 2)],
-        });
-        assert_eq!(aggregate_peak(&pair, 0), 40);
-        assert_eq!(aggregate_peak(&pair, 750), 20);
+        let pair = PhasePair {
+            jobs: std::array::from_fn(|_| Profile {
+                duration_ms: 1000,
+                samples: vec![(0, 1), (250, 2), (500, 20), (750, 2)],
+            }),
+            observed_parent_peak: None,
+        };
+        assert_eq!(aggregate_peak(&pair.jobs, 0).charge_mib, 40);
+        assert_eq!(aggregate_peak(&pair.jobs, 750).charge_mib, 20);
         assert!(!OffsetScore::score(std::slice::from_ref(&pair), 0, 25).fits(0.0));
         assert!(OffsetScore::score(std::slice::from_ref(&pair), 750, 25).fits(0.0));
         assert!(!OffsetScore::score(&[], 750, 25).fits(0.0));
@@ -303,6 +363,7 @@ mod tests {
     fn missing_middle_samples_exclude_a_profile() {
         let sample = |elapsed_ms| Sample {
             elapsed_ms,
+            shared: None,
             jobs: [
                 Some(Charge {
                     current_mib: Some(20),

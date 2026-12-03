@@ -1,22 +1,28 @@
 #!/usr/bin/env bash
-# Compare matched peer I/O weights on an already delegated Linux systemd user manager.
+# Compare matched peer I/O weights or latency targets on a delegated Linux user manager.
 set -euo pipefail
 umask 077
 cli=$(realpath -- "${1:?path to tinycorgi}")
 mkdir -- "${2:?new output/work directory on the test device}"
 cd -- "$2"
 work=$PWD
+latency_ms=${TINYCORGI_IO_LATENCY_MS:-}
+if [[ -n "$latency_ms" && ! "$latency_ms" =~ ^[1-9][0-9]{0,3}$ ]]; then
+    printf 'TINYCORGI_IO_LATENCY_MS must be between 1 and 9999\n' >&2
+    exit 64
+fi
 "$cli" doctor --json > host.json
-controller=$(python3 - <<'PY'
-import json
-info = json.load(open('host.json'))['cgroup']
+controller=$(python3 - "$latency_ms" <<'PY'
+import json, sys
+info = json.load(open('host.json')).get('cgroup') or {}
 controls = info.get('latency_controls') or {}
-if controls.get('io_weight_exposed') and controls.get('io_stat_readable'):
+required = 'io_latency_exposed' if sys.argv[1] else 'io_weight_exposed'
+if controls.get(required) and controls.get('io_stat_readable'):
     print(controls.get('workspace_block_device') or '')
 PY
 )
 if [[ -z "$controller" ]]; then
-    printf '%s\n' '{"status":"INCOMPLETE","reason":"missing delegated io.weight, readable io.stat or workspace block device"}' > report.json
+    printf '%s\n' '{"status":"INCOMPLETE","reason":"missing requested delegated I/O control, readable io.stat or workspace block device"}' > report.json
     exit 0
 fi
 suffix=$(basename "$(mktemp -d "$work/units.XXXXXX")" | tr '.' '_')
@@ -55,7 +61,12 @@ if role == 'sample':
                 root = Path(parent) / scope
                 stat = next((line for line in (root / 'io.stat').read_text().splitlines()
                              if line.split()[0] == device), None)
-                scopes[scope] = dict(stat=stat, weight=(root / 'io.weight').read_text().strip())
+                fields = dict(stat=stat)
+                for name in ('weight', 'latency'):
+                    path = root / ('io.' + name)
+                    if path.exists():
+                        fields[name] = path.read_text().strip()
+                scopes[scope] = fields
             except FileNotFoundError:
                 scopes[scope] = None
         print(json.dumps(dict(ns=time.monotonic_ns(), scopes=scopes)), flush=True)
@@ -91,21 +102,31 @@ PY
 systemctl --user daemon-reload
 systemctl --user start "$slice"
 parent="/sys/fs/cgroup$(systemctl --user show --property=ControlGroup --value "$slice")"
-if [[ ! -r "$parent/io.stat" || ! -r "$parent/io.weight" ]]; then
+control_file=io.weight
+if [[ -n "$latency_ms" ]]; then control_file=io.latency; fi
+if [[ ! -r "$parent/io.stat" || ! -r "$parent/$control_file" ]]; then
     printf '%s\n' '{"status":"INCOMPLETE","reason":"I/O controller unavailable at the dedicated slice"}' > report.json
     exit 0
 fi
 for pair in 1 2 3 4; do
-    order=(100 1000)
-    if (( pair % 2 == 0 )); then order=(1000 100); fi
-    for weight in "${order[@]}"; do
-        arm="$work/pair-$pair-$weight"
+    order=(control treatment)
+    if (( pair % 2 == 0 )); then order=(treatment control); fi
+    for policy in "${order[@]}"; do
+        probe_properties=(-p IOWeight=100)
+        if [[ "$policy" == treatment ]]; then
+            if [[ -n "$latency_ms" ]]; then
+                probe_properties+=(-p "IODeviceLatencyTargetSec=$work/host.json ${latency_ms}ms")
+            else
+                probe_properties=(-p IOWeight=1000)
+            fi
+        fi
+        arm="$work/pair-$pair-$policy"
         mkdir "$arm"
         (
             cd "$arm"
             timeout 45 python3 -u "$python_tool" sample "$parent" "$controller" "$probe" "$load" > io-stat.jsonl &
             sampler_pid=$!
-            timeout 35 systemd-run --user --scope --quiet --unit="$probe" --slice="$slice" -p "IOWeight=$weight" python3 "$python_tool" probe > probe.json 2> probe.stderr &
+            timeout 35 systemd-run --user --scope --quiet --unit="$probe" --slice="$slice" "${probe_properties[@]}" python3 "$python_tool" probe > probe.json 2> probe.stderr &
             probe_pid=$!
             timeout 35 systemd-run --user --scope --quiet --unit="$load" --slice="$slice" -p IOWeight=100 python3 "$python_tool" load > load.json 2> load.stderr &
             load_pid=$!
@@ -118,7 +139,7 @@ for pair in 1 2 3 4; do
             load_status=0
             wait "$probe_pid" || probe_status=$?
             wait "$load_pid" || load_status=$?
-            touch done
+            touch ./done
             wait "$sampler_pid"
             printf '%s %s\n' "$probe_status" "$load_status" > statuses
             systemctl --user stop "$probe" "$load" >/dev/null 2>&1 || true
@@ -126,16 +147,19 @@ for pair in 1 2 3 4; do
         )
     done
 done
-python3 - "$controller" "$probe" "$load" <<'PY'
+python3 - "$controller" "$probe" "$load" "$latency_ms" <<'PY'
 import json, math, sys
 from pathlib import Path
 
-device, probe_scope, load_scope = sys.argv[1:]
+device, probe_scope, load_scope, latency_ms = sys.argv[1:]
 arms = {}
 for path in sorted(Path.cwd().glob('pair-*')):
-    pair, weight = map(int, path.name.split('-')[1:])
-    data = dict(pair=pair, probe_weight=weight, eligible=False)
-    arms[(pair, weight)] = data
+    _, number, policy = path.name.split('-')
+    pair = int(number)
+    weight = 1000 if policy == 'treatment' and not latency_ms else 100
+    target = 1000 * int(latency_ms) if policy == 'treatment' and latency_ms else None
+    data = dict(pair=pair, policy=policy, probe_weight=weight, probe_latency_target_us=target, eligible=False)
+    arms[(pair, policy)] = data
     try:
         if (path / 'statuses').read_text().split() != ['0', '0']:
             raise ValueError('peer workload failed')
@@ -150,8 +174,12 @@ for path in sorted(Path.cwd().glob('pair-*')):
             rows = [sample[role] for sample in stat if sample[role] and sample[role]['stat']]
             if not rows or not any(int(dict(field.split('=') for field in row['stat'].split()[1:]).get('wbytes', 0)) > 0 for row in rows):
                 raise ValueError('no peer writes recorded for workspace device')
-            if not any(row['weight'] == f'default {expected}' for row in rows):
+            if not any(row.get('weight') == f'default {expected}' for row in rows):
                 raise ValueError('requested weight not verified')
+            if role == probe_scope and target is not None:
+                targets = [entry.split() for row in rows for entry in row.get('latency', '').splitlines()]
+                if not any(entry and entry[0] == device and f'target={target}' in entry[1:] for entry in targets):
+                    raise ValueError('requested latency target not verified')
         latencies = sorted(probe['latencies_ns'])
         if len(latencies) != 160:
             raise ValueError('incomplete write/fsync samples')
@@ -162,12 +190,12 @@ for path in sorted(Path.cwd().glob('pair-*')):
         data['reason'] = str(error)
 pairs = []
 for pair in range(1, 5):
-    base = arms.get((pair, 100))
-    treatment = arms.get((pair, 1000))
+    base = arms.get((pair, 'control'))
+    treatment = arms.get((pair, 'treatment'))
     if base and treatment and base['eligible'] and treatment['eligible']:
         pairs.append(dict(pair=pair, p95=treatment['p95_ns'] / base['p95_ns'],
                           makespan=treatment['makespan_ns'] / base['makespan_ns']))
 report = dict(status='MEASURED' if len(pairs) == 4 else 'INCOMPLETE', workspace_device=device,
-              arms=list(arms.values()), pairs=pairs)
+              control='latency' if latency_ms else 'weight', arms=list(arms.values()), pairs=pairs)
 Path('report.json').write_text(json.dumps(report, indent=2) + '\n')
 PY

@@ -26,8 +26,10 @@ use super::telemetry::{
 };
 use super::{ExperimentMode, FIXTURE_ENV, scenario};
 use crate::WorkloadId;
+use live::{LiveTreatment, MIN_STEP_MIB};
 
 mod concurrent;
+mod live;
 
 #[derive(Debug, Args)]
 pub(crate) struct CompareMemoryHighArgs {
@@ -78,6 +80,21 @@ pub(crate) struct CompareMemoryHighArgs {
     /// Exercise shared-slice setup and cleanup on a busy host without scoring the result.
     #[arg(long, requires = "shared_slice")]
     shared_slice_smoke: bool,
+    /// Opt-in live-memory treatment on the scopes owned by the treatment arm.
+    #[arg(long, value_enum, requires = "shared_slice", conflicts_with_all = ["three_way_block", "compare_offset_ms", "treatment_high_mib"])]
+    live_controller: Option<LiveTreatment>,
+    /// Milliseconds between live controller pulses.
+    #[arg(long, requires = "live_controller", default_value = "250")]
+    live_pulse_ms: NonZeroU64,
+    /// Reserve below the binding ancestor hard cap, in MiB.
+    #[arg(long, requires = "live_controller", default_value = "256")]
+    live_reserve_mib: NonZeroU64,
+    /// Maximum MiB for one upward soft-limit raise or reclaim request.
+    #[arg(long, requires = "live_controller", default_value = "64")]
+    live_max_step_mib: NonZeroU64,
+    /// Maximum freeze duration per pulse, in milliseconds.
+    #[arg(long, requires = "live_controller", default_value = "50")]
+    live_freeze_ms: NonZeroU64,
     /// Executable and exact argv, passed unchanged to both arms in the current directory.
     #[arg(last = true, required_unless_present = "w1_fixture", num_args = 1..)]
     command: Vec<String>,
@@ -227,6 +244,45 @@ fn validate(args: &CompareMemoryHighArgs) -> anyhow::Result<()> {
             "second-job offset must be shorter than the command timeout"
         );
     }
+    validate_live(args)
+}
+
+fn validate_live(args: &CompareMemoryHighArgs) -> anyhow::Result<()> {
+    if args.live_controller.is_none() {
+        return Ok(());
+    }
+    ensure!(
+        args.shared_slice.is_some(),
+        "--live-controller only runs in the shared-slice comparison"
+    );
+    ensure!(
+        args.live_max_step_mib.get() >= MIN_STEP_MIB,
+        "the live step must be at least {MIN_STEP_MIB} MiB"
+    );
+    ensure!(
+        args.live_max_step_mib <= args.memory_max_mib,
+        "the live step must not exceed the job hard cap"
+    );
+    ensure!(
+        args.memory_high_mib
+            .get()
+            .saturating_add(args.live_reserve_mib.get())
+            < args.memory_max_mib.get(),
+        "the live reserve must leave room above MemoryHigh and below MemoryMax"
+    );
+    ensure!(
+        args.live_freeze_ms.get() <= args.live_pulse_ms.get(),
+        "a bounded freeze must not outlast its pulse interval"
+    );
+    ensure!(
+        args.live_freeze_ms.get() <= 250,
+        "the freeze request must be at most 250 ms"
+    );
+    ensure!(
+        Duration::from_millis(args.live_pulse_ms.get())
+            < Duration::from_secs(args.timeout_secs.get()),
+        "the live pulse interval must be shorter than the command timeout"
+    );
     Ok(())
 }
 
@@ -428,7 +484,7 @@ async fn measure(
     let host_before = fs::read_to_string("/proc/pressure/memory").ok();
     let stop = Arc::new(AtomicBool::new(false));
     let probe_task = probe.spawn_probe(Duration::from_secs(1), Arc::clone(&stop));
-    let job = measure_job(backend, cmd, spec, limit, Instant::now(), cancelled).await;
+    let job = measure_job(backend, cmd, spec, limit, Instant::now(), cancelled, |_| {}).await;
     let host_after = fs::read_to_string("/proc/pressure/memory").ok();
     stop.store(true, Ordering::Relaxed);
     let probe_ticks = probe_task.await?;
@@ -447,6 +503,7 @@ async fn measure_job(
     limit: Duration,
     release: Instant,
     cancelled: impl Future<Output = ()>,
+    scope_ready: impl FnOnce(&Path),
 ) -> anyhow::Result<JobMeasurement> {
     let setup_start = Instant::now();
     let mut child = backend.spawn_contained(cmd, spec).await?;
@@ -470,6 +527,7 @@ async fn measure_job(
         })
         .map(|path| (path.to_path_buf(), ScopeMemoryLimits::read(path)))
         .collect();
+    scope_ready(scope_path);
     let mut scope = WorkerCgroupStats::default();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

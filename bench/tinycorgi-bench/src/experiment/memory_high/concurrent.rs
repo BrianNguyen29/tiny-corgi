@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -14,6 +14,10 @@ use tinycorgi_protocol::LeaseId;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
+use super::live::{
+    self, ActionStatus, LiveArm, LiveConfig, LiveControllerReport, LiveControllerTask,
+    LiveTreatment, ThawState,
+};
 use super::{
     CompareMemoryHighArgs, FIXTURE_ENV, JobMeasurement, ancestor_allows_limits, measure_job,
     parse_limit, psi_delta,
@@ -81,6 +85,8 @@ struct PlannedArm {
     label: Option<BlockArm>,
     high_mib: Option<u64>,
     offset_ms: Option<u64>,
+    /// Whether this position runs the opt-in live controller it is paired against.
+    live: bool,
 }
 
 /// Orders one round's arms: the six balanced block permutations, or the alternating A/B pair.
@@ -93,6 +99,7 @@ fn plan_round(args: &CompareMemoryHighArgs, round: usize) -> Vec<PlannedArm> {
                 label: Some(arm),
                 high_mib: arm.high_mib(args),
                 offset_ms: None,
+                live: false,
             })
             .collect();
     }
@@ -100,15 +107,21 @@ fn plan_round(args: &CompareMemoryHighArgs, round: usize) -> Vec<PlannedArm> {
         label: None,
         high_mib: Some(args.memory_high_mib.get()),
         offset_ms: args.compare_offset_ms.map(|_| 0),
+        live: false,
     };
     let contrast = PlannedArm {
         label: None,
-        high_mib: if args.compare_offset_ms.is_some() {
+        high_mib: if args.compare_offset_ms.is_some() || args.live_controller.is_some() {
+            // Both arms keep one static high: only the live controller or the release
+            // offset differs between them.
             control.high_mib
         } else {
             args.treatment_high_mib.map(std::num::NonZeroU64::get)
         },
         offset_ms: args.compare_offset_ms.map(std::num::NonZeroU64::get),
+        // The live treatment is paired against the same static high, so only this
+        // position differs between the two arms of a round.
+        live: args.live_controller.is_some(),
     };
     if round % 2 == 1 {
         vec![control, contrast]
@@ -131,6 +144,9 @@ struct ConcurrentArm {
     /// Block arm label; absent in the two-arm comparison so the pair report keeps its schema.
     #[serde(skip_serializing_if = "Option::is_none")]
     arm: Option<BlockArm>,
+    /// Opt-in live treatment this position ran; absent on the static arms.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live_treatment: Option<LiveTreatment>,
     #[serde(skip_serializing_if = "Option::is_none")]
     second_job_offset_ms: Option<u64>,
     configured_high_mib: Option<u64>,
@@ -159,6 +175,9 @@ struct ConcurrentMeasurement {
     host_psi_full_delta_us: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     phase_trace: Option<PhaseTrace>,
+    /// Structured R3 evidence: capabilities, decisions, sysfs reads and final thaw state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live_controller: Option<LiveControllerReport>,
     probe_ticks: Vec<ProbeTickRecord>,
     probe_error: Option<String>,
 }
@@ -294,7 +313,12 @@ pub(super) async fn run(
     if args.shared_slice_smoke {
         report["shared_slice_smoke"] = serde_json::json!(true);
     }
+    if args.live_controller.is_some() {
+        annotate_live_report(&mut report, &arms, args, complete);
+    }
     if let Some(offset) = args.compare_offset_ms {
+        report["offset_probe_interval_ms"] =
+            serde_json::json!(super::millis(OFFSET_PROBE_INTERVAL));
         let (comparisons, excluded) = if args.shared_slice_smoke {
             (Vec::new(), Vec::new())
         } else {
@@ -369,10 +393,16 @@ async fn measure_rounds(
                 planned.label.map_or("-", BlockArm::label),
                 pre_run.settled_cleanly
             );
+            let live_treatment = if planned.live {
+                args.live_controller
+            } else {
+                None
+            };
             let mut arm = ConcurrentArm {
                 round,
                 position: index + 1,
                 arm: planned.label,
+                live_treatment,
                 second_job_offset_ms: planned.offset_ms,
                 configured_high_mib: high,
                 pre_run,
@@ -403,6 +433,13 @@ async fn measure_rounds(
                             limit: Duration::from_secs(args.timeout_secs.get()),
                             offset: Duration::from_millis(planned.offset_ms.unwrap_or(0)),
                             record_phases: args.three_way_block || planned.offset_ms.is_some(),
+                            probe_interval: if planned.offset_ms.is_some() { OFFSET_PROBE_INTERVAL } else { Duration::from_secs(1) },
+                            ready_scopes: None,
+                            live: if planned.live {
+                                LiveArm::from_args(args)
+                            } else {
+                                None
+                            },
                         },
                         async { tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} } },
                     ).await
@@ -439,10 +476,16 @@ async fn measure_rounds(
     Ok(measurements)
 }
 
+const OFFSET_PROBE_INTERVAL: Duration = Duration::from_millis(200);
+
 struct ArmTiming {
     limit: Duration,
+    probe_interval: Duration,
     offset: Duration,
     record_phases: bool,
+    ready_scopes: Option<Arc<[AtomicBool; 2]>>,
+    /// Opt-in live treatment this arm runs; absent on the static control arm.
+    live: Option<LiveArm>,
 }
 
 async fn measure_arm(
@@ -451,7 +494,7 @@ async fn measure_arm(
     specs: [ContainmentSpec; 2],
     probe: &Arc<GitIoProbeEnv>,
     shared: (&Path, &ScopeMemoryLimits),
-    timing: ArmTiming,
+    mut timing: ArmTiming,
     cancel: impl Future<Output = ()>,
 ) -> anyhow::Result<ConcurrentMeasurement> {
     let (slice, limits) = shared;
@@ -481,16 +524,27 @@ async fn measure_arm(
     let stop = Arc::new(AtomicBool::new(false));
     let release = Instant::now();
     let probe_task = probe.spawn_probe_from(
-        Duration::from_secs(1),
+        timing.probe_interval,
         Arc::clone(&stop),
         timing.record_phases.then_some(release),
     );
+    let controller = timing.live.map(|live| {
+        let ready = Arc::new([AtomicBool::new(false), AtomicBool::new(false)]);
+        timing.ready_scopes = Some(Arc::clone(&ready));
+        LiveControllerTask::spawn(live_config(live, &specs, slice, ready))
+    });
     let ConcurrentJobs {
         results,
         mut samples,
         interrupted,
         phase_trace,
     } = run_jobs(backend, cmd, specs, slice, timing, release, cancel).await;
+    // Stop the controller before the arm reads its final sysfs state, so a frozen scope is
+    // thawed and reported even when the arm ended on its deadline, a cancel or an error.
+    let live_controller = match controller {
+        Some(controller) => Some(controller.finish(live::LIVE_STOP_GRACE).await),
+        None => None,
+    };
     stop.store(true, Ordering::Relaxed);
     let host_after = fs::read_to_string("/proc/pressure/memory").ok();
     let parent_after = sample_scope(slice).unwrap_or_default();
@@ -535,6 +589,7 @@ async fn measure_arm(
         ),
         host_psi_full_delta_us: psi_delta(host_before.as_deref(), host_after.as_deref(), "full"),
         phase_trace,
+        live_controller,
         probe_ticks,
         probe_error,
     })
@@ -545,6 +600,32 @@ struct ConcurrentJobs {
     samples: WorkerCgroupStats,
     interrupted: bool,
     phase_trace: Option<PhaseTrace>,
+}
+
+/// Resolves one live arm against the two scopes it created under the shared slice.
+fn live_config(
+    live: LiveArm,
+    specs: &[ContainmentSpec; 2],
+    slice: &Path,
+    ready_scopes: Arc<[AtomicBool; 2]>,
+) -> LiveConfig {
+    LiveConfig {
+        treatment: live.treatment,
+        slice: slice.to_path_buf(),
+        ready_scopes,
+        cgroup_root: PathBuf::from(live::CGROUP_ROOT),
+        units: specs
+            .each_ref()
+            .map(|spec| format!("tinycorgi-{}.scope", spec.lease_id.as_str())),
+        systemctl: live::systemctl_program(),
+        shell: live::shell_program(),
+        job_hard_bytes: specs[0].memory_max_mb.map_or(u64::MAX, |mib| mib * MIB),
+        reserve_bytes: live.reserve_bytes,
+        max_step_bytes: live.max_step_bytes,
+        pulse: live.pulse,
+        freeze_duration: live.freeze_duration,
+        action_timeout: live.action_timeout,
+    }
 }
 
 async fn run_jobs(
@@ -566,6 +647,13 @@ async fn run_jobs(
         .map(|spec| slice.join(format!("tinycorgi-{}.scope", spec.lease_id.as_str())));
     let mut tick = tokio::time::interval(PHASE_SAMPLE_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let scope_ready = |index: usize, path: &Path| {
+        if let Some(ready) = &timing.ready_scopes
+            && path == phase_paths[index]
+        {
+            ready[index].store(true, Ordering::Release);
+        }
+    };
     let batch = async {
         tokio::join!(
             measure_job(
@@ -574,7 +662,8 @@ async fn run_jobs(
                 first,
                 timing.limit,
                 release,
-                wait_cancel(cancel_rx.clone())
+                wait_cancel(cancel_rx.clone()),
+                |path| scope_ready(0, path),
             ),
             async {
                 if !timing.offset.is_zero() {
@@ -594,6 +683,7 @@ async fn run_jobs(
                     timing.limit,
                     release,
                     wait_cancel(cancel_rx),
+                    |path| scope_ready(1, path),
                 )
                 .await
             },
@@ -872,6 +962,100 @@ fn block_comparison(round: usize, arms: &[&ConcurrentArm]) -> Result<BlockCompar
     }
 }
 
+fn annotate_live_report(
+    report: &mut serde_json::Value,
+    arms: &[ConcurrentArm],
+    args: &CompareMemoryHighArgs,
+    complete: bool,
+) {
+    let mut comparisons = Vec::new();
+    let mut excluded = Vec::new();
+    for (round, arms) in rounds_by_index(arms) {
+        let comparison = if args.shared_slice_smoke {
+            Err("smoke arms are not scored")
+        } else {
+            live_comparison(round, &arms)
+        };
+        match comparison {
+            Ok(measurement) => comparisons.push(measurement),
+            Err(reason) => excluded.push(serde_json::json!({"round": round, "reason": reason})),
+        }
+    }
+    report["comparison_complete"] =
+        serde_json::json!(complete && comparisons.len() == args.repeat.get());
+    report["live_controller"] = serde_json::json!({
+        "treatment": args.live_controller,
+        "pulse_ms": args.live_pulse_ms,
+        "reserve_mib": args.live_reserve_mib,
+        "max_step_mib": args.live_max_step_mib,
+        "freeze_ms": args.live_freeze_ms,
+        "comparisons": comparisons,
+        "exclusions": excluded,
+    });
+}
+
+fn live_comparison(
+    round: usize,
+    arms: &[&ConcurrentArm],
+) -> Result<serde_json::Value, &'static str> {
+    let collect = |treated: bool| {
+        arms.iter()
+            .find(|arm| arm.live_treatment.is_some() == treated)
+            .and_then(|arm| arm.measurement.as_ref())
+            .filter(|arm| arm.eligible())
+            .ok_or("missing eligible control or treatment measurement")
+    };
+    let (control, treatment) = (collect(false)?, collect(true)?);
+    let controller = treatment
+        .live_controller
+        .as_ref()
+        .ok_or("missing live controller report")?;
+    if !controller.capabilities.missing.is_empty()
+        || controller.error.is_some()
+        || controller
+            .thaw
+            .iter()
+            .any(|thaw| matches!(thaw, ThawState::ThawFailed(_)))
+        || controller.actions.iter().any(|action| {
+            matches!(
+                action.status,
+                ActionStatus::Timeout | ActionStatus::Failed | ActionStatus::Unsupported
+            )
+        })
+    {
+        return Err("live controller capability, action or cleanup failed");
+    }
+    if !controller.actions.iter().any(|action| {
+        matches!(
+            action.status,
+            ActionStatus::Applied | ActionStatus::FrozenThawed
+        )
+    }) {
+        return Err("no confirmed runtime action");
+    }
+    if [control, treatment].iter().any(|arm| {
+        arm.shared_oom_kill_delta != Some(0) || arm.shared_local_oom_events_delta != Some(0)
+    }) {
+        return Err("shared slice recorded an OOM");
+    }
+    let (base, test) = (arm_sample(control)?, arm_sample(treatment)?);
+    let base_psi = control
+        .shared_psi_full_delta_us
+        .ok_or("missing control PSI")?;
+    let test_psi = treatment
+        .shared_psi_full_delta_us
+        .ok_or("missing treatment PSI")?;
+    Ok(serde_json::json!({
+        "round": round,
+        "probe_samples": [base.probes, test.probes],
+        "p95_ratio": test.p95_ms / base.p95_ms,
+        "makespan_ratio": ratio_u64(test.makespan_ms, base.makespan_ms),
+        "parent_psi_full_total_ratio": (base_psi > 0).then(|| ratio_u64(test_psi, base_psi)),
+        "parent_pgsteal_pages": [control.shared_pgsteal_pages_delta, treatment.shared_pgsteal_pages_delta],
+        "parent_local_max_events": [control.shared_local_max_events_delta, treatment.shared_local_max_events_delta],
+    }))
+}
+
 fn offset_comparisons(arms: &[ConcurrentArm]) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
     let mut comparisons = Vec::new();
     let mut excluded = Vec::new();
@@ -1080,6 +1264,7 @@ mod tests {
             shared_psi_full_delta_us: Some(0),
             host_psi_full_delta_us: Some(0),
             phase_trace: None,
+            live_controller: None,
             probe_ticks: vec![tick(p95_ms); samples],
             probe_error: None,
         }
@@ -1100,6 +1285,7 @@ mod tests {
             round,
             position,
             arm: Some(label),
+            live_treatment: None,
             second_job_offset_ms: planned.offset_ms,
             configured_high_mib: planned.high_mib,
             pre_run: PreRunPressure {
@@ -1293,6 +1479,7 @@ mod tests {
             round: 1,
             position: 1,
             arm: None,
+            live_treatment: None,
             second_job_offset_ms: None,
             configured_high_mib: Some(3532),
             pre_run: PreRunPressure::default(),
@@ -1313,11 +1500,101 @@ mod tests {
                 label: Some(BlockArm::Max),
                 high_mib: None,
                 offset_ms: None,
+                live: false,
             },
         );
         let record = serde_json::to_value(&block_arm).expect("serialize a block arm");
         assert_eq!(record["arm"], "max");
         assert_eq!(record["configured_high_mib"], serde_json::Value::Null);
+        assert!(
+            record.get("live_treatment").is_none(),
+            "a static arm carries no live treatment: {record}"
+        );
+    }
+
+    #[test]
+    fn live_treatment_alternates_against_the_same_static_high() {
+        let live = args(&[
+            "--live-controller",
+            "soft-limit",
+            "--live-pulse-ms",
+            "100",
+            "--live-reserve-mib",
+            "128",
+            "--live-max-step-mib",
+            "32",
+            "--live-freeze-ms",
+            "20",
+            "--repeat",
+            "2",
+        ]);
+        let first = plan_round(&live, 1);
+        let second = plan_round(&live, 2);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].high_mib, Some(3532));
+        assert_eq!(
+            first[1].high_mib,
+            Some(3532),
+            "both arms keep the static high"
+        );
+        assert!(!first[0].live);
+        assert!(first[1].live, "the contrast position runs the treatment");
+        assert!(second[0].live, "the order alternates per round");
+        assert!(!second[1].live);
+        assert!(
+            plan_round(&args(&[]), 1).iter().all(|arm| !arm.live),
+            "the default comparison stays static"
+        );
+    }
+
+    #[test]
+    fn live_controller_rejects_settings_it_could_not_act_with() {
+        let base = [
+            "--live-controller",
+            "freeze",
+            "--live-reserve-mib",
+            "1000",
+            "--repeat",
+            "2",
+        ];
+        let error = super::super::validate(&args(&base))
+            .expect_err("reject a reserve without room below MemoryMax");
+        assert!(
+            error.to_string().contains("live reserve"),
+            "unexpected error: {error}"
+        );
+        let slow_freeze = [
+            "--live-controller",
+            "freeze",
+            "--live-pulse-ms",
+            "10",
+            "--live-freeze-ms",
+            "20",
+            "--repeat",
+            "2",
+        ];
+        let error = super::super::validate(&args(&slow_freeze))
+            .expect_err("reject a freeze that outlasts its pulse");
+        assert!(
+            error.to_string().contains("outlast its pulse"),
+            "unexpected error: {error}"
+        );
+        let small_step = [
+            "--live-controller",
+            "reclaim",
+            "--live-max-step-mib",
+            "8",
+            "--repeat",
+            "2",
+        ];
+        let error = super::super::validate(&args(&small_step))
+            .expect_err("reject a step too small to act on");
+        assert!(
+            error.to_string().contains("at least 16 MiB"),
+            "unexpected error: {error}"
+        );
+        super::super::validate(&args(&["--live-controller", "soft-limit", "--repeat", "2"]))
+            .expect("accept the default live settings");
     }
 
     #[test]

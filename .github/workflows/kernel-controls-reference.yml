@@ -1,0 +1,48 @@
+name: Kernel latency controls capability and peer I/O
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Set up the existing user cgroup manager
+        run: |
+          test "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs
+          sudo loginctl enable-linger "$(id -un)"
+          sudo systemctl start "user@$(id -u).service"
+          {
+              echo "XDG_RUNTIME_DIR=/run/user/$(id -u)"
+              echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus"
+          } >> "$GITHUB_ENV"
+      - name: Check device and scheduler capabilities and measure matched peers
+        run: |
+          cargo +stable build --release --locked -p tinycorgi
+          script=bench/tinycorgi-bench/scripts
+          out="$RUNNER_TEMP/kernel-controls"
+          mkdir -p "$out"
+          cli="$PWD/target/release/tinycorgi"
+          bash "$script/probe-kernel-io.sh" "$cli" "$out/io-weight"
+          TINYCORGI_IO_LATENCY_MS=10 bash "$script/probe-kernel-io.sh" "$cli" "$out/io-latency"
+          bash "$script/capture-sched-ext.sh" "$cli" "$out/sched-ext-disabled" disabled -- "$cli" doctor --json
+          {
+              git rev-parse HEAD
+              uname -r
+              cat /sys/fs/cgroup/cgroup.controllers
+              readlink -f "/sys/dev/block/$(jq -r '.cgroup.latency_controls.workspace_block_device // ""' "$out/io-weight/host.json")" || true
+          } > "$out/provenance.log"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: kernel-controls
+          path: ${{ runner.temp }}/kernel-controls/
+          if-no-files-found: warn
+          retention-days: 7
