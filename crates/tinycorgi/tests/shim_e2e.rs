@@ -1,0 +1,104 @@
+//! End-to-end tests for the opt-in Unix direct runner links.
+
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn install(dir: &Path) {
+    for _ in 0..2 {
+        assert!(
+            Command::new(env!("CARGO_BIN_EXE_tinycorgi"))
+                .args(["shim", "install", "--dir"])
+                .arg(dir)
+                .output()
+                .expect("install shims")
+                .status
+                .success()
+        );
+    }
+}
+
+fn executable(path: &Path, script: &str) {
+    fs::write(path, script).expect("write fixture runner");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod fixture");
+}
+
+#[test]
+fn shim_nested_lease_never_double_requests_daemon() {
+    let sandbox = tempfile::TempDir::new().expect("sandbox");
+    let root = sandbox.path();
+    let shims = root.join("shims");
+    let real = root.join("real");
+    fs::create_dir(&real).expect("real runner directory");
+    install(&shims);
+    executable(
+        &real.join("cargo"),
+        "#!/bin/sh\nprintf '%s:%s' \"$TINYCORGI_LEASE\" \"$2\"\nexit 42\n",
+    );
+    let output = Command::new(shims.join("cargo"))
+        .args(["test", "argument with spaces"])
+        .env(
+            "PATH",
+            std::env::join_paths([shims.clone(), real]).expect("fixture PATH"),
+        )
+        .env("TINYCORGI_SOCKET", root.join("missing.sock"))
+        .env("TINYCORGI_LEASE", "tc_parent")
+        .env_remove("TINYCORGI_SHIM_DEPTH")
+        .output()
+        .expect("run linked cargo");
+    assert_eq!(output.status.code(), Some(42));
+    assert_eq!(output.stdout, b"tc_parent:argument with spaces");
+    assert_eq!(output.stderr, b"");
+}
+
+#[test]
+fn shim_blocks_cwd_hijacking_and_recursive_depth() {
+    let sandbox = tempfile::TempDir::new().expect("sandbox");
+    let root = sandbox.path();
+    let shims = root.join("shims");
+    let alias = root.join("alias");
+    let real = root.join("real");
+    fs::create_dir(&alias).expect("alias directory");
+    fs::create_dir(&real).expect("real runner directory");
+    install(&shims);
+    symlink(shims.join("cargo"), alias.join("cargo")).expect("alias shim");
+    executable(&root.join("cargo"), "#!/bin/sh\nexit 99\n");
+    executable(
+        &real.join("cargo"),
+        "#!/bin/sh\nprintf '%s' \"$2\"\nexit 17\n",
+    );
+    let command = || {
+        let mut cmd = Command::new(shims.join("cargo"));
+        let path = std::env::join_paths([
+            PathBuf::new(),
+            ".".into(),
+            alias.clone(),
+            shims.clone(),
+            real.clone(),
+        ])
+        .expect("fixture PATH");
+        cmd.current_dir(root)
+            .env("PATH", path)
+            .env_remove("TINYCORGI_LEASE");
+        cmd
+    };
+    let output = command()
+        .arg("--version")
+        .arg(std::ffi::OsString::from_vec(vec![0xff, b'x']))
+        .env_remove("TINYCORGI_SHIM_DEPTH")
+        .output()
+        .expect("version passthrough");
+    assert_eq!(output.status.code(), Some(17));
+    assert_eq!(output.stdout, &[0xff, b'x']);
+    let recursion = command()
+        .arg("--version")
+        .env("TINYCORGI_SHIM_DEPTH", "4")
+        .output()
+        .expect("bounded shim");
+    assert_eq!(recursion.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&recursion.stderr).contains("recursion limit"));
+}

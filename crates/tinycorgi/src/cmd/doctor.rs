@@ -1134,18 +1134,18 @@ fn path_directories_from(raw: &std::ffi::OsStr) -> Vec<PathBuf> {
         .collect()
 }
 
-fn path_directories() -> Vec<PathBuf> {
+pub(super) fn path_directories() -> Vec<PathBuf> {
     std::env::var_os("PATH").map_or_else(Vec::new, |raw| path_directories_from(&raw))
 }
 
-fn default_shim_dir() -> Option<PathBuf> {
+pub(super) fn default_shim_dir() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")
         .filter(|value| !value.is_empty())
         .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))?;
     Some(PathBuf::from(home).join(".tinycorgi").join(SHIM_DIR_NAME))
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(super) fn is_executable_file(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };

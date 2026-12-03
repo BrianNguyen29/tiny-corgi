@@ -67,13 +67,16 @@ pub struct ExecutionRequest {
     pub max_workers: Option<u32>,
     /// Ingress path tag reported to the daemon (`cli_run` or `direct_shim`).
     pub origin: IngressOrigin,
+    /// Recursion level for a Unix PATH shim invocation.
+    #[cfg(unix)]
+    pub shim_depth: Option<u8>,
 }
 
 /// Executes a command under daemon scheduling and containment, failing open on outage.
 pub async fn execute_managed_command(req: ExecutionRequest) -> anyhow::Result<i32> {
     // INV-07: Nested command already running inside a parent tinycorgi lease passes straight through.
-    if std::env::var_os("TINYCORGI_LEASE").is_some_and(|v| !v.is_empty()) {
-        return run_unmanaged(&req.program, &req.raw_args, &req.cwd).await;
+    if std::env::var("TINYCORGI_LEASE").is_ok_and(|id| LeaseId::try_new(id).is_ok()) {
+        return run_unmanaged(&req).await;
     }
 
     let cfg = load_host_config(req.config.as_deref())?;
@@ -84,7 +87,7 @@ pub async fn execute_managed_command(req: ExecutionRequest) -> anyhow::Result<i3
     let Some(stream) =
         connect_or_autostart(&socket_path, allow_autostart, req.config.as_deref()).await
     else {
-        return handle_daemon_unavailable(&cfg, &req.program, &req.raw_args, &req.cwd).await;
+        return handle_daemon_unavailable(&cfg, &req).await;
     };
 
     run_managed(stream, &cfg, &req, &socket_path, allow_autostart).await
@@ -154,9 +157,7 @@ enum NegotiationError {
 
 async fn handle_daemon_unavailable(
     cfg: &HostConfig,
-    program: &Path,
-    raw_args: &[String],
-    cwd: &Path,
+    req: &ExecutionRequest,
 ) -> anyhow::Result<i32> {
     match cfg.policy.on_daemon_unavailable {
         UnavailablePolicy::Run => {
@@ -164,7 +165,7 @@ async fn handle_daemon_unavailable(
                 "[tinycorgi] warning: daemon unavailable within {}s; executing unmanaged fail-open",
                 AUTOSTART_DEADLINE.as_secs()
             );
-            run_unmanaged(program, raw_args, cwd).await
+            run_unmanaged(req).await
         }
         UnavailablePolicy::Fail => {
             eprintln!("[tinycorgi] error: daemon unavailable and policy is fail-closed");
@@ -454,7 +455,7 @@ async fn run_managed(
             // Unleased fail-open: no trace file is written so consumers see missing telemetry.
             drop(stream);
             tracing::debug!(%err, "daemon did not acknowledge the lease request");
-            return handle_daemon_unavailable(cfg, &req.program, &req.raw_args, &req.cwd).await;
+            return handle_daemon_unavailable(cfg, req).await;
         }
         Err(NegotiationError::QueueDisconnected(err)) => {
             eprintln!("[tinycorgi] lease queue disconnected: {err:#}; retry the command");
@@ -544,11 +545,20 @@ fn build_prepared_and_spec(
         granted.lease_id.as_str(),
         caps,
     );
+    let env_overrides = shaped.env_overrides;
+    #[cfg(unix)]
+    let env_overrides = {
+        let mut env_overrides = env_overrides;
+        if let Some(depth) = req.shim_depth {
+            env_overrides.insert(crate::cmd::shim::DEPTH_ENV.into(), depth.to_string());
+        }
+        env_overrides
+    };
     let prepared = PreparedCommand {
         program: req.program.clone(),
         args: shaped.args,
         cwd: req.cwd.clone(),
-        env_overrides: shaped.env_overrides,
+        env_overrides,
         stdio: StdioPolicy::Inherit,
     };
     let spec = ContainmentSpec {
@@ -894,10 +904,19 @@ fn spawn_detached_daemon(socket_path: &Path, config_path: Option<&Path>) -> anyh
     Ok(())
 }
 
-async fn run_unmanaged(program: &Path, raw_args: &[String], cwd: &Path) -> anyhow::Result<i32> {
-    let status = Command::new(program)
-        .args(raw_args)
-        .current_dir(cwd)
+async fn run_unmanaged(req: &ExecutionRequest) -> anyhow::Result<i32> {
+    #[cfg(unix)]
+    if let Some(depth) = req.shim_depth {
+        return Ok(crate::cmd::shim::exec_runner(
+            &req.program,
+            &req.raw_args,
+            &req.cwd,
+            depth,
+        ));
+    }
+    let status = Command::new(&req.program)
+        .args(&req.raw_args)
+        .current_dir(&req.cwd)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -907,7 +926,10 @@ async fn run_unmanaged(program: &Path, raw_args: &[String], cwd: &Path) -> anyho
     match status {
         Ok(st) => Ok(exit_code_from_std_status(st)),
         Err(err) => {
-            eprintln!("[tinycorgi] failed to execute {}: {err}", program.display());
+            eprintln!(
+                "[tinycorgi] failed to execute {}: {err}",
+                req.program.display()
+            );
             Ok(127)
         }
     }

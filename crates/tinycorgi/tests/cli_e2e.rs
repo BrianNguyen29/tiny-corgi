@@ -304,6 +304,58 @@ async fn explain_json_matches_schema_contract() {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn shim_manages_cargo_and_preserves_explicit_workers() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    let socket = root.join("ipc/test.sock");
+    let config = root.join("host.toml");
+    let shims = root.join("shims");
+    let real = root.join("real");
+    fs::create_dir(&real).expect("real runner directory");
+    fs::write(&config, "[host]\nmemory_reserve_mb = 256\nunknown_job_mb = 256\n[policy]\non_daemon_unavailable = 'fail'\n").expect("test config");
+    write_executable(
+        &real.join("cargo"),
+        "#!/bin/sh\nprintf '%s:%s:%s' \"$TINYCORGI_LEASE\" \"$2\" \"$3\"\nexit 42\n",
+    );
+    assert!(
+        Command::new(tinycorgi_bin())
+            .args(["shim", "install", "--dir"])
+            .arg(&shims)
+            .output()
+            .expect("install shims")
+            .status
+            .success()
+    );
+    let daemon = start_test_daemon_with_config(&socket, Some(&config)).await;
+    let path = std::env::join_paths([shims.clone(), real]).expect("fixture PATH");
+    let output = timeout_output(
+        tokio::process::Command::new(shims.join("cargo"))
+            .args(["test", "-j", "1"])
+            .current_dir(root)
+            .env("PATH", path)
+            .env("TINYCORGI_SOCKET", &socket)
+            .env("TINYCORGI_SLICE", test_slice(&socket))
+            .env("TINYCORGI_DISABLE_AUTOSTART", "1")
+            .env_remove("TINYCORGI_LEASE")
+            .env_remove("TINYCORGI_SHIM_DEPTH"),
+    )
+    .await;
+    stop_test_daemon(daemon).await;
+    let stdout = String::from_utf8(output.stdout).expect("fixture output");
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.starts_with("tc_") && stdout.ends_with(":-j:1"),
+        "{stdout}"
+    );
+}
+
+#[cfg(unix)]
 async fn timeout_output(command: &mut tokio::process::Command) -> std::process::Output {
     tokio::time::timeout(
         std::time::Duration::from_secs(12),
