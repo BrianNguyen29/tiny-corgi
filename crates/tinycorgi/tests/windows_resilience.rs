@@ -264,6 +264,65 @@ async fn git(cwd: &Path, args: &[&str]) {
     );
 }
 
+#[tokio::test]
+async fn windows_repo_hints_cannot_raise_host_limits() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    git(root, &["init", "-q"]).await;
+    let config = root.join("config.toml");
+    let endpoint = root.join("clamp.sock");
+    let db = root.join("history.db");
+    std::fs::write(&config, "[host]\nmemory_reserve_mb = 256\nmax_managed_memory_pct = 25\nunknown_job_mb = 256\ndefault_max_workers = 1\n[policy]\non_daemon_unavailable = 'fail'\ndefault_deadline_sec = 10\nkill_grace_sec = 1\n").expect("host limits");
+    std::fs::write(root.join(".tinycorgi.toml"), "schema_version = 1\n[[profile]]\nname = 'large-hint'\nrunner = 'generic'\nmax_workers = 128\nmemory_mb_hint = 999999\ndeadline_sec = 999999\nlocks = ['repo:clamp-fixture']\n").expect("oversized repo hints");
+    let mut daemon = start_daemon(&endpoint, &config, &db, "0").await;
+    let marker = root.join("hold.started");
+    let mut client =
+        spawn_fixture(workload_command(&endpoint, &config, &marker, "hold").current_dir(root));
+    let info = wait_for_file(&marker).await;
+    let lease = info.split_whitespace().next().expect("lease ID");
+    let snapshot = status(&endpoint).await.expect("active lease status");
+    let job = snapshot
+        .running
+        .iter()
+        .find(|job| job.lease_id.as_str() == lease)
+        .expect("fixture running");
+    assert_eq!(job.allocated_workers, 1);
+    let pool_mb = snapshot.mem_total_mb / 4;
+    assert!((pool_mb.saturating_sub(2)..=pool_mb).contains(&job.reservation_mb));
+    assert!(snapshot.locks.iter().any(
+        |lock| lock.lease_id == job.lease_id && lock.lock.as_str().ends_with(":clamp-fixture")
+    ));
+    assert!(
+        !timeout(Duration::from_secs(14), client.wait())
+            .await
+            .expect("cannot exceed host deadline")
+            .expect("client exit")
+            .success()
+    );
+    let explain = cli()
+        .args(["explain", lease, "--json", "--db"])
+        .arg(&db)
+        .output()
+        .await
+        .expect("read native timeout diagnosis");
+    assert!(
+        explain.status.success(),
+        "{}",
+        String::from_utf8_lossy(&explain.stderr)
+    );
+    let diagnosis: tinycorgi_protocol::DiagnosisPayload =
+        serde_json::from_slice(&explain.stdout).expect("timeout diagnosis schema");
+    assert_eq!(
+        diagnosis.classification,
+        tinycorgi_protocol::OutcomeClass::Timeout
+    );
+    assert_eq!(
+        status(&endpoint).await.expect("final status").locks.len(),
+        0
+    );
+    daemon.kill().await.expect("stop clamping fixture daemon");
+}
+
 async fn make_worktrees(root: &Path) -> [std::path::PathBuf; 3] {
     let repo = root.join("repo");
     let sibling = root.join("sibling");
