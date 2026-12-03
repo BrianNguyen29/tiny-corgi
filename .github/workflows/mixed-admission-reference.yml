@@ -46,8 +46,8 @@ jobs:
       RUSTUP_TOOLCHAIN: '1.100.0'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
-      RUST_FIXTURE_REV: 0621a9a44376a784dd927e312c533f65b91d2b19
-      PYTHON_FIXTURE_REV: 096c8d42545d3b68ea21a4f890fb2b2d8979c0bd
+      RUST_FIXTURE_REV: 44a6ecab7abda459492e5f0307c106d575036f40
+      PYTHON_FIXTURE_REV: 672971d66a2ef9f85151e53283113f33d642dabd
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
       - name: Prepare the VM and verify the shared cgroup
