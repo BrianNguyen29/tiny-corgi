@@ -15,6 +15,16 @@ if [[ -n "$repo" ]]; then
     test "$(stat -c %d "$work")" = "$(stat -c %d "$repo")"
 fi
 export TINYCORGI_IO_REPO="$repo"
+background=${TINYCORGI_IO_BACKGROUND:-cargo}
+if [[ "$background" != cargo && ( "$background" != fio || -z "$repo" ) ]]; then
+    printf '%s\n' 'TINYCORGI_IO_BACKGROUND must be cargo, or fio with TINYCORGI_IO_REPO' >&2
+    exit 64
+fi
+export TINYCORGI_IO_BACKGROUND="$background"
+if [[ "$background" == fio ]] && ! command -v fio >/dev/null; then
+    printf '%s\n' '{"status":"INCOMPLETE","reason":"fio is unavailable"}' > report.json
+    exit 0
+fi
 latency_ms=${TINYCORGI_IO_LATENCY_MS:-}
 if [[ -n "$latency_ms" && ! "$latency_ms" =~ ^[1-9][0-9]{0,3}$ ]]; then
     printf 'TINYCORGI_IO_LATENCY_MS must be between 1 and 9999\n' >&2
@@ -97,10 +107,20 @@ if role == 'sample':
                     path = root / ('io.' + name)
                     if path.exists():
                         fields[name] = path.read_text().strip()
+                pressure = root / 'io.pressure'
+                if pressure.is_file():
+                    fields['pressure_us'] = {
+                        row.split()[0]: int(row.rsplit('total=', 1)[1])
+                        for row in pressure.read_text().splitlines()
+                    }
                 scopes[scope] = fields
             except FileNotFoundError:
                 scopes[scope] = None
-        print(json.dumps(dict(ns=time.monotonic_ns(), scopes=scopes)), flush=True)
+        disk = next((row.split()[3:] for row in Path('/proc/diskstats').read_text().splitlines()
+                     if ':'.join(row.split()[:2]) == device), [])
+        print(json.dumps(dict(ns=time.monotonic_ns(), scopes=scopes,
+                              disk_inflight=int(disk[8]) if len(disk) >= 11 else None,
+                              disk_weighted_ms=int(disk[10]) if len(disk) >= 11 else None)), flush=True)
         if (Path.cwd() / 'done').exists():
             break
         time.sleep(0.1)
@@ -127,6 +147,11 @@ if repo:
                 subprocess.run(['git', '-C', repo, '--no-optional-locks', 'status', '--porcelain',
                                 '--untracked-files=no'], check=True, stdout=subprocess.DEVNULL)
                 samples.append((before, time.monotonic_ns()))
+    elif os.environ['TINYCORGI_IO_BACKGROUND'] == 'fio':
+        subprocess.run(['fio', '--name=queue-load', '--filename=load.data', '--size=128m',
+                        '--rw=randwrite', '--bs=128k', '--direct=1', '--ioengine=libaio', '--iodepth=32',
+                        '--io_size=2g', '--output-format=json', '--output=fio.json'], check=True)
+        samples.append((started, time.monotonic_ns()))
     else:
         subprocess.run(['cargo', '+1.100.0', 'build', '--offline', '--locked', '-p', 'tinycorgi', '-j', '4'],
                        check=True, cwd=repo, stdout=sys.stderr, env={**os.environ,
@@ -165,6 +190,9 @@ if [[ -n "$repo" ]]; then command_timeout=240; sampler_timeout=255; fi
 for pair in 1 2 3 4; do
     order=(control treatment)
     if (( pair % 2 == 0 )); then order=(treatment control); fi
+    if [[ -n "$repo" ]]; then
+        if (( pair % 2 == 0 )); then order+=(idle); else order=(idle "${order[@]}"); fi
+    fi
     for policy in "${order[@]}"; do
         probe_properties=(-p IOWeight=100)
         if [[ "$policy" == treatment ]]; then
@@ -182,8 +210,12 @@ for pair in 1 2 3 4; do
             sampler_pid=$!
             timeout "$command_timeout" systemd-run --user --scope --quiet --unit="$probe" --slice="$slice" "${probe_properties[@]}" python3 "$python_tool" probe > probe.json 2> probe.stderr &
             probe_pid=$!
-            timeout "$command_timeout" systemd-run --user --scope --quiet --unit="$load" --slice="$slice" -p IOWeight=100 python3 "$python_tool" load "$load_writes" > load.json 2> load.stderr &
-            load_pid=$!
+            if [[ "$policy" != idle ]]; then
+                timeout "$command_timeout" systemd-run --user --scope --quiet --unit="$load" --slice="$slice" -p IOWeight=100 python3 "$python_tool" load "$load_writes" > load.json 2> load.stderr &
+                load_pid=$!
+            else
+                touch ready-load
+            fi
             for (( attempt=0; attempt<100; attempt++ )); do
                 [[ -f ready-probe && -f ready-load ]] && break
                 sleep 0.05
@@ -192,7 +224,7 @@ for pair in 1 2 3 4; do
             probe_status=0
             load_status=0
             wait "$probe_pid" || probe_status=$?
-            wait "$load_pid" || load_status=$?
+            if [[ "$policy" != idle ]]; then wait "$load_pid" || load_status=$?; fi
             touch ./done
             wait "$sampler_pid"
             printf '%s %s\n' "$probe_status" "$load_status" > statuses
@@ -205,11 +237,18 @@ for pair in 1 2 3 4; do
         )
     done
 done
-python3 - "$controller" "$probe" "$load" "$latency_ms" "$treatment_weight" "$repo" <<'PY'
+python3 - "$controller" "$probe" "$load" "$latency_ms" "$treatment_weight" "$repo" "$background" <<'PY'
 import json, math, sys
 from pathlib import Path
 
-device, probe_scope, load_scope, latency_ms, treatment_weight, repo = sys.argv[1:]
+device, probe_scope, load_scope, latency_ms, treatment_weight, repo, background = sys.argv[1:]
+
+
+def p95(samples):
+    ordered = sorted(samples)
+    return ordered[math.ceil(0.95 * (len(ordered) - 1))]
+
+
 arms = {}
 for path in sorted(Path.cwd().glob('pair-*')):
     _, number, policy = path.name.split('-')
@@ -222,55 +261,91 @@ for path in sorted(Path.cwd().glob('pair-*')):
         if (path / 'statuses').read_text().split() != ['0', '0']:
             raise ValueError('peer workload failed')
         probe = json.loads((path / 'probe.json').read_text())
-        load = json.loads((path / 'load.json').read_text())
-        lo = max(probe['started_ns'], load['started_ns'])
-        hi = min(probe['finished_ns'], load['finished_ns'])
-        if lo >= hi:
-            raise ValueError('no simultaneous peer activity')
-        stat = [json.loads(line)['scopes'] for line in (path / 'io-stat.jsonl').read_text().splitlines()]
-        for role, expected in ((probe_scope, weight), (load_scope, 100)):
-            rows = [sample[role] for sample in stat if sample[role] and sample[role]['stat']]
+        if len(probe['latencies_ns']) != 160:
+            raise ValueError('incomplete foreground samples')
+        stats = [json.loads(line) for line in (path / 'io-stat.jsonl').read_text().splitlines()]
+        roles = [(probe_scope, weight, 'probe')]
+        if policy != 'idle':
+            roles.append((load_scope, 100, 'load'))
+        for role, expected, label in roles:
+            rows = [sample['scopes'][role] for sample in stats
+                    if sample['scopes'][role] and sample['scopes'][role]['stat']]
             counters = [dict(field.split('=') for field in row['stat'].split()[1:]) for row in rows]
             fields = ('rbytes', 'wbytes') if repo and role == probe_scope else ('wbytes',)
             if not any(sum(int(c.get(field, 0)) for field in fields) > 0 for c in counters):
                 raise ValueError('no I/O for the peer recorded on the workspace queue')
+            for field in ('rbytes', 'wbytes'):
+                data[f'{label}_queue_{field}'] = max(int(counter.get(field, 0)) for counter in counters)
             if not any(row.get('weight') == f'default {expected}' for row in rows):
                 raise ValueError('requested weight not verified')
             if role == probe_scope and target is not None:
                 targets = [entry.split() for row in rows for entry in row.get('latency', '').splitlines()]
                 if not any(entry and entry[0] == device and f'target={target}' in entry[1:] for entry in targets):
                     raise ValueError('requested latency target not verified')
-        latencies = sorted(probe['latencies_ns'])
-        if len(latencies) != 160 or not load['latencies_ns']:
-            raise ValueError('incomplete foreground or background samples')
-        overlap_samples = sorted(end - start for start, end in probe['samples_ns'] if lo <= start <= end <= hi)
+        data['p95_ns'] = p95(probe['latencies_ns'])
+        if policy == 'idle':
+            data['eligible'] = True
+            continue
+        load = json.loads((path / 'load.json').read_text())
+        if not load['latencies_ns']:
+            raise ValueError('incomplete background samples')
+        lo = max(probe['started_ns'], load['started_ns'])
+        hi = min(probe['finished_ns'], load['finished_ns'])
+        if lo >= hi:
+            raise ValueError('no simultaneous peer activity')
+        overlap_samples = [end - start for start, end in probe['samples_ns'] if lo <= start <= end <= hi]
         load_duration_ns = load['finished_ns'] - load['started_ns']
-        data.update(p95_ns=latencies[math.ceil(0.95 * (len(latencies) - 1))], overlap_ns=hi - lo,
-                    overlap_samples=len(overlap_samples), load_duration_ns=load_duration_ns,
-                    load_bytes=len(load['latencies_ns']) * load['block_bytes'],
+        data.update(overlap_ns=hi - lo, overlap_samples=len(overlap_samples), load_duration_ns=load_duration_ns,
+                    load_bytes=(data['load_queue_rbytes'] + data['load_queue_wbytes'] if repo else
+                                len(load['latencies_ns']) * load['block_bytes']),
                     makespan_ns=max(probe['finished_ns'], load['finished_ns'])
                     - min(probe['started_ns'], load['started_ns']))
+        window = [row for row in stats if lo <= row['ns'] <= hi]
+        disk = [row for row in window if row['disk_weighted_ms'] is not None]
+        if len(disk) >= 2 and disk[-1]['ns'] > disk[0]['ns']:
+            data['overlap_mean_queue_depth'] = ((disk[-1]['disk_weighted_ms'] - disk[0]['disk_weighted_ms'])
+                                                * 1e6 / (disk[-1]['ns'] - disk[0]['ns']))
+        background_rows = [(row['ns'], row['scopes'][load_scope]) for row in window
+                           if row['scopes'][load_scope] and row['scopes'][load_scope]['stat']]
+        if len(background_rows) >= 2 and background_rows[-1][0] > background_rows[0][0]:
+            (first_ns, first), (last_ns, last) = background_rows[0], background_rows[-1]
+            elapsed_ns = last_ns - first_ns
+            first_io, last_io = (dict(field.split('=') for field in row['stat'].split()[1:])
+                                 for row in (first, last))
+            delta = sum(int(last_io.get(field, 0)) - int(first_io.get(field, 0)) for field in ('rbytes', 'wbytes'))
+            data['overlap_background_bytes_per_sec'] = delta * 1e9 / elapsed_ns
+            if 'pressure_us' in first and 'pressure_us' in last:
+                stalled = last['pressure_us']['some'] - first['pressure_us']['some']
+                data['overlap_background_io_some_fraction'] = stalled * 1000 / elapsed_ns
         if len(overlap_samples) < 100:
             raise ValueError('fewer than 100 foreground samples wholly inside peer overlap')
-        data.update(eligible=True, overlap_p95_ns=overlap_samples[math.ceil(0.95 * (len(overlap_samples) - 1))])
+        if repo and background == 'fio' and (data.get('overlap_mean_queue_depth', 0) < 1 or
+                                             data.get('overlap_background_bytes_per_sec', 0) <= 0 or
+                                             data.get('overlap_background_io_some_fraction', 0) < 0.05):
+            raise ValueError('fio overlap lacks queue depth, throughput or I/O pressure evidence')
+        data.update(eligible=True, overlap_p95_ns=p95(overlap_samples))
     except (OSError, ValueError, KeyError) as error:
         data['reason'] = str(error)
 pairs = []
 for pair in range(1, 5):
     base = arms.get((pair, 'control'))
     treatment = arms.get((pair, 'treatment'))
-    if base and treatment and base['eligible'] and treatment['eligible']:
+    idle = arms.get((pair, 'idle'))
+    if (base and treatment and base['eligible'] and treatment['eligible']
+            and (not repo or (idle and idle['eligible']))):
         pairs.append(dict(pair=pair, p95=treatment['p95_ns'] / base['p95_ns'],
+                          control_vs_idle_p95=base['overlap_p95_ns'] / idle['p95_ns'] if idle else None,
+                          treatment_vs_idle_p95=treatment['overlap_p95_ns'] / idle['p95_ns'] if idle else None,
                           overlap_p95=treatment['overlap_p95_ns'] / base['overlap_p95_ns'],
                           background_duration=treatment['load_duration_ns'] / base['load_duration_ns'],
                           treatment_overlap_p95_ns=treatment['overlap_p95_ns'],
                           makespan=treatment['makespan_ns'] / base['makespan_ns']))
 devices = json.loads(Path('device.json').read_text())
 status = 'MEASURED' if len(pairs) == 4 else 'INCOMPLETE'
-if repo and not latency_ms and status == 'MEASURED':
-    status = 'PASS' if all(pair['treatment_overlap_p95_ns'] < 1_000_000
+if repo and status == 'MEASURED':
+    status = 'PASS' if all(pair['treatment_vs_idle_p95'] <= 1.10
                            and pair['background_duration'] <= 1.05 for pair in pairs) else 'FAIL'
-report = dict(status=status, **devices, workload='git_status_with_cargo_build' if repo else 'fsync',
+report = dict(status=status, **devices, workload=f'git_status_with_{background}' if repo else 'fsync',
               control='latency' if latency_ms else 'weight', arms=list(arms.values()), pairs=pairs)
 Path('report.json').write_text(json.dumps(report, indent=2) + '\n')
 PY
