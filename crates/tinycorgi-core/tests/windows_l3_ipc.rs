@@ -678,6 +678,7 @@ async fn windows_named_pipe_rejects_remote_and_enforces_dacl() {
             explicit_workers: None,
             max_workers_cap: 4,
             memory_mb_hint: None,
+            deadline_sec: None,
             locks: Vec::new(),
             origin: IngressOrigin::CliRun,
             client_pid: std::process::id(),

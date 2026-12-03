@@ -24,6 +24,23 @@ fn tinycorgi_bin() -> &'static str {
     env!("CARGO_BIN_EXE_tinycorgi")
 }
 
+/// Fully scoped form of a `repo:` lock requested from this test's working directory (`S2.3`).
+fn repo_lock(resource: &str) -> String {
+    let cwd = std::env::current_dir().expect("test working directory");
+    format!(
+        "repo:{}:{resource}",
+        tinycorgi_core::fingerprint::resolve_repo_id(&cwd)
+    )
+}
+
+/// Reports whether the daemon holds this test's scoped `repo:build` lock.
+fn holds_build_lock(snapshot: &HostStatusSnapshot) -> bool {
+    snapshot
+        .locks
+        .iter()
+        .any(|lock| lock.lock.as_str() == repo_lock("build"))
+}
+
 async fn start_daemon_with_env(sock: &Path, slice: &str, extra_env: &[(&str, &str)]) -> Child {
     let mut cmd = Command::new(tinycorgi_bin());
     let config = sock.with_extension("toml");
@@ -169,7 +186,7 @@ async fn daemon_crash_and_reannounce_preserves_running_jobs() {
     // Confirm daemon1 tracks job1 & lock before crashing it.
     let snap1 = query_status(&sock).await.expect("status from daemon1");
     assert_eq!(snap1.running.len(), 1);
-    assert!(snap1.locks.iter().any(|l| l.lock.as_str() == "repo:build"));
+    assert!(holds_build_lock(&snap1));
 
     // Hard-kill daemon1 (SIGKILL) while job1 is running.
     daemon1.kill().await.expect("sigkill daemon1");
@@ -187,7 +204,7 @@ async fn daemon_crash_and_reannounce_preserves_running_jobs() {
     for _ in 0..80 {
         if let Some(snap2) = query_status(&sock).await
             && snap2.running.len() == 1
-            && snap2.locks.iter().any(|l| l.lock.as_str() == "repo:build")
+            && holds_build_lock(&snap2)
         {
             restored = true;
             break;
@@ -402,6 +419,7 @@ async fn send_dummy_lease_request(stream: &mut tokio::net::UnixStream, worktree:
             explicit_workers: Some(1),
             max_workers_cap: 1,
             memory_mb_hint: None,
+            deadline_sec: None,
             locks: Vec::new(),
             origin: IngressOrigin::CliRun,
             client_pid: std::process::id(),
@@ -805,6 +823,7 @@ async fn request_fixture_lease(
             explicit_workers: Some(1),
             max_workers_cap: 1,
             memory_mb_hint: None,
+            deadline_sec: None,
             locks,
             origin: IngressOrigin::CliRun,
             client_pid: std::process::id(),

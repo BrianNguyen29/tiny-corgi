@@ -1152,6 +1152,7 @@ mod tests {
         let lock = LockKey::try_new("repo:build").expect("lock");
 
         let mut req1 = make_req(1, "s1", "cargo", Priority::Normal, 0);
+        let fingerprint = req1.fingerprint.clone();
         req1.locks = vec![lock.clone()];
         state.enqueue(req1);
 
@@ -1179,12 +1180,7 @@ mod tests {
         let mut restarted = SchedulerState::new(base_pressure(12_000));
         let announced = tinycorgi_protocol::ReannouncedLease {
             lease_id: lease_id.clone(),
-            fingerprint: Fingerprint {
-                repo_id: "repo_a".into(),
-                runner: "cargo".into(),
-                subcommand: "test".into(),
-                normalized_target: "all".into(),
-            },
+            fingerprint,
             session_id: SessionId::try_new("s1").expect("session"),
             reservation_mb: 2048,
             allocated_workers: 4,
@@ -1195,6 +1191,7 @@ mod tests {
                 start_time_ticks: 99,
             },
             started_at_unix_s: 1_700_000_000,
+            deadline_sec: None,
         };
         restarted
             .reannounce_lease(

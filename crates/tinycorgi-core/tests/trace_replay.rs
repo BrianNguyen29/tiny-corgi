@@ -297,6 +297,7 @@ impl ReplayCtx {
                         start_time_ticks: 1,
                     },
                     started_at_unix_s: 0,
+                    deadline_sec: None,
                 },
             ),
         }

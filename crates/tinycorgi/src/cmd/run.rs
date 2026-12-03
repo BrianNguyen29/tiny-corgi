@@ -32,9 +32,9 @@ impl From<PriorityArg> for Priority {
 /// CLI flags for `tinycorgi run -- <command> [args...]`.
 #[derive(Debug, Args)]
 pub struct RunArgs {
-    /// Scheduling priority class.
-    #[arg(long, value_enum, default_value_t = PriorityArg::Normal)]
-    pub priority: PriorityArg,
+    /// Scheduling priority class; omit to accept a host-clamped repo hint or `normal` default.
+    #[arg(long, value_enum)]
+    pub priority: Option<PriorityArg>,
     /// Exclusive lock key(s) required while executing (`host:...`, `repo:...`, `worktree:...`).
     #[arg(long = "lock")]
     pub locks: Vec<String>,
@@ -62,7 +62,7 @@ pub async fn execute(args: RunArgs) -> anyhow::Result<i32> {
         program: PathBuf::from(&args.command[0]),
         raw_args: args.command[1..].to_vec(),
         cwd,
-        priority: Priority::from(args.priority),
+        priority: args.priority.map(Priority::from),
         locks: args.locks,
         no_autostart: args.no_autostart,
         socket: args.socket,

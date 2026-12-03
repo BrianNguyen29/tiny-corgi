@@ -4,14 +4,18 @@
 //! `std::process::Command::new`; user workloads are always spawned locally by client executors.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use clap::Args;
-use tinycorgi_core::estimator::{HistoricalRunSample, MemoryModel, historical_p90_at};
+use tinycorgi_core::diagnostics::{log_evidence, redact_secrets};
+use tinycorgi_core::estimator::{
+    HistoricalRunSample, MEMORY_SAFETY_FACTOR, MemoryModel, historical_p90_at,
+};
 use tinycorgi_core::ipc::{read_frame, write_frame};
+use tinycorgi_core::locks::normalize_lock_keys;
 use tinycorgi_core::platform::{PlatformBackend, PlatformError, current_backend};
 use tinycorgi_core::scheduler::{
     HostPressureSample, QueuedRequest, ScheduleDecision, SchedulerState, decide,
@@ -383,6 +387,7 @@ where
         explicit_workers,
         max_workers_cap,
         memory_mb_hint,
+        deadline_sec,
         locks,
         origin,
         client_pid,
@@ -404,6 +409,7 @@ where
             explicit_workers,
             max_workers_cap,
             memory_mb_hint,
+            deadline_sec,
             locks,
             origin,
             client_identity: (client_start_time != 0).then_some((client_pid, client_start_time)),
@@ -451,7 +457,7 @@ where
         cgroup_oom_kills,
         cgroup_memory_high_events,
         win32_job_memory_limit_hit,
-        matched_log_patterns,
+        matched_log_patterns: _,
         stderr_tail,
     } = msg
     else {
@@ -468,7 +474,6 @@ where
             cgroup_oom_kills,
             cgroup_memory_high_events,
             win32_job_memory_limit_hit,
-            matched_log_patterns,
             stderr_tail,
             pressure_at_report: None,
             reply,
@@ -520,6 +525,7 @@ struct EnqueuePayload {
     explicit_workers: Option<u32>,
     max_workers_cap: u32,
     memory_mb_hint: Option<u64>,
+    deadline_sec: Option<u64>,
     locks: Vec<LockKey>,
     origin: IngressOrigin,
     client_identity: Option<(u32, u64)>,
@@ -535,7 +541,6 @@ struct ReportPayload {
     cgroup_oom_kills: u64,
     cgroup_memory_high_events: u64,
     win32_job_memory_limit_hit: bool,
-    matched_log_patterns: Vec<String>,
     stderr_tail: String,
     pressure_at_report: Option<(HostPressureSample, u32)>,
     reply: oneshot::Sender<DaemonMsg>,
@@ -609,12 +614,26 @@ impl DaemonActor {
         let capped_workers = payload
             .max_workers_cap
             .clamp(1, self.cfg.host.default_max_workers);
+        let memory_mb_hint = payload.memory_mb_hint.map(|hint| {
+            let pool_cap_mb = self
+                .state
+                .pressure
+                .mem_total_mb
+                .saturating_mul(u64::from(self.cfg.host.max_managed_memory_pct))
+                / 100;
+            hint.min((pool_cap_mb as f64 / MEMORY_SAFETY_FACTOR) as u64)
+        });
         let memory_model = MemoryModel::from_history_or_prior(
             &payload.fingerprint.runner,
             &history_slice,
-            payload.memory_mb_hint,
-            capped_workers,
+            memory_mb_hint,
+            payload.explicit_workers.unwrap_or(capped_workers),
             self.cfg.host.unknown_job_mb,
+        );
+        let locks = normalize_lock_keys(
+            &payload.locks,
+            &payload.fingerprint.repo_id,
+            Path::new(&payload.worktree_path),
         );
 
         self.pending.insert(
@@ -637,9 +656,9 @@ impl DaemonActor {
             explicit_workers: payload.explicit_workers,
             max_workers_cap: capped_workers,
             memory_model,
-            locks: payload.locks,
+            locks,
             origin: payload.origin,
-            deadline_sec: self.cfg.policy.default_deadline_sec,
+            deadline_sec: self.runtime_limit(payload.deadline_sec),
             enqueued_at: now,
             last_wait_reason: None,
         });
@@ -1018,6 +1037,11 @@ impl DaemonActor {
         }
     }
 
+    fn runtime_limit(&self, requested: Option<u64>) -> u64 {
+        let default = self.cfg.policy.default_deadline_sec;
+        requested.unwrap_or(default).clamp(10, default)
+    }
+
     fn issued_here(&self, lease_id: &LeaseId) -> bool {
         lease_id
             .as_str()
@@ -1055,9 +1079,7 @@ impl DaemonActor {
                 0
             };
             let remaining_sec = self
-                .cfg
-                .policy
-                .default_deadline_sec
+                .runtime_limit(announced.deadline_sec)
                 .saturating_sub(elapsed_sec);
             match self.state.reannounce_lease(announced, remaining_sec, now) {
                 Ok(()) => {
@@ -1205,12 +1227,13 @@ impl DaemonActor {
             });
         }
 
-        for pattern in &report.matched_log_patterns {
-            evidence.push(Evidence::MatchedLogPattern {
-                pattern: pattern.clone(),
-                excerpt: report.stderr_tail.lines().last().unwrap_or("").to_string(),
-            });
-        }
+        let log_outcome = if report.exit_code == Some(0) {
+            None
+        } else {
+            let (outcome, matches) = log_evidence(&report.stderr_tail);
+            evidence.extend(matches);
+            outcome
+        };
 
         let is_oom = report.cgroup_oom_kills > 0 || report.win32_job_memory_limit_hit;
         let classification = if is_oom {
@@ -1232,7 +1255,7 @@ impl DaemonActor {
         } else if report.exit_code == Some(0) {
             OutcomeClass::Passed
         } else {
-            OutcomeClass::TestFailure
+            log_outcome.unwrap_or(OutcomeClass::TestFailure)
         };
 
         let recommended_action = recommend_for_outcome(classification, allocated_workers);
@@ -1243,7 +1266,12 @@ impl DaemonActor {
             session_id,
             fingerprint,
             execution: ExecutionSummary {
-                command: meta.map_or_else(Vec::new, |m| m.raw_command.clone()),
+                command: meta.map_or_else(Vec::new, |m| {
+                    m.raw_command
+                        .iter()
+                        .map(|arg| redact_secrets(arg))
+                        .collect()
+                }),
                 cwd: meta.map_or_else(String::new, |m| m.worktree_path.clone()),
                 allocated_workers,
                 explicit_workers: meta.and_then(|m| m.explicit_workers),
@@ -1546,6 +1574,18 @@ fn recommend_for_outcome(outcome: OutcomeClass, workers: u32) -> RecommendedActi
                 ),
             }
         }
+        OutcomeClass::PortOrLockConflict => RecommendedAction {
+            action_type: RecommendedActionType::AddScopedLock,
+            suggested_workers: None,
+            suggested_locks: Vec::new(),
+            message: "A port or lock conflict was reported. Identify the shared resource and use a scoped lock for it.".into(),
+        },
+        OutcomeClass::RunnerWorkerCrashHang => RecommendedAction {
+            action_type: RecommendedActionType::IsolateWorkerFailure,
+            suggested_workers: Some(1),
+            suggested_locks: Vec::new(),
+            message: "The runner reported worker loss. Rerun with one worker to isolate the failure.".into(),
+        },
         OutcomeClass::Timeout => RecommendedAction {
             action_type: RecommendedActionType::CheckDeadlockOrHang,
             suggested_workers: None,

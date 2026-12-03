@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use thiserror::Error;
 use tinycorgi_protocol::{DiagnosisPayload, Fingerprint, OutcomeClass};
 
@@ -199,6 +199,16 @@ impl HistoryStore {
             }
             Err(err) => Err(err),
         }
+    }
+
+    /// Opens existing history for diagnostic queries without creating or recovering the database.
+    pub fn open_read_only(path: &Path) -> Result<Self, StoreError> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(std::time::Duration::from_secs(3))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            conn,
+        })
     }
 
     /// Returns the path backing this store.

@@ -1,9 +1,12 @@
 //! Core scheduling, estimation, runner shaping, diagnostics, and platform containment.
 
 pub mod adapters;
+pub mod config_loader;
+pub mod diagnostics;
 pub mod estimator;
 pub mod fingerprint;
 pub mod ipc;
+pub mod locks;
 pub mod platform;
 pub mod scheduler;
 pub mod scheduler_trace;

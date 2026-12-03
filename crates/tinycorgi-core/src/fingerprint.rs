@@ -77,11 +77,11 @@ pub fn build_fingerprint(
     subcommand: &str,
     raw_args: &[String],
 ) -> Fingerprint {
-    let normalized_target = normalize_target_args(raw_args);
+    let normalized_target = crate::diagnostics::redact_secrets(&normalize_target_args(raw_args));
     Fingerprint {
         repo_id: repo_id.to_string(),
         runner: runner.to_string(),
-        subcommand: subcommand.to_string(),
+        subcommand: crate::diagnostics::redact_secrets(subcommand),
         normalized_target,
     }
 }
@@ -146,7 +146,7 @@ fn collapse_leaf_test_path(arg: &str) -> String {
     arg.to_string()
 }
 
-fn stable_hash(input: &str) -> u64 {
+pub(crate) fn stable_hash(input: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     input.hash(&mut hasher);
     hasher.finish()
