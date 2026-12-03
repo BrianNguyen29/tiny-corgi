@@ -93,6 +93,7 @@ import time
 from pathlib import Path
 
 role = sys.argv[1]
+background = os.environ['TINYCORGI_IO_BACKGROUND']
 if role == 'sample':
     parent, device, probe, load = sys.argv[2:]
     while True:
@@ -124,15 +125,14 @@ if role == 'sample':
                               disk_weighted_ms=int(disk[10]) if len(disk) >= 11 else None)), flush=True)
         if (Path.cwd() / 'done').exists():
             break
-        time.sleep(0.1)
+        time.sleep(0.025 if background == 'fio' else 0.1)
     sys.exit(0)
 
-background = os.environ['TINYCORGI_IO_BACKGROUND']
 barrier = Path.cwd() / ('release-load' if background == 'fio' and role == 'load' else 'release')
 (Path.cwd() / ('ready-' + role)).touch()
 start = time.monotonic()
 while not barrier.exists():
-    if time.monotonic() - start > 10:
+    if time.monotonic() - start > (30 if background == 'fio' else 10):
         sys.exit('peer failed to become ready')
     time.sleep(0.01)
 repo = os.environ['TINYCORGI_IO_REPO']
@@ -226,8 +226,9 @@ for pair in 1 2 3 4; do
             if [[ -f ready-probe && -f ready-load ]]; then
                 if [[ "$background" == fio && "$policy" != idle ]]; then
                     touch release-load
-                    for (( attempt=0; attempt<250; attempt++ )); do
-                        if awk -v dev="$controller" '$1 == dev { for (i=2; i<=NF; i++) if ($i ~ /^wbytes=/ && substr($i, 8)+0 >= 8388608) found=1 } END { exit !found }' "$parent/$load/io.stat" 2>/dev/null; then
+                    for (( attempt=0; attempt<1000; attempt++ )); do
+                        # Wait for the same 256 MiB of device writes before timing Git in each arm.
+                        if awk -v dev="$controller" '$1 == dev { for (i=2; i<=NF; i++) if ($i ~ /^wbytes=/ && substr($i, 8)+0 >= 268435456) found=1 } END { exit !found }' "$parent/$load/io.stat" 2>/dev/null; then
                             touch release
                             break
                         fi
