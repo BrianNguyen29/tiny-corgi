@@ -126,7 +126,8 @@ if role == 'sample':
         time.sleep(0.1)
     sys.exit(0)
 
-barrier = Path.cwd() / 'release'
+background = os.environ['TINYCORGI_IO_BACKGROUND']
+barrier = Path.cwd() / ('release-load' if background == 'fio' and role == 'load' else 'release')
 (Path.cwd() / ('ready-' + role)).touch()
 start = time.monotonic()
 while not barrier.exists():
@@ -147,7 +148,7 @@ if repo:
                 subprocess.run(['git', '-C', repo, '--no-optional-locks', 'status', '--porcelain',
                                 '--untracked-files=no'], check=True, stdout=subprocess.DEVNULL)
                 samples.append((before, time.monotonic_ns()))
-    elif os.environ['TINYCORGI_IO_BACKGROUND'] == 'fio':
+    elif background == 'fio':
         subprocess.run(['fio', '--name=queue-load', '--filename=load.data', '--size=128m',
                         '--rw=randwrite', '--bs=128k', '--direct=1', '--ioengine=libaio', '--iodepth=32',
                         '--io_size=2g', '--output-format=json', '--output=fio.json'], check=True)
@@ -211,6 +212,7 @@ for pair in 1 2 3 4; do
             timeout "$command_timeout" systemd-run --user --scope --quiet --unit="$probe" --slice="$slice" "${probe_properties[@]}" python3 "$python_tool" probe > probe.json 2> probe.stderr &
             probe_pid=$!
             if [[ "$policy" != idle ]]; then
+                if [[ "$background" == fio ]]; then fallocate -l 128M load.data; fi
                 timeout "$command_timeout" systemd-run --user --scope --quiet --unit="$load" --slice="$slice" -p IOWeight=100 python3 "$python_tool" load "$load_writes" > load.json 2> load.stderr &
                 load_pid=$!
             else
@@ -220,7 +222,20 @@ for pair in 1 2 3 4; do
                 [[ -f ready-probe && -f ready-load ]] && break
                 sleep 0.05
             done
-            if [[ -f ready-probe && -f ready-load ]]; then touch release; fi
+            if [[ -f ready-probe && -f ready-load ]]; then
+                if [[ "$background" == fio && "$policy" != idle ]]; then
+                    touch release-load
+                    for (( attempt=0; attempt<250; attempt++ )); do
+                        if awk -v dev="$controller" '$1 == dev { for (i=2; i<=NF; i++) if ($i ~ /^wbytes=/ && substr($i, 8)+0 >= 8388608) found=1 } END { exit !found }' "$parent/$load/io.stat" 2>/dev/null; then
+                            touch release
+                            break
+                        fi
+                        sleep 0.02
+                    done
+                else
+                    touch release
+                fi
+            fi
             probe_status=0
             load_status=0
             wait "$probe_pid" || probe_status=$?
