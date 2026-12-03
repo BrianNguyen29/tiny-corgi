@@ -42,9 +42,18 @@ fn holds_build_lock(snapshot: &HostStatusSnapshot) -> bool {
 }
 
 async fn start_daemon_with_env(sock: &Path, slice: &str, extra_env: &[(&str, &str)]) -> Child {
+    start_daemon_with_policy(sock, slice, extra_env, "").await
+}
+
+async fn start_daemon_with_policy(
+    sock: &Path,
+    slice: &str,
+    extra_env: &[(&str, &str)],
+    policy: &str,
+) -> Child {
     let mut cmd = Command::new(tinycorgi_bin());
     let config = sock.with_extension("toml");
-    fs::write(&config, "[host]\nmemory_reserve_mb = 256\nunknown_job_mb = 256\n[policy]\nkill_grace_sec = 1\n[pressure]\nlinux_psi_memory_some_high = 100.0\nlinux_psi_memory_full_high = 100.0\n")
+    fs::write(&config, format!("[host]\nmemory_reserve_mb = 256\nunknown_job_mb = 256\n[policy]\nkill_grace_sec = 1\n{policy}\n[pressure]\nlinux_psi_memory_some_high = 100.0\nlinux_psi_memory_full_high = 100.0\n"))
         .expect("write test policy");
     cmd.args(["daemon", "--socket"])
         .arg(sock)
@@ -862,6 +871,7 @@ fn fixture_report(lease_id: LeaseId, peak_mb: Option<u64>) -> ClientMsg {
         cgroup_peak_mb: None,
         launch_failed: false,
         deadline_cpu: None,
+        verified_git_tree_hash: None,
         cgroup_oom_kills: 0,
         cgroup_memory_high_events: 0,
         win32_job_memory_limit_hit: false,
@@ -1330,6 +1340,204 @@ fn assert_jobs_still_running(jobs: &mut [(Child, PathBuf)], context: &str) {
             idx + 1
         );
     }
+}
+
+#[tokio::test]
+async fn rejected_shim_explains_expired_admission_without_starting_a_job() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    let sock = root.join("queue.sock");
+    let slice = format!("tinycorgi_reject_{}", std::process::id());
+    let daemon = start_daemon_with_policy(&sock, &slice, &[], "agent_max_queue_wait_sec = 5").await;
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root)
+            .status()
+            .await
+            .expect("git init")
+            .success()
+    );
+    fs::write(root.join(".tinycorgi.toml"), "schema_version = 1\n[[profile]]\nname = 'wait-for-build'\nrunner = 'cargo'\nlocks = ['host:fixture:admission']\n").expect("repo profile");
+    let bin = root.join("bin");
+    let shims = root.join("shims");
+    fs::create_dir(&bin).expect("create real runner directory");
+    let cargo = bin.join("cargo");
+    fs::write(&cargo, "#!/bin/sh\nprintf started > contender\n").expect("write fake Cargo");
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).expect("chmod fake Cargo");
+    assert!(
+        Command::new(tinycorgi_bin())
+            .args(["shim", "install", "--dir"])
+            .arg(&shims)
+            .output()
+            .await
+            .expect("install shim")
+            .status
+            .success()
+    );
+
+    let mut holder = Command::new(tinycorgi_bin())
+        .args(["run", "--no-autostart", "--socket"])
+        .arg(&sock)
+        .args([
+            "--lock",
+            "host:fixture:admission",
+            "--",
+            "/bin/sh",
+            "-c",
+            "printf %s \"$TINYCORGI_LEASE\" > holder; exec sleep 15",
+        ])
+        .current_dir(root)
+        .env_remove("TINYCORGI_LEASE")
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start lock holder");
+    let lease_id = wait_for_file(&root.join("holder"), 7_000).await;
+    let output = tokio::time::timeout(
+        Duration::from_secs(10),
+        Command::new(shims.join("cargo"))
+            .arg("test")
+            .env(
+                "PATH",
+                std::env::join_paths([shims.as_path(), bin.as_path(), Path::new("/usr/bin")])
+                    .expect("PATH"),
+            )
+            .env("TINYCORGI_SOCKET", &sock)
+            .env("XDG_CONFIG_HOME", root)
+            .env_remove("TINYCORGI_SHIM_DEPTH")
+            .env("TINYCORGI_SESSION_ID", "admission_contender")
+            .env_remove("TINYCORGI_LEASE")
+            .current_dir(root)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("shim rejected within deadline")
+    .expect("shim output");
+    assert_eq!(output.status.code(), Some(75));
+    assert_eq!(output.stdout, b"");
+    assert!(!root.join("contender").exists());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("lock 'host:fixture:admission' held"),
+        "{stderr}"
+    );
+    let id = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("[tinycorgi] diagnosis job="))
+        .expect("rejection prints diagnostic ID");
+    assert_admission_diagnosis(&sock, id).await;
+    let live = query_status(&sock).await.expect("status after rejection");
+    assert_eq!(live.running.len(), 1);
+    assert_eq!(live.locks.len(), 1);
+    assert_eq!(live.locks[0].lease_id.as_str(), lease_id);
+    let _ = holder.kill().await;
+    shutdown_daemon(daemon).await;
+}
+
+async fn assert_admission_diagnosis(sock: &Path, id: &str) {
+    assert!(id.starts_with("ta_"));
+    let result = Command::new(tinycorgi_bin())
+        .args(["explain", id, "--json", "--db"])
+        .arg(sock.with_extension("db"))
+        .output()
+        .await
+        .expect("explain admission");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&result.stdout).expect("diagnosis schema");
+    assert_eq!(json["job_id"], id);
+    assert_eq!(json["classification"], "Timeout");
+    assert_eq!(json["execution"]["allocated_workers"], 0);
+    assert_eq!(json["execution"]["reservation_mb"], 0);
+    assert!(json["execution"]["exit_code"].is_null());
+    assert_eq!(json["evidence"][0]["kind"], "AdmissionWaitExpired");
+}
+
+#[tokio::test]
+async fn flaky_candidate_requires_a_clean_tree_and_a_previous_test_failure() {
+    let tmp = TempDir::new().expect("tempdir");
+    let checkout = tmp.path().join("checkout");
+    fs::create_dir(&checkout).expect("create Git fixture");
+    fs::write(checkout.join("job.sh"), "exit \"$FIXTURE_STATUS\"\n").expect("write workload");
+    for args in [
+        &["init", "-q"][..],
+        &["add", "job.sh"][..],
+        &[
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "fixture",
+        ][..],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(&checkout)
+                .status()
+                .await
+                .expect("Git fixture setup")
+                .success()
+        );
+    }
+    let sock = tmp.path().join("flaky.sock");
+    let slice = format!("tinycorgi_flaky_{}", std::process::id());
+    let daemon = start_daemon_with_env(&sock, &slice, &[]).await;
+    for (code, dirty, expected) in [
+        (1, false, false),
+        (0, true, false),
+        (0, false, true),
+        (0, false, false),
+    ] {
+        let scratch = checkout.join("untracked-source");
+        if dirty {
+            fs::write(&scratch, "uncommitted source").expect("create dirty fixture");
+        }
+        let output = tokio::time::timeout(
+            Duration::from_secs(10),
+            Command::new(tinycorgi_bin())
+                .args(["run", "--no-autostart", "--socket"])
+                .arg(&sock)
+                .args(["--max-workers", "1", "--", "/bin/sh", "job.sh"])
+                .current_dir(&checkout)
+                .env_remove("TINYCORGI_LEASE")
+                .env("FIXTURE_STATUS", code.to_string())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("fixture completes")
+        .expect("fixture status");
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"");
+        let store = tinycorgi_core::store::HistoryStore::open_read_only(&sock.with_extension("db"))
+            .expect("open readonly history");
+        let diagnosis = store
+            .get_latest_diagnosis()
+            .expect("latest job")
+            .expect("diagnosis record");
+        assert_eq!(diagnosis.flaky_candidate, expected);
+        assert!(!diagnosis.retried);
+        if dirty {
+            fs::remove_file(scratch).expect("restore clean fixture");
+        }
+    }
+    shutdown_daemon(daemon).await;
 }
 
 #[tokio::test]

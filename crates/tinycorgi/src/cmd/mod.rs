@@ -6,5 +6,5 @@ pub mod doctor;
 pub mod explain;
 pub mod preset;
 pub mod run;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod shim;

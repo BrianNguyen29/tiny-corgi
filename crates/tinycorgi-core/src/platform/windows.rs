@@ -722,6 +722,10 @@ fn wait_job_drain(job: HANDLE, timeout: Duration) -> Result<bool, PlatformError>
 }
 
 fn job_active_processes(job: HANDLE) -> Option<u32> {
+    Some(job_accounting(job)?.ActiveProcesses)
+}
+
+fn job_accounting(job: HANDLE) -> Option<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION> {
     let mut accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
     let info_len = u32::try_from(size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>()).unwrap_or(0);
     // SAFETY: `accounting` is sized and aligned for `JobObjectBasicAccountingInformation`.
@@ -737,7 +741,7 @@ fn job_active_processes(job: HANDLE) -> Option<u32> {
     {
         return None;
     }
-    Some(accounting.ActiveProcesses)
+    Some(accounting)
 }
 
 /// Sends `CTRL_BREAK_EVENT` to the workload's own process group (`CREATE_NEW_PROCESS_GROUP`).
@@ -921,8 +925,14 @@ fn sample_job_memory(job: HANDLE, stats: &Mutex<ContainmentStats>) {
     };
 
     let current_mb = sample_live_job_private_commit_mb(job);
+    let cpu_sample = job_accounting(job).and_then(|accounting| {
+        let user = u64::try_from(accounting.TotalUserTime).ok()?;
+        let kernel = u64::try_from(accounting.TotalKernelTime).ok()?;
+        Some((Instant::now(), user.checked_add(kernel)? / 10))
+    });
 
     if let Ok(mut guard) = stats.lock() {
+        guard.win32_job_cpu_sample = cpu_sample;
         if let Some(pk) = peak_mb {
             guard.peak_mb = Some(guard.peak_mb.unwrap_or(0).max(pk));
         }

@@ -35,15 +35,15 @@ enum Commands {
     Preset(cmd::preset::PresetArgs),
     /// Prints the stored diagnosis for a finished job.
     Explain(cmd::explain::ExplainArgs),
-    /// Installs opt-in PATH links for supported direct runners.
-    #[cfg(unix)]
+    /// Manages opt-in PATH links for supported runners and entrypoints.
+    #[cfg(any(unix, windows))]
     Shim(cmd::shim::ShimArgs),
 }
 
 fn main() {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if let Some((runner, args)) = cmd::shim::invocation() {
-        let code = cmd::shim::dispatch(&runner, args).unwrap_or_else(|error| {
+        let code = cmd::shim::dispatch(&runner, &args).unwrap_or_else(|error| {
             eprintln!("[tinycorgi] shim {runner}: {error:#}");
             1
         });
@@ -82,7 +82,7 @@ async fn run_cli() -> i32 {
         Some(Commands::Doctor(args)) => ("doctor", cmd::doctor::execute(args).await),
         Some(Commands::Preset(args)) => ("preset", cmd::preset::execute(args).await.map(|()| 0)),
         Some(Commands::Explain(args)) => ("explain", cmd::explain::execute(args)),
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         Some(Commands::Shim(args)) => ("shim", cmd::shim::execute(&args)),
         None => {
             println!(

@@ -74,6 +74,13 @@ pub struct DeadlineCpuWindow {
 pub enum Evidence {
     /// Contained launch returned an error before providing the client with a handle.
     ContainedLaunchFailed,
+    /// The scheduler exhausted the request's bounded queue wait before granting a lease.
+    AdmissionWaitExpired {
+        /// Configured maximum queue wait in seconds.
+        queue_limit_sec: u64,
+        /// Scheduler reason at rejection.
+        reason: String,
+    },
     /// CPU activity observed shortly before a deadline cancellation.
     DeadlineCpu {
         /// Scope CPU counter deltas and their observation interval.
@@ -151,6 +158,8 @@ pub enum Evidence {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum RecommendedActionType {
+    /// Retry admission once the resource or lock becomes available.
+    RetryAdmission,
     /// Retry with a reduced worker count under lower contention.
     RetryWithFewerWorkers,
     /// Inspect recent code changes for excessive memory allocation or leaks.
@@ -187,7 +196,7 @@ pub struct ExecutionSummary {
     pub command: Vec<String>,
     /// Working directory where the command ran.
     pub cwd: String,
-    /// Worker count granted by the scheduler.
+    /// Worker count granted by the scheduler, or zero when admission was refused.
     pub allocated_workers: u32,
     /// Explicit worker flag supplied by caller, if any.
     pub explicit_workers: Option<u32>,
@@ -206,7 +215,7 @@ pub struct ExecutionSummary {
 pub struct DiagnosisPayload {
     /// Diagnosis schema version (currently `1`).
     pub schema_version: u16,
-    /// Lease / job identifier.
+    /// Lease identifier for a run or diagnostic lookup identifier for a rejected admission.
     pub job_id: LeaseId,
     /// Agent or terminal session identifier.
     pub session_id: SessionId,

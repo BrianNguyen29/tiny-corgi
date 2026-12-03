@@ -29,10 +29,30 @@ fn report_from_older_client_omits_optional_evidence() {
             cgroup_peak_mb: None,
             launch_failed: false,
             deadline_cpu: None,
+            verified_git_tree_hash: None,
             ..
         }
     ));
     assert_eq!(serde_json::to_value(legacy).expect("encode report"), value);
+}
+
+#[test]
+fn rejection_from_older_daemon_omits_diagnosis_id() {
+    let legacy = serde_json::json!({
+        "type": "rejected", "reason": "busy", "exit_code_suggestion": 75, "agent_hint": "retry"
+    });
+    let decoded: DaemonMsg = serde_json::from_value(legacy.clone()).expect("decode older daemon");
+    assert!(matches!(
+        decoded,
+        DaemonMsg::Rejected {
+            diagnosis_id: None,
+            ..
+        }
+    ));
+    assert_eq!(
+        serde_json::to_value(decoded).expect("encode rejection"),
+        legacy
+    );
 }
 
 fn sample_fingerprint() -> Fingerprint {
@@ -95,6 +115,7 @@ fn sample_client_messages(
                 usage_us: 20,
                 stall_us: Some(100),
             }),
+            verified_git_tree_hash: Some("0123456789012345678901234567890123456789".to_owned()),
             cgroup_oom_kills: 1,
             cgroup_memory_high_events: 42,
             win32_job_memory_limit_hit: false,
@@ -197,6 +218,7 @@ fn sample_daemon_messages(
             reason: "busy".to_string(),
             exit_code_suggestion: 75,
             agent_hint: "Do NOT modify code.".to_string(),
+            diagnosis_id: Some(LeaseId::try_new("ta_test_id").expect("admission ID")),
         },
         DaemonMsg::HeartbeatAck {
             should_cancel: false,

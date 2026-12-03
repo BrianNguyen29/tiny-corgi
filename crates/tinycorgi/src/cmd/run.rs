@@ -69,7 +69,7 @@ pub async fn execute(args: RunArgs) -> anyhow::Result<i32> {
         config: args.config,
         max_workers: args.max_workers,
         origin: IngressOrigin::CliRun,
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         shim_depth: None,
     };
     execute_managed_command(req).await

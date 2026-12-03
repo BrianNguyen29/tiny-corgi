@@ -477,6 +477,7 @@ where
         cgroup_peak_mb,
         launch_failed,
         deadline_cpu,
+        verified_git_tree_hash,
         cgroup_oom_kills,
         cgroup_memory_high_events,
         win32_job_memory_limit_hit,
@@ -497,6 +498,7 @@ where
             cgroup_peak_mb,
             launch_failed,
             deadline_cpu,
+            verified_git_tree_hash,
             cgroup_oom_kills,
             cgroup_memory_high_events,
             win32_job_memory_limit_hit,
@@ -568,6 +570,7 @@ struct ReportPayload {
     cgroup_peak_mb: Option<u64>,
     launch_failed: bool,
     deadline_cpu: Option<tinycorgi_protocol::DeadlineCpuWindow>,
+    verified_git_tree_hash: Option<String>,
     cgroup_oom_kills: u64,
     cgroup_memory_high_events: u64,
     win32_job_memory_limit_hit: bool,
@@ -577,6 +580,7 @@ struct ReportPayload {
 }
 
 struct PendingMeta {
+    fingerprint: Fingerprint,
     client_identity: Option<(u32, u64)>,
     worktree_path: String,
     git_tree_hash: Option<String>,
@@ -589,6 +593,7 @@ struct PendingMeta {
 struct ActiveMeta {
     client_identity: Option<(u32, u64)>,
     worktree_path: String,
+    git_tree_hash: Option<String>,
     raw_command: Vec<String>,
     explicit_workers: Option<u32>,
     memory_max_mb: Option<u64>,
@@ -692,6 +697,7 @@ impl DaemonActor {
         self.pending.insert(
             req_id,
             PendingMeta {
+                fingerprint: payload.fingerprint.clone(),
                 client_identity: payload.client_identity,
                 worktree_path: payload.worktree_path,
                 git_tree_hash: payload.git_tree_hash,
@@ -793,13 +799,17 @@ impl DaemonActor {
                             })
                             .is_ok()
                         {
-                            let shadow_grant =
-                                self.shadow_grant(&lease_id, meta.git_tree_hash, memory_high_mb);
+                            let shadow_grant = self.shadow_grant(
+                                &lease_id,
+                                meta.git_tree_hash.clone(),
+                                memory_high_mb,
+                            );
                             self.active.insert(
                                 lease_id,
                                 ActiveMeta {
                                     client_identity: meta.client_identity,
                                     worktree_path: meta.worktree_path,
+                                    git_tree_hash: meta.git_tree_hash,
                                     raw_command: meta.raw_command,
                                     explicit_workers: meta.explicit_workers,
                                     memory_max_mb,
@@ -817,18 +827,10 @@ impl DaemonActor {
                 }
                 ScheduleDecision::Reject {
                     request_id,
-                    session_id: _,
+                    session_id,
                     reason,
                     agent_hint,
-                } => {
-                    if let Some(meta) = self.pending.remove(&request_id) {
-                        let _ = meta.wait_tx.try_send(DaemonMsg::Rejected {
-                            reason,
-                            exit_code_suggestion: 75,
-                            agent_hint,
-                        });
-                    }
-                }
+                } => self.reject_admission(request_id, session_id, reason, agent_hint),
                 ScheduleDecision::UpdateWait {
                     request_id,
                     position,
@@ -1142,7 +1144,8 @@ impl DaemonActor {
         let mut rejection_reason: Option<String> = None;
         for announced in announced_list {
             let active = self.active.get(&announced.lease_id);
-            if self.cleanups.contains_key(&announced.lease_id)
+            if announced.lease_id.as_str().starts_with("ta_")
+                || self.cleanups.contains_key(&announced.lease_id)
                 || self.cleaned_recovered_leases.contains(&announced.lease_id)
                 || (active.is_none() && self.issued_here(&announced.lease_id))
                 || active
@@ -1172,6 +1175,7 @@ impl DaemonActor {
                         .or_insert_with(|| ActiveMeta {
                             client_identity: None,
                             worktree_path: String::new(),
+                            git_tree_hash: None,
                             raw_command: Vec::new(),
                             explicit_workers: None,
                             memory_max_mb: None,
@@ -1230,6 +1234,68 @@ impl DaemonActor {
         }
     }
 
+    fn reject_admission(
+        &mut self,
+        request_id: u64,
+        session_id: SessionId,
+        reason: String,
+        agent_hint: String,
+    ) {
+        let Some(meta) = self.pending.remove(&request_id) else {
+            return;
+        };
+        let job_id = LeaseId::try_new(format!("ta_{:08x}_{request_id:016x}", self.lease_epoch))
+            .expect("generated admission ID is valid");
+        let diagnosis = DiagnosisPayload {
+            schema_version: 1,
+            job_id,
+            session_id,
+            fingerprint: meta.fingerprint,
+            execution: ExecutionSummary {
+                command: Vec::new(),
+                cwd: redact_secrets(&meta.worktree_path),
+                allocated_workers: 0,
+                explicit_workers: meta.explicit_workers,
+                reservation_mb: 0,
+                duration_ms: 0,
+                exit_code: None,
+                signal: None,
+            },
+            classification: OutcomeClass::Timeout,
+            retried: false,
+            flaky_candidate: false,
+            evidence: vec![Evidence::AdmissionWaitExpired {
+                queue_limit_sec: self.cfg.policy.agent_max_queue_wait_sec,
+                reason: redact_secrets(&reason),
+            }],
+            recommended_action: RecommendedAction {
+                action_type: RecommendedActionType::RetryAdmission,
+                suggested_workers: None,
+                suggested_locks: Vec::new(),
+                message: "Retry when the lock or resource becomes available.".to_owned(),
+            },
+        };
+        self.persist_diagnosis(PersistTask {
+            diagnosis,
+            recorded_at_unix_s: unix_timestamp_secs(),
+            completion: PersistCompletion::Admission {
+                reply: meta.wait_tx,
+                reason,
+                agent_hint,
+            },
+        });
+    }
+
+    fn persist_diagnosis(&self, task: PersistTask) {
+        if let Some(tx) = &self.db_tx {
+            if let Err(err) = tx.send(task) {
+                err.0.complete(false);
+            }
+        } else {
+            task.complete(false);
+        }
+    }
+
     fn finish_report(&mut self, report: ReportPayload) {
         let leased = self.state.release_lease(&report.lease_id);
         let mut meta = self.active.remove(&report.lease_id);
@@ -1265,28 +1331,23 @@ impl DaemonActor {
             });
         }
 
-        if let Some(ref db_tx) = self.db_tx {
-            let task = PersistTask {
-                lease_id: report.lease_id.as_str().to_string(),
-                fingerprint: diagnosis.fingerprint.clone(),
-                session_id: diagnosis.session_id.as_str().to_string(),
-                allocated_workers: diagnosis.execution.allocated_workers,
+        let verified_tree = report.verified_git_tree_hash.filter(|tree| {
+            matches!(tree.len(), 40 | 64)
+                && tree.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && meta
+                    .as_ref()
+                    .and_then(|active| active.git_tree_hash.as_ref())
+                    == Some(tree)
+        });
+        self.persist_diagnosis(PersistTask {
+            diagnosis,
+            recorded_at_unix_s: unix_timestamp_secs(),
+            completion: PersistCompletion::Run {
                 peak_mb: report.peak_mb.unwrap_or(0),
-                duration_ms: report.duration_ms,
-                diagnosis,
-                recorded_at_unix_s: unix_timestamp_secs(),
+                verified_tree,
                 reply: report.reply,
-            };
-            if let Err(err) = db_tx.send(task) {
-                let _ = err.0.reply.send(DaemonMsg::DiagnosisResult {
-                    diagnosis: Box::new(err.0.diagnosis),
-                });
-            }
-        } else {
-            let _ = report.reply.send(DaemonMsg::DiagnosisResult {
-                diagnosis: Box::new(diagnosis),
-            });
-        }
+            },
+        });
         self.run_scheduler_step();
     }
 
@@ -1651,6 +1712,7 @@ impl DaemonActor {
                 reason: "lease not found or owned by another session (pass --force)".to_string(),
                 exit_code_suggestion: 1,
                 agent_hint: "Only owner session can cancel without --force".to_string(),
+                diagnosis_id: None,
             });
         }
     }
@@ -1665,10 +1727,16 @@ fn deadline_cpu_evidence(
     // PSI accounting and userspace monotonic time can differ slightly on virtual machines.
     // Preserve CPU usage when the PSI counter exceeds the tolerated clock difference.
     let max_stall = window.elapsed_us.saturating_add(window.elapsed_us / 10);
-    window.stall_us = window.stall_us.filter(|stall| *stall <= max_stall);
-    (matches!(handle, ContainmentHandle::SystemdScope { .. })
-        && (500_000..=10_000_000).contains(&window.elapsed_us))
-    .then_some(Evidence::DeadlineCpu { window })
+    window.stall_us = match handle {
+        ContainmentHandle::SystemdScope { .. } => {
+            window.stall_us.filter(|stall| *stall <= max_stall)
+        }
+        ContainmentHandle::Win32Job { .. } => None,
+        ContainmentHandle::ProcessGroup { .. } => return None,
+    };
+    (500_000..=10_000_000)
+        .contains(&window.elapsed_us)
+        .then_some(Evidence::DeadlineCpu { window })
 }
 
 fn diagnosis_action(
@@ -1854,15 +1922,46 @@ struct StoreInit {
 }
 
 struct PersistTask {
-    lease_id: String,
-    fingerprint: Fingerprint,
-    session_id: String,
-    allocated_workers: u32,
-    peak_mb: u64,
-    duration_ms: u64,
     diagnosis: DiagnosisPayload,
     recorded_at_unix_s: i64,
-    reply: oneshot::Sender<DaemonMsg>,
+    completion: PersistCompletion,
+}
+
+enum PersistCompletion {
+    Run {
+        peak_mb: u64,
+        verified_tree: Option<String>,
+        reply: oneshot::Sender<DaemonMsg>,
+    },
+    Admission {
+        reply: mpsc::Sender<DaemonMsg>,
+        reason: String,
+        agent_hint: String,
+    },
+}
+
+impl PersistTask {
+    fn complete(self, persisted: bool) {
+        match self.completion {
+            PersistCompletion::Run { reply, .. } => {
+                let _ = reply.send(DaemonMsg::DiagnosisResult {
+                    diagnosis: Box::new(self.diagnosis),
+                });
+            }
+            PersistCompletion::Admission {
+                reply,
+                reason,
+                agent_hint,
+            } => {
+                let _ = reply.try_send(DaemonMsg::Rejected {
+                    reason,
+                    exit_code_suggestion: 75,
+                    agent_hint,
+                    diagnosis_id: persisted.then_some(self.diagnosis.job_id),
+                });
+            }
+        }
+    }
 }
 
 fn init_store_and_worker(db_path: &std::path::Path, retention_days: u32) -> StoreInit {
@@ -1929,20 +2028,33 @@ fn run_store_worker(
     }
 
     let mut persisted_count = 0u64;
-    while let Ok(task) = rx.recv() {
-        let recorded = RecordedRun {
-            lease_id: &task.lease_id,
-            fingerprint: &task.fingerprint,
-            session_id: &task.session_id,
-            allocated_workers: task.allocated_workers,
-            peak_mb: task.peak_mb,
-            duration_ms: task.duration_ms,
-            outcome_class: task.diagnosis.classification,
-            diagnosis: Some(&task.diagnosis),
-            recorded_at_unix_s: task.recorded_at_unix_s,
+    while let Ok(mut task) = rx.recv() {
+        let diagnosis = &task.diagnosis;
+        let persisted = match &task.completion {
+            PersistCompletion::Run {
+                peak_mb,
+                verified_tree,
+                ..
+            } => store.record_run_with_tree(
+                &RecordedRun {
+                    lease_id: diagnosis.job_id.as_str(),
+                    fingerprint: &diagnosis.fingerprint,
+                    session_id: diagnosis.session_id.as_str(),
+                    allocated_workers: diagnosis.execution.allocated_workers,
+                    peak_mb: *peak_mb,
+                    duration_ms: diagnosis.execution.duration_ms,
+                    outcome_class: diagnosis.classification,
+                    diagnosis: Some(diagnosis),
+                    recorded_at_unix_s: task.recorded_at_unix_s,
+                },
+                verified_tree.as_deref(),
+            ),
+            PersistCompletion::Admission { .. } => store
+                .record_admission_diagnosis(diagnosis, task.recorded_at_unix_s)
+                .map(|()| false),
         };
-        if let Err(err) = store.record_run(&recorded) {
-            tracing::warn!(lease = %task.lease_id, error = %err, "failed persisting run to SQLite");
+        if let Err(ref err) = persisted {
+            tracing::warn!(job = %diagnosis.job_id, error = %err, "failed persisting diagnosis to SQLite");
         } else {
             persisted_count = persisted_count.saturating_add(1);
             if persisted_count.is_multiple_of(COMPACT_EVERY_N_RUNS) {
@@ -1953,9 +2065,8 @@ fn run_store_worker(
                 );
             }
         }
-        let _ = task.reply.send(DaemonMsg::DiagnosisResult {
-            diagnosis: Box::new(task.diagnosis),
-        });
+        task.diagnosis.flaky_candidate = matches!(persisted, Ok(true));
+        task.complete(persisted.is_ok());
     }
 }
 

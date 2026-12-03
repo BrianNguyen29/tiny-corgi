@@ -107,6 +107,8 @@ pub struct ContainmentStats {
     pub cgroup_memory_high_events: u64,
     /// Whether Win32 Job Object emitted `JOB_OBJECT_MSG_JOB_MEMORY_LIMIT`.
     pub win32_job_memory_limit_hit: bool,
+    /// Latest Win32 Job Object CPU sample as the monotonic time and total user/kernel microseconds.
+    pub win32_job_cpu_sample: Option<(std::time::Instant, u64)>,
 }
 
 /// Normalized exit result of a contained child process.

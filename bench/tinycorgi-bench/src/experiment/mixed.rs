@@ -131,6 +131,9 @@ pub(crate) struct CompareMixedAdmissionArgs {
         default_value_t = InteractiveProbeVariant::Control
     )]
     interactive_probe_variant: InteractiveProbeVariant,
+    /// Override the micro-stagger delay for a matched experiment.
+    #[arg(long, requires = "interactive_admission", value_parser = clap::value_parser!(u64).range(1..60_000))]
+    micro_stagger_delay_ms: Option<u64>,
     /// Job submission order applied identically to every arm (default: legacy per-arm order).
     #[arg(
         long,
@@ -220,11 +223,8 @@ const INTERACTIVE_ORDERS: [&[MixedArm]; ARM_COUNT] = {
 };
 const INTERACTIVE_PROBE_TOML: &str =
     "\n[policy.interactive_probe]\nrunner = 'pytest'\nmax_reservation_mb = 2000\n";
-/// Pre-registered `R1A` micro-stagger: a 3 s window after a competing cold-start lease of at least
-/// 512 MiB. Mirrors the 3 s release offset that met the `R1` criteria in `EV-040` while releasing
-/// every arm simultaneously.
-const INTERACTIVE_MICRO_STAGGER_TOML: &str = "\n[policy.interactive_probe.micro_stagger]\
-     \ndelay_ms = 3000\nmin_competing_reservation_mb = 512\n";
+/// Delay used in the EV-042 micro-stagger comparison.
+const DEFAULT_MICRO_STAGGER_DELAY_MS: u64 = 3000;
 const INTERACTIVE_COMPLETION_LIMIT_MS: u64 = 5000;
 /// Exact wake behaviour of the micro-stagger window: the daemon re-runs `decide` on enqueue,
 /// heartbeat, finish and pressure samples plus a tick clamped to `<= 250 ms`, so a held exception
@@ -246,12 +246,16 @@ enum InteractiveProbeVariant {
 
 impl InteractiveProbeVariant {
     /// Complete host config the treatment/control daemon arm loads.
-    fn host_config(self) -> String {
+    fn host_config(self, delay_ms: Option<u64>) -> String {
+        let control = format!("{C1_HOST_CONFIG_TOML}{INTERACTIVE_PROBE_TOML}");
         match self {
-            Self::Control => format!("{C1_HOST_CONFIG_TOML}{INTERACTIVE_PROBE_TOML}"),
-            Self::MicroStagger => format!(
-                "{C1_HOST_CONFIG_TOML}{INTERACTIVE_PROBE_TOML}{INTERACTIVE_MICRO_STAGGER_TOML}"
-            ),
+            Self::Control => control,
+            Self::MicroStagger => {
+                let delay = delay_ms.unwrap_or(DEFAULT_MICRO_STAGGER_DELAY_MS);
+                format!(
+                    "{control}\n[policy.interactive_probe.micro_stagger]\ndelay_ms = {delay}\nmin_competing_reservation_mb = 512\n"
+                )
+            }
         }
     }
 }
@@ -510,7 +514,7 @@ impl PlannedJob {
         // one so every arm runs the same explicit value (`INV-05`).
         let declared = inspect_command(&program, trailing);
         ensure!(
-            declared.explicit_workers.is_none(),
+            !declared.worker_control_present,
             "{}: argv already carries an explicit worker flag; the harness appends --workers",
             spec.label
         );
@@ -523,7 +527,7 @@ impl PlannedJob {
                     &mut runner_args,
                 );
             }
-            RunnerKind::Nextest | RunnerKind::Generic => {
+            RunnerKind::Nextest | RunnerKind::Jest | RunnerKind::Go | RunnerKind::Generic => {
                 anyhow::bail!(
                     "{}: runner {} has no fixed worker control in this manifest; use cargo, pytest or vitest",
                     spec.label,
@@ -858,7 +862,9 @@ async fn prepare(args: &CompareMixedAdmissionArgs) -> anyhow::Result<Prepared> {
     let config_path = args.out.join("host_config.toml");
     fs::write(&config_path, C1_HOST_CONFIG_TOML)?;
     if args.interactive_admission {
-        let config = args.interactive_probe_variant.host_config();
+        let config = args
+            .interactive_probe_variant
+            .host_config(args.micro_stagger_delay_ms);
         HostConfig::from_toml_str(&config).context("parse interactive probe host config")?;
         fs::write(args.out.join("host_config_interactive.toml"), config)?;
     }
@@ -932,6 +938,11 @@ fn validate_interactive_case(
             );
         }
     }
+    ensure!(
+        args.micro_stagger_delay_ms.is_none()
+            || args.interactive_probe_variant == InteractiveProbeVariant::MicroStagger,
+        "--micro-stagger-delay-ms needs --interactive-probe-variant micro-stagger"
+    );
     if args.interactive_probe_variant == InteractiveProbeVariant::MicroStagger {
         ensure!(
             plan.jobs
@@ -1413,8 +1424,7 @@ fn attach_scope_samples(
         if let Some(unit) = job.scope_unit.as_deref()
             && let Some(sample) = scopes.get(unit)
         {
-            // Only a fully read scope counts: `max` present means all four files were read.
-            job.applied_limits = Some(sample.limits.clone()).filter(|limits| limits.max.is_some());
+            job.applied_limits.clone_from(&sample.limits);
             job.scope = sample.stats.clone();
         }
         record.jobs.push(job);
@@ -1432,7 +1442,7 @@ fn attach_scope_samples(
 /// Per-scope sysfs sample accumulated while an arm runs.
 #[derive(Debug, Default)]
 struct ScopeSample {
-    limits: ScopeLimits,
+    limits: Option<ScopeLimits>,
     stats: WorkerCgroupStats,
 }
 
@@ -1455,8 +1465,13 @@ fn sample_slice_scopes(slice: &Path, into: &mut BTreeMap<String, ScopeSample>) {
         }
         let sample = into.entry(name).or_default();
         let limits = ScopeLimits::read(&path);
-        if limits.max.is_some() {
-            sample.limits = limits;
+        // Scope teardown can make individual cgroup files disappear between reads.
+        if limits.high.is_some()
+            && limits.max.is_some()
+            && limits.swap_max.is_some()
+            && limits.cpu_weight.is_some()
+        {
+            sample.limits = Some(limits);
         }
         if let Some(stats) = sample_scope(&path) {
             sample.stats.merge(&stats);
@@ -2480,8 +2495,19 @@ fn annotate_interactive_report(
     report["experiment"] = serde_json::json!("mixed_interactive_admission");
     report["interactive_release_delay_ms"] = serde_json::json!(args.interactive_release_delay_ms);
     report["interactive_probe_variant"] = serde_json::json!(args.interactive_probe_variant);
-    report["interactive_host_config_toml"] =
-        serde_json::json!(args.interactive_probe_variant.host_config());
+    report["interactive_host_config_toml"] = serde_json::json!(
+        args.interactive_probe_variant
+            .host_config(args.micro_stagger_delay_ms)
+    );
+    report["micro_stagger_delay_ms"] = serde_json::json!(
+        matches!(
+            args.interactive_probe_variant,
+            InteractiveProbeVariant::MicroStagger
+        )
+        .then(|| args
+            .micro_stagger_delay_ms
+            .unwrap_or(DEFAULT_MICRO_STAGGER_DELAY_MS))
+    );
     report["micro_stagger_window_behavior"] = serde_json::json!(MICRO_STAGGER_WINDOW_BEHAVIOR);
     report["dispatch_plan"] = serde_json::json!(args.dispatch_plan);
     if let Some(lead) = args.ordered_lead_ms {
@@ -2986,6 +3012,7 @@ mod tests {
             interactive_admission: false,
             interactive_release_delay_ms: 0,
             interactive_probe_variant: InteractiveProbeVariant::Control,
+            micro_stagger_delay_ms: None,
             dispatch_plan: DispatchPlan::Legacy,
             ordered_lead_ms: None,
             tinycorgi_bin: None,
@@ -3111,8 +3138,8 @@ mod tests {
 
     #[test]
     fn micro_stagger_variant_adds_only_the_registered_stagger() {
-        let control = InteractiveProbeVariant::Control.host_config();
-        let treatment = InteractiveProbeVariant::MicroStagger.host_config();
+        let control = InteractiveProbeVariant::Control.host_config(None);
+        let treatment = InteractiveProbeVariant::MicroStagger.host_config(None);
         let control_cfg = HostConfig::from_toml_str(&control).expect("control host config");
         assert!(
             control_cfg
@@ -3160,6 +3187,32 @@ mod tests {
         args.interactive_probe_variant = InteractiveProbeVariant::Control;
         validate_interactive_case(&args, &only_interactive)
             .expect("the control policy needs no competitor");
+    }
+
+    #[test]
+    fn partial_scope_sample_does_not_replace_verified_limits() -> anyhow::Result<()> {
+        let slice = tempfile::tempdir()?;
+        let scope = slice.path().join("tinycorgi-test.scope");
+        fs::create_dir(&scope)?;
+        fs::write(scope.join("memory.high"), "128\n")?;
+        fs::write(scope.join("memory.max"), "256\n")?;
+        fs::write(scope.join("memory.swap.max"), "max\n")?;
+        let mut samples = BTreeMap::new();
+        sample_slice_scopes(slice.path(), &mut samples);
+        assert!(samples["tinycorgi-test.scope"].limits.is_none());
+        fs::write(scope.join("cpu.weight"), "50\n")?;
+        sample_slice_scopes(slice.path(), &mut samples);
+        let complete = samples["tinycorgi-test.scope"].limits.clone();
+        assert_eq!(
+            complete
+                .as_ref()
+                .and_then(|sample| sample.cpu_weight.as_deref()),
+            Some("50")
+        );
+        fs::remove_file(scope.join("cpu.weight"))?;
+        sample_slice_scopes(slice.path(), &mut samples);
+        assert_eq!(samples["tinycorgi-test.scope"].limits, complete);
+        Ok(())
     }
 
     #[test]

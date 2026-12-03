@@ -1,10 +1,17 @@
 //! Runner detection, explicit worker flag extraction (`INV-05`), and argument/env shaping (`INV-06`).
+//!
+//! Shaping is confined to a runner's own option region: additions are inserted before a `--`
+//! separator so program-under-test arguments and test-binary runtime flags are never rewritten.
+//! Runners with a safe environment control (Nextest, pytest-xdist) use the environment instead of
+//! editing `argv`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Environment variables owned by the program-under-test that `tinycorgi` MUST NEVER set (`INV-06`).
 pub const FORBIDDEN_ENV_VARS: &[&str] = &["RAYON_NUM_THREADS", "GOMAXPROCS", "NODE_OPTIONS"];
+
+const PYTEST_TESTMON_XDIST_WARNING: &str = "[tinycorgi] warning: pytest-testmon with xdist requires --dist=loadfile or -n 0 to avoid .testmondata SQLite race conditions.";
 
 /// Recognized test/build runner identity inferred from the command invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,8 +22,12 @@ pub enum RunnerKind {
     Nextest,
     /// Python `pytest` (`pytest`, `python -m pytest`).
     Pytest,
+    /// JavaScript/TypeScript `jest`.
+    Jest,
     /// JavaScript/TypeScript `vitest`.
     Vitest,
+    /// Go `go build`/`go test`/`go install`.
+    Go,
     /// Any unrecognized command scheduled under `generic` baseline.
     Generic,
 }
@@ -29,7 +40,9 @@ impl RunnerKind {
             Self::Cargo => "cargo",
             Self::Nextest => "nextest",
             Self::Pytest => "pytest",
+            Self::Jest => "jest",
             Self::Vitest => "vitest",
+            Self::Go => "go",
             Self::Generic => "generic",
         }
     }
@@ -44,6 +57,11 @@ pub struct InspectedCommand {
     pub subcommand: String,
     /// Caller-supplied worker count flag (`INV-05`), if explicitly present.
     pub explicit_workers: Option<u32>,
+    /// Whether any caller worker control is present, including adaptive selectors such as
+    /// `pytest -n auto` and serial toggles such as `-n 0` or `--runInBand`.
+    pub worker_control_present: bool,
+    /// Invocation is a query/help/version command that must not hold a runner lease.
+    pub passthrough: bool,
     /// Index prefix count consumed as wrapper prefix (e.g. `2` for `python3 -m pytest`).
     pub invocation_args_offset: usize,
 }
@@ -70,62 +88,57 @@ pub struct ShapedCommand {
     pub args: Vec<String>,
     /// Environment variable overrides applied cleanly on top of the inherited environment.
     pub env_overrides: BTreeMap<String, String>,
+    /// Diagnostics the caller must print to `stderr` before spawning (one line per entry).
+    pub warnings: Vec<String>,
 }
 
 /// Classifies `program` + `args` and extracts any explicit caller worker count (`INV-05`).
+///
+/// Reads worker-control variables from the current process environment.
 #[must_use]
 pub fn inspect_command(program: &Path, args: &[String]) -> InspectedCommand {
-    let raw_bin = program.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    let bin_name = raw_bin.strip_suffix(".exe").unwrap_or(raw_bin);
-    let lower_bin = bin_name.to_ascii_lowercase();
+    inspect_command_with_env(program, args, &|name| std::env::var(name).ok())
+}
 
-    if lower_bin == "cargo" {
-        return inspect_cargo(args);
-    }
-    if lower_bin == "cargo-nextest" || lower_bin == "nextest" {
-        return InspectedCommand {
-            runner: RunnerKind::Nextest,
-            subcommand: extract_first_positional(args, "run"),
-            explicit_workers: extract_explicit_workers(args, RunnerKind::Nextest),
+/// Classifies `program` + `args` using `env` as the inherited environment lookup.
+///
+/// Keeping the environment injectable makes explicit worker precedence (`INV-05`) deterministic
+/// in contract tests.
+#[must_use]
+pub fn inspect_command_with_env(
+    program: &Path,
+    args: &[String],
+    env: &dyn Fn(&str) -> Option<String>,
+) -> InspectedCommand {
+    let bin_name = executable_stem(program);
+    match bin_name.as_str() {
+        "cargo" => inspect_cargo(args, env),
+        "cargo-nextest" | "nextest" => inspect_nextest(args, env),
+        "pytest" | "py.test" => inspect_pytest(args, 0),
+        "jest" => inspect_jest(args),
+        "vitest" => inspect_vitest(args),
+        "go" => inspect_go(args, env),
+        _ if is_python_binary(&bin_name)
+            && args.len() >= 2
+            && args[0] == "-m"
+            && args[1] == "pytest" =>
+        {
+            inspect_pytest(&args[2..], 2)
+        }
+        _ => InspectedCommand {
+            runner: RunnerKind::Generic,
+            subcommand: first_positional(args, "exec"),
+            explicit_workers: None,
+            worker_control_present: false,
+            passthrough: false,
             invocation_args_offset: 0,
-        };
-    }
-    if lower_bin == "pytest" || lower_bin == "py.test" {
-        return InspectedCommand {
-            runner: RunnerKind::Pytest,
-            subcommand: "run".to_string(),
-            explicit_workers: extract_explicit_workers(args, RunnerKind::Pytest),
-            invocation_args_offset: 0,
-        };
-    }
-    if is_python_binary(&lower_bin) && args.len() >= 2 && args[0] == "-m" && args[1] == "pytest" {
-        return InspectedCommand {
-            runner: RunnerKind::Pytest,
-            subcommand: "run".to_string(),
-            explicit_workers: extract_explicit_workers(&args[2..], RunnerKind::Pytest),
-            invocation_args_offset: 2,
-        };
-    }
-    if lower_bin == "vitest" {
-        let sub = extract_first_positional(args, "run");
-        return InspectedCommand {
-            runner: RunnerKind::Vitest,
-            subcommand: sub,
-            explicit_workers: extract_explicit_workers(args, RunnerKind::Vitest),
-            invocation_args_offset: 0,
-        };
-    }
-
-    InspectedCommand {
-        runner: RunnerKind::Generic,
-        subcommand: extract_first_positional(args, "exec"),
-        explicit_workers: None,
-        invocation_args_offset: 0,
+        },
     }
 }
 
 /// Shapes `args` and safe runner environment overrides for `workers`, strictly honoring
-/// [`InspectedCommand::explicit_workers`] (`INV-05`) and never touching [`FORBIDDEN_ENV_VARS`] (`INV-06`).
+/// [`InspectedCommand::worker_control_present`] (`INV-05`) and never touching
+/// [`FORBIDDEN_ENV_VARS`] (`INV-06`).
 #[must_use]
 pub fn shape_command(
     inspected: &InspectedCommand,
@@ -141,35 +154,48 @@ pub fn shape_command(
         "TINYCORGI_WORKERS".to_string(),
         effective_workers.to_string(),
     );
+    let mut warnings = Vec::new();
 
-    if inspected.explicit_workers.is_some() {
-        return ShapedCommand {
-            args: original_args.to_vec(),
-            env_overrides,
-        };
-    }
-
-    let args = match inspected.runner {
-        RunnerKind::Cargo => shape_cargo_args(
-            original_args,
-            &inspected.subcommand,
-            effective_workers,
-            &mut env_overrides,
-        ),
-        RunnerKind::Nextest => {
-            env_overrides.insert(
-                "CARGO_BUILD_JOBS".to_string(),
-                effective_workers.to_string(),
-            );
-            shape_nextest_args(original_args, effective_workers)
+    let args = if inspected.worker_control_present {
+        match inspected.runner {
+            // `pytest -n auto` is an explicit selector but still needs a lease-bounded count.
+            RunnerKind::Pytest => shape_pytest_args(
+                original_args,
+                effective_workers,
+                caps.pytest_xdist_available,
+                &mut env_overrides,
+                &mut warnings,
+            ),
+            _ => original_args.to_vec(),
         }
-        RunnerKind::Pytest => shape_pytest_args(
-            original_args,
-            effective_workers,
-            caps.pytest_xdist_available,
-        ),
-        RunnerKind::Vitest => shape_vitest_args(original_args, effective_workers),
-        RunnerKind::Generic => original_args.to_vec(),
+    } else {
+        match inspected.runner {
+            RunnerKind::Cargo => shape_cargo_args(
+                original_args,
+                &inspected.subcommand,
+                effective_workers,
+                &mut env_overrides,
+            ),
+            RunnerKind::Nextest => shape_nextest_args(
+                original_args,
+                &inspected.subcommand,
+                effective_workers,
+                &mut env_overrides,
+            ),
+            RunnerKind::Pytest => shape_pytest_args(
+                original_args,
+                effective_workers,
+                caps.pytest_xdist_available,
+                &mut env_overrides,
+                &mut warnings,
+            ),
+            RunnerKind::Jest => shape_jest_args(original_args, effective_workers),
+            RunnerKind::Vitest => shape_vitest_args(original_args, effective_workers),
+            RunnerKind::Go => {
+                shape_go_args(original_args, &inspected.subcommand, effective_workers)
+            }
+            RunnerKind::Generic => original_args.to_vec(),
+        }
     };
 
     debug_assert!(
@@ -182,17 +208,14 @@ pub fn shape_command(
     ShapedCommand {
         args,
         env_overrides,
+        warnings,
     }
 }
 
 /// Probes whether `pytest-xdist` is importable in the environment associated with `program`.
 #[must_use]
 pub fn probe_pytest_xdist_available(program: &Path) -> bool {
-    let bin_name = program
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let bin_name = executable_stem(program);
 
     let probe_cmd = if is_python_binary(&bin_name) {
         std::process::Command::new(program)
@@ -215,117 +238,249 @@ pub fn probe_pytest_xdist_available(program: &Path) -> bool {
     stdout.contains("--numprocesses") || stderr.contains("--numprocesses")
 }
 
-fn inspect_cargo(args: &[String]) -> InspectedCommand {
-    let mut subcommand = "default".to_string();
-    for arg in args {
-        if arg == "--" {
-            break;
-        }
-        if !arg.starts_with('-') {
-            subcommand.clone_from(arg);
-            break;
+/// Returns a normalized executable name without a Windows launcher suffix.
+fn executable_stem(program: &Path) -> String {
+    let raw = program.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let lower = raw.to_ascii_lowercase();
+    for suffix in [".exe", ".cmd", ".bat", ".com"] {
+        if let Some(stem) = lower.strip_suffix(suffix) {
+            return stem.to_string();
         }
     }
+    lower
+}
+
+fn is_python_binary(bin_name: &str) -> bool {
+    bin_name == "python" || bin_name == "python3" || bin_name.starts_with("python3.")
+}
+
+fn inspect_cargo(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> InspectedCommand {
+    let subcommand_index = cargo_subcommand_index(args);
+    let subcommand =
+        subcommand_index.map_or_else(|| "default".to_string(), |index| args[index].clone());
 
     if subcommand == "nextest" {
+        let nextest_subcommand = subcommand_index
+            .and_then(|index| {
+                before_separator(&args[index + 1..])
+                    .iter()
+                    .find(|arg| !arg.starts_with('-'))
+                    .cloned()
+            })
+            .unwrap_or_else(|| "run".to_string());
+        let (explicit_workers, worker_control_present) = nextest_worker_controls(args, env);
+        let passthrough = query_flag(args)
+            || matches!(
+                nextest_subcommand.as_str(),
+                "list" | "show-config" | "self" | "help"
+            );
         return InspectedCommand {
             runner: RunnerKind::Nextest,
-            subcommand: "run".to_string(),
-            explicit_workers: extract_explicit_workers(args, RunnerKind::Nextest),
+            subcommand: nextest_subcommand,
+            explicit_workers,
+            worker_control_present,
+            passthrough,
             invocation_args_offset: 0,
         };
     }
 
+    let (explicit_workers, worker_control_present) = cargo_worker_controls(args, &subcommand, env);
+    let passthrough = query_flag(args)
+        || matches!(
+            subcommand.as_str(),
+            "fmt"
+                | "metadata"
+                | "locate-project"
+                | "pkgid"
+                | "tree"
+                | "clean"
+                | "search"
+                | "login"
+                | "logout"
+                | "help"
+        );
     InspectedCommand {
         runner: RunnerKind::Cargo,
         subcommand,
-        explicit_workers: extract_explicit_workers(args, RunnerKind::Cargo),
+        explicit_workers,
+        worker_control_present,
+        passthrough,
         invocation_args_offset: 0,
     }
 }
 
-fn extract_first_positional(args: &[String], fallback: &str) -> String {
-    args.iter()
-        .take_while(|a| a.as_str() != "--")
-        .find(|a| !a.starts_with('-'))
-        .cloned()
-        .unwrap_or_else(|| fallback.to_string())
+fn inspect_nextest(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> InspectedCommand {
+    let subcommand = first_positional(args, "run");
+    let (explicit_workers, worker_control_present) = nextest_worker_controls(args, env);
+    let passthrough = query_flag(args)
+        || matches!(
+            subcommand.as_str(),
+            "list" | "show-config" | "self" | "help"
+        );
+    InspectedCommand {
+        runner: RunnerKind::Nextest,
+        subcommand,
+        explicit_workers,
+        worker_control_present,
+        passthrough,
+        invocation_args_offset: 0,
+    }
 }
 
-fn is_python_binary(lower_bin: &str) -> bool {
-    lower_bin == "python" || lower_bin == "python3" || lower_bin.starts_with("python3.")
+fn inspect_pytest(args: &[String], invocation_args_offset: usize) -> InspectedCommand {
+    let control = pytest_worker_control(args);
+    let passthrough = query_flag(args) || pytest_query_flag(args);
+    InspectedCommand {
+        runner: RunnerKind::Pytest,
+        subcommand: "run".to_string(),
+        explicit_workers: control.explicit_workers(),
+        worker_control_present: control.present(),
+        passthrough,
+        invocation_args_offset,
+    }
 }
 
-fn extract_explicit_workers(args: &[String], runner: RunnerKind) -> Option<u32> {
-    for (idx, arg) in args.iter().enumerate() {
-        match runner {
-            RunnerKind::Cargo | RunnerKind::Nextest => {
-                if let Some(val) = parse_flag_value(
-                    arg,
-                    args.get(idx + 1).map(String::as_str),
-                    &["-j", "--jobs", "--test-threads"],
-                ) {
-                    return Some(val);
-                }
-            }
-            RunnerKind::Pytest => {
-                if let Some(val) =
-                    parse_pytest_worker_flag(arg, args.get(idx + 1).map(String::as_str))
-                {
-                    return Some(val);
-                }
-            }
-            RunnerKind::Vitest => {
-                if let Some(val) = parse_flag_value(
-                    arg,
-                    args.get(idx + 1).map(String::as_str),
-                    &["--maxWorkers"],
-                ) {
-                    return Some(val);
-                }
-            }
-            RunnerKind::Generic => {}
+fn inspect_jest(args: &[String]) -> InspectedCommand {
+    let control = jest_worker_control(args);
+    let passthrough = query_flag(args)
+        || before_separator(args).iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "--listTests"
+                    | "--showConfig"
+                    | "--watch"
+                    | "--watchAll"
+                    | "--watch=true"
+                    | "--watchAll=true"
+            )
+        });
+    InspectedCommand {
+        runner: RunnerKind::Jest,
+        subcommand: "run".to_string(),
+        explicit_workers: control.explicit_workers(),
+        worker_control_present: control.present(),
+        passthrough,
+        invocation_args_offset: 0,
+    }
+}
+
+fn inspect_vitest(args: &[String]) -> InspectedCommand {
+    let control = vitest_worker_control(args);
+    InspectedCommand {
+        runner: RunnerKind::Vitest,
+        subcommand: vitest_subcommand(args),
+        explicit_workers: control.explicit_workers(),
+        worker_control_present: control.present(),
+        passthrough: query_flag(args),
+        invocation_args_offset: 0,
+    }
+}
+
+fn inspect_go(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> InspectedCommand {
+    let (subcommand, _) = go_subcommand(args);
+    let before = before_separator(args);
+    let package_jobs = scan_worker_flag(before, &["-p", "--p"]);
+    let test_parallel = scan_worker_flag(before, &["-parallel", "--parallel"]);
+    let goflags_jobs = goflags_worker_control(env("GOFLAGS"));
+    let worker_control_present =
+        package_jobs.present || test_parallel.present || goflags_jobs.present;
+    let explicit_workers = test_parallel
+        .value
+        .or(package_jobs.value)
+        .or(goflags_jobs.value);
+    let passthrough = query_flag(args)
+        || matches!(
+            subcommand.as_str(),
+            "version" | "env" | "list" | "fmt" | "vet" | "mod" | "doc" | "help"
+        );
+    InspectedCommand {
+        runner: RunnerKind::Go,
+        subcommand,
+        explicit_workers,
+        worker_control_present,
+        passthrough,
+        invocation_args_offset: 0,
+    }
+}
+
+fn cargo_subcommand_index(args: &[String]) -> Option<usize> {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--" {
+            return None;
         }
+        if arg.starts_with('+') {
+            index += 1;
+            continue;
+        }
+        if arg.starts_with('-') {
+            index += if cargo_global_flag_takes_value(arg) {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        return Some(index);
     }
     None
 }
 
-fn parse_flag_value(arg: &str, next: Option<&str>, names: &[&str]) -> Option<u32> {
-    for name in names {
-        if arg == *name {
-            return next.and_then(|v| v.parse::<u32>().ok()).filter(|n| *n > 0);
-        }
-        if let Some(rest) = arg.strip_prefix(&format!("{name}=")) {
-            return rest.parse::<u32>().ok().filter(|n| *n > 0);
-        }
-        if *name == "-j" && arg.starts_with("-j") && arg.len() > 2 {
-            return arg[2..].parse::<u32>().ok().filter(|n| *n > 0);
-        }
-    }
-    None
+fn cargo_global_flag_takes_value(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--config" | "-Z" | "--color" | "--manifest-path" | "-C" | "--explain"
+    )
 }
 
-fn parse_pytest_worker_flag(arg: &str, next: Option<&str>) -> Option<u32> {
-    if arg == "-n" || arg == "--numprocesses" {
-        return next.map(parse_xdist_count);
-    }
-    if let Some(rest) = arg.strip_prefix("--numprocesses=") {
-        return Some(parse_xdist_count(rest));
-    }
-    if let Some(rest) = arg.strip_prefix("-n")
-        && !rest.is_empty()
-    {
-        return Some(parse_xdist_count(rest));
-    }
-    None
+fn cargo_worker_controls(
+    args: &[String],
+    subcommand: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> (Option<u32>, bool) {
+    let jobs = scan_worker_flag(before_separator(args), &["-j", "--jobs"]);
+    let test_threads = if subcommand == "test" {
+        // Rust test harness threading is configured after the `cargo test --` separator.
+        scan_worker_flag(args, &["--test-threads"])
+    } else {
+        FlagScan::default()
+    };
+    let env_jobs = positive_env(env, "CARGO_BUILD_JOBS");
+    let env_threads = if subcommand == "test" {
+        positive_env(env, "RUST_TEST_THREADS")
+    } else {
+        None
+    };
+    let explicit_workers = test_threads
+        .value
+        .or(env_threads)
+        .or(jobs.value)
+        .or(env_jobs);
+    let worker_control_present =
+        jobs.present || test_threads.present || env_jobs.is_some() || env_threads.is_some();
+    (explicit_workers, worker_control_present)
 }
 
-fn parse_xdist_count(raw: &str) -> u32 {
-    if raw == "auto" || raw == "logical" {
-        return std::thread::available_parallelism()
-            .map_or(1, |n| u32::try_from(n.get()).unwrap_or(u32::MAX));
-    }
-    raw.parse::<u32>().unwrap_or(1)
+fn nextest_worker_controls(
+    args: &[String],
+    env: &dyn Fn(&str) -> Option<String>,
+) -> (Option<u32>, bool) {
+    let before = before_separator(args);
+    let test_threads = scan_worker_flag(before, &["-j", "--test-threads"]);
+    let build_jobs = scan_worker_flag(before, &["--build-jobs"]);
+    let env_threads = positive_env(env, "NEXTEST_TEST_THREADS");
+    let env_build_jobs = positive_env(env, "CARGO_BUILD_JOBS");
+    let explicit_workers = test_threads
+        .value
+        .or(env_threads)
+        .or(build_jobs.value)
+        .or(env_build_jobs);
+    let worker_control_present = test_threads.present
+        || build_jobs.present
+        || env_threads.is_some()
+        || env_build_jobs.is_some();
+    (explicit_workers, worker_control_present)
 }
 
 fn shape_cargo_args(
@@ -336,7 +491,7 @@ fn shape_cargo_args(
 ) -> Vec<String> {
     let supports_jobs = matches!(
         subcommand,
-        "build" | "test" | "check" | "clippy" | "bench" | "run" | "rustc"
+        "build" | "test" | "check" | "clippy" | "bench" | "run" | "rustc" | "doc"
     );
     if !supports_jobs {
         return original.to_vec();
@@ -347,52 +502,363 @@ fn shape_cargo_args(
         env_overrides.insert("RUST_TEST_THREADS".to_string(), workers.to_string());
     }
 
-    let mut out = Vec::with_capacity(original.len() + 2);
-    if let Some(sep_idx) = original.iter().position(|a| a == "--") {
-        out.extend_from_slice(&original[..sep_idx]);
-        out.push("-j".to_string());
-        out.push(workers.to_string());
-        out.extend_from_slice(&original[sep_idx..]);
-    } else {
-        out.extend_from_slice(original);
-        out.push("-j".to_string());
-        out.push(workers.to_string());
-    }
-    out
+    append_before_separator(original, &["-j".to_string(), workers.to_string()])
 }
 
-fn shape_nextest_args(original: &[String], workers: u32) -> Vec<String> {
-    let mut out = Vec::with_capacity(original.len() + 2);
-    if let Some(sep_idx) = original.iter().position(|a| a == "--") {
-        out.extend_from_slice(&original[..sep_idx]);
-        out.push("--test-threads".to_string());
-        out.push(workers.to_string());
-        out.extend_from_slice(&original[sep_idx..]);
-    } else {
-        out.extend_from_slice(original);
-        out.push("--test-threads".to_string());
-        out.push(workers.to_string());
+fn shape_nextest_args(
+    original: &[String],
+    subcommand: &str,
+    workers: u32,
+    env_overrides: &mut BTreeMap<String, String>,
+) -> Vec<String> {
+    match subcommand {
+        "run" => {
+            env_overrides.insert("CARGO_BUILD_JOBS".to_string(), workers.to_string());
+            env_overrides.insert("NEXTEST_TEST_THREADS".to_string(), workers.to_string());
+        }
+        "archive" => {
+            env_overrides.insert("CARGO_BUILD_JOBS".to_string(), workers.to_string());
+        }
+        _ => {}
     }
-    out
+    original.to_vec()
 }
 
-fn shape_pytest_args(original: &[String], workers: u32, xdist_available: bool) -> Vec<String> {
-    if !xdist_available || workers <= 1 {
-        return original.to_vec();
+fn shape_pytest_args(
+    original: &[String],
+    workers: u32,
+    xdist_available: bool,
+    env_overrides: &mut BTreeMap<String, String>,
+    warnings: &mut Vec<String>,
+) -> Vec<String> {
+    let control = pytest_worker_control(original);
+    let (args, effective_workers) = match control {
+        WorkerControl::None => {
+            if !xdist_available || workers <= 1 {
+                return original.to_vec();
+            }
+            env_overrides.insert(
+                "PYTEST_XDIST_AUTO_NUM_WORKERS".to_string(),
+                workers.to_string(),
+            );
+            (
+                append_before_separator(original, &["-n".to_string(), "auto".to_string()]),
+                workers,
+            )
+        }
+        WorkerControl::Adaptive => {
+            env_overrides.insert(
+                "PYTEST_XDIST_AUTO_NUM_WORKERS".to_string(),
+                workers.to_string(),
+            );
+            (original.to_vec(), workers)
+        }
+        WorkerControl::Numeric(count) => (original.to_vec(), count),
+        WorkerControl::Serial => (original.to_vec(), 1),
+        WorkerControl::Unparsed => return original.to_vec(),
+    };
+
+    if xdist_available
+        && effective_workers > 1
+        && has_testmon(original)
+        && !has_dist_isolation(original)
+    {
+        warnings.push(PYTEST_TESTMON_XDIST_WARNING.to_string());
     }
-    let mut out = Vec::with_capacity(original.len() + 2);
-    out.extend_from_slice(original);
-    out.push("-n".to_string());
-    out.push(workers.to_string());
-    out
+    args
+}
+
+fn shape_jest_args(original: &[String], workers: u32) -> Vec<String> {
+    // Jest accepts options before file patterns, so put the control in the runner's option
+    // region and leave any `--`-separated program arguments untouched.
+    let mut shaped = Vec::with_capacity(original.len() + 1);
+    shaped.push(format!("--maxWorkers={workers}"));
+    shaped.extend_from_slice(original);
+    shaped
 }
 
 fn shape_vitest_args(original: &[String], workers: u32) -> Vec<String> {
-    let mut out = Vec::with_capacity(original.len() + 2);
-    out.extend_from_slice(original);
-    out.push("--maxWorkers".to_string());
-    out.push(workers.to_string());
-    out
+    // Vitest 3 and 4 both accept the top-level `--maxWorkers` control; the legacy nested
+    // `--poolOptions.threads.maxThreads` spelling is never emitted.
+    append_before_separator(original, &[format!("--maxWorkers={workers}")])
+}
+
+fn shape_go_args(original: &[String], subcommand: &str, workers: u32) -> Vec<String> {
+    if !matches!(subcommand, "build" | "test" | "install") {
+        return original.to_vec();
+    }
+    let Some(index) = go_subcommand(original).1 else {
+        return original.to_vec();
+    };
+
+    let mut shaped = Vec::with_capacity(original.len() + 4);
+    shaped.extend_from_slice(&original[..=index]);
+    shaped.push("-p".to_string());
+    shaped.push(workers.to_string());
+    shaped.extend_from_slice(&original[index + 1..]);
+
+    if subcommand == "test" {
+        shaped = append_before_separator(&shaped, &["-parallel".to_string(), workers.to_string()]);
+    }
+    shaped
+}
+
+fn append_before_separator(args: &[String], additions: &[String]) -> Vec<String> {
+    let end = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    let mut shaped = Vec::with_capacity(args.len() + additions.len());
+    shaped.extend_from_slice(&args[..end]);
+    shaped.extend_from_slice(additions);
+    shaped.extend_from_slice(&args[end..]);
+    shaped
+}
+
+fn before_separator(args: &[String]) -> &[String] {
+    let end = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    &args[..end]
+}
+
+fn query_flag(args: &[String]) -> bool {
+    before_separator(args)
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "-h" | "--help" | "-V" | "--version"))
+}
+
+fn pytest_query_flag(args: &[String]) -> bool {
+    before_separator(args).iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--collect-only" | "--co" | "--fixtures" | "--fixtures-per-test" | "--markers"
+        )
+    })
+}
+
+fn first_positional(args: &[String], fallback: &str) -> String {
+    before_separator(args)
+        .iter()
+        .find(|arg| !arg.starts_with('-') && !arg.starts_with('+'))
+        .cloned()
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct FlagScan {
+    value: Option<u32>,
+    present: bool,
+}
+
+impl FlagScan {
+    fn record(&mut self, raw: &str) {
+        self.present = true;
+        if self.value.is_none() {
+            self.value = parse_worker_count(raw);
+        }
+    }
+}
+
+fn scan_worker_flag(args: &[String], names: &[&str]) -> FlagScan {
+    let mut scan = FlagScan::default();
+    for (index, arg) in args.iter().enumerate() {
+        for name in names {
+            if arg == *name {
+                scan.present = true;
+                if let Some(next) = args.get(index + 1) {
+                    scan.record(next);
+                }
+                break;
+            }
+            let Some(rest) = arg.strip_prefix(name) else {
+                continue;
+            };
+            if let Some(value) = rest.strip_prefix('=') {
+                scan.record(value);
+                break;
+            }
+            if name.len() == 2
+                && name.starts_with('-')
+                && !rest.is_empty()
+                && rest.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                scan.record(rest);
+                break;
+            }
+        }
+    }
+    scan
+}
+
+fn parse_worker_count(raw: &str) -> Option<u32> {
+    raw.trim().parse::<u32>().ok().filter(|count| *count > 0)
+}
+
+fn positive_env(env: &dyn Fn(&str) -> Option<String>, name: &str) -> Option<u32> {
+    env(name).and_then(|raw| parse_worker_count(&raw))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerControl {
+    None,
+    Numeric(u32),
+    Adaptive,
+    Serial,
+    Unparsed,
+}
+
+impl WorkerControl {
+    const fn explicit_workers(self) -> Option<u32> {
+        match self {
+            Self::Numeric(count) => Some(count),
+            Self::Serial => Some(1),
+            Self::None | Self::Adaptive | Self::Unparsed => None,
+        }
+    }
+
+    const fn present(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    fn from_scan(scan: FlagScan) -> Self {
+        if !scan.present {
+            Self::None
+        } else if let Some(count) = scan.value {
+            Self::Numeric(count)
+        } else {
+            Self::Adaptive
+        }
+    }
+}
+
+fn pytest_worker_control(args: &[String]) -> WorkerControl {
+    let args = before_separator(args);
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "-p" {
+            if args.get(index + 1).is_some_and(|value| value == "no:xdist") {
+                return WorkerControl::Serial;
+            }
+            index += 1;
+        } else if arg == "-pno:xdist" || arg == "-p=no:xdist" {
+            return WorkerControl::Serial;
+        } else if arg == "-n" || arg == "--numprocesses" {
+            return args
+                .get(index + 1)
+                .map_or(WorkerControl::Unparsed, |value| parse_pytest_count(value));
+        } else if let Some(value) = arg.strip_prefix("--numprocesses=") {
+            return parse_pytest_count(value);
+        } else if let Some(value) = arg.strip_prefix("-n")
+            && !value.is_empty()
+        {
+            return parse_pytest_count(value);
+        }
+        index += 1;
+    }
+    WorkerControl::None
+}
+
+fn parse_pytest_count(raw: &str) -> WorkerControl {
+    match raw {
+        "auto" | "logical" => WorkerControl::Adaptive,
+        _ => match raw.parse::<u32>() {
+            Ok(0) => WorkerControl::Serial,
+            Ok(count) => WorkerControl::Numeric(count),
+            Err(_) => WorkerControl::Unparsed,
+        },
+    }
+}
+
+fn jest_worker_control(args: &[String]) -> WorkerControl {
+    let args = before_separator(args);
+    if args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "-i" | "--runInBand"))
+    {
+        return WorkerControl::Serial;
+    }
+    WorkerControl::from_scan(scan_worker_flag(args, &["-w", "--maxWorkers"]))
+}
+
+fn vitest_worker_control(args: &[String]) -> WorkerControl {
+    let args = before_separator(args);
+    if args.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--no-file-parallelism" | "--single-thread" | "--file-parallelism=false"
+        )
+    }) {
+        return WorkerControl::Serial;
+    }
+    WorkerControl::from_scan(scan_worker_flag(
+        args,
+        &[
+            "--maxWorkers",
+            "--max-workers",
+            "--minWorkers",
+            "--min-workers",
+            "--poolOptions.threads.maxThreads",
+            "--poolOptions.threads.minThreads",
+        ],
+    ))
+}
+
+fn vitest_subcommand(args: &[String]) -> String {
+    if before_separator(args)
+        .iter()
+        .any(|arg| arg == "run" || arg == "--run")
+    {
+        "run".to_string()
+    } else {
+        "watch".to_string()
+    }
+}
+
+fn go_subcommand(args: &[String]) -> (String, Option<usize>) {
+    let args = before_separator(args);
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "-C" {
+            index += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            index += 1;
+            continue;
+        }
+        return (arg.clone(), Some(index));
+    }
+    ("help".to_string(), None)
+}
+
+fn goflags_worker_control(raw: Option<String>) -> FlagScan {
+    let Some(raw) = raw else {
+        return FlagScan::default();
+    };
+    let tokens = raw
+        .split_whitespace()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    scan_worker_flag(&tokens, &["-p", "--p"])
+}
+
+fn has_testmon(args: &[String]) -> bool {
+    before_separator(args)
+        .iter()
+        .any(|arg| arg == "--testmon" || arg.starts_with("--testmon-"))
+}
+
+fn has_dist_isolation(args: &[String]) -> bool {
+    let args = before_separator(args);
+    args.iter()
+        .any(|arg| matches!(arg.as_str(), "--dist=loadfile" | "--dist=loadscope"))
+        || args
+            .windows(2)
+            .any(|pair| pair[0] == "--dist" && matches!(pair[1].as_str(), "loadfile" | "loadscope"))
 }
 
 #[cfg(test)]
@@ -400,18 +866,23 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        AdapterCapabilities, FORBIDDEN_ENV_VARS, RunnerKind, inspect_command, shape_command,
+        AdapterCapabilities, FORBIDDEN_ENV_VARS, RunnerKind, WorkerControl,
+        inspect_command_with_env, jest_worker_control, pytest_worker_control, shape_command,
+        vitest_worker_control,
     };
 
     fn to_vec(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
     }
 
+    fn inspect(program: &str, args: &[&str]) -> super::InspectedCommand {
+        inspect_command_with_env(Path::new(program), &to_vec(args), &|_| None)
+    }
+
     #[test]
-    fn adapters_core_3_respect_explicit_flags() {
-        // 1. Cargo without explicit -j -> injects -j W before `--`
+    fn cargo_respects_explicit_flags() {
         let cargo_args = to_vec(&["test", "--workspace", "--", "--nocapture"]);
-        let cargo_inspected = inspect_command(Path::new("cargo"), &cargo_args);
+        let cargo_inspected = inspect("cargo", &["test", "--workspace", "--", "--nocapture"]);
         assert_eq!(cargo_inspected.runner, RunnerKind::Cargo);
         assert_eq!(cargo_inspected.explicit_workers, None);
         let shaped_cargo = shape_command(
@@ -426,9 +897,8 @@ mod tests {
             to_vec(&["test", "--workspace", "-j", "3", "--", "--nocapture"])
         );
 
-        // Cargo WITH explicit `-j8` -> preserves caller flags untouched (INV-05)
         let explicit_cargo_args = to_vec(&["test", "-j8", "--workspace"]);
-        let explicit_cargo = inspect_command(Path::new("cargo"), &explicit_cargo_args);
+        let explicit_cargo = inspect("cargo", &["test", "-j8", "--workspace"]);
         assert_eq!(explicit_cargo.explicit_workers, Some(8));
         let shaped_explicit_cargo = shape_command(
             &explicit_cargo,
@@ -438,10 +908,12 @@ mod tests {
             AdapterCapabilities::default(),
         );
         assert_eq!(shaped_explicit_cargo.args, explicit_cargo_args);
+    }
 
-        // Nextest without & with explicit `--test-threads`
+    #[test]
+    fn nextest_uses_environment_controls() {
         let nx_args = to_vec(&["nextest", "run", "--workspace"]);
-        let nx_inspected = inspect_command(Path::new("cargo"), &nx_args);
+        let nx_inspected = inspect("cargo", &["nextest", "run", "--workspace"]);
         assert_eq!(nx_inspected.runner, RunnerKind::Nextest);
         assert_eq!(nx_inspected.explicit_workers, None);
         let shaped_nx = shape_command(
@@ -451,14 +923,21 @@ mod tests {
             "tc_3",
             AdapterCapabilities::default(),
         );
+        assert_eq!(shaped_nx.args, nx_args);
         assert_eq!(
-            shaped_nx.args,
-            to_vec(&["nextest", "run", "--workspace", "--test-threads", "4"])
+            shaped_nx.env_overrides.get("NEXTEST_TEST_THREADS"),
+            Some(&"4".to_string())
         );
+        assert_eq!(
+            shaped_nx.env_overrides.get("CARGO_BUILD_JOBS"),
+            Some(&"4".to_string())
+        );
+    }
 
-        // 2. Pytest without & with explicit `-n 2` / `--numprocesses=4`
+    #[test]
+    fn pytest_uses_auto_selector_and_preserves_explicit_counts() {
         let py_args = to_vec(&["tests/unit"]);
-        let py_inspected = inspect_command(Path::new("pytest"), &py_args);
+        let py_inspected = inspect("pytest", &["tests/unit"]);
         assert_eq!(py_inspected.runner, RunnerKind::Pytest);
         assert_eq!(py_inspected.explicit_workers, None);
         let shaped_py = shape_command(
@@ -470,10 +949,14 @@ mod tests {
                 pytest_xdist_available: true,
             },
         );
-        assert_eq!(shaped_py.args, to_vec(&["tests/unit", "-n", "3"]));
+        assert_eq!(shaped_py.args, to_vec(&["tests/unit", "-n", "auto"]));
+        assert_eq!(
+            shaped_py.env_overrides.get("PYTEST_XDIST_AUTO_NUM_WORKERS"),
+            Some(&"3".to_string())
+        );
 
         let py_explicit_args = to_vec(&["-n", "2", "tests/unit"]);
-        let py_explicit = inspect_command(Path::new("pytest"), &py_explicit_args);
+        let py_explicit = inspect("pytest", &["-n", "2", "tests/unit"]);
         assert_eq!(py_explicit.explicit_workers, Some(2));
         let shaped_py_exp = shape_command(
             &py_explicit,
@@ -483,10 +966,17 @@ mod tests {
             AdapterCapabilities::default(),
         );
         assert_eq!(shaped_py_exp.args, py_explicit_args);
+        assert!(
+            !shaped_py_exp
+                .env_overrides
+                .contains_key("PYTEST_XDIST_AUTO_NUM_WORKERS")
+        );
+    }
 
-        // 3. Vitest without & with explicit `--maxWorkers=1`
+    #[test]
+    fn vitest_respects_explicit_max_workers() {
         let vit_args = to_vec(&["run"]);
-        let vit_inspected = inspect_command(Path::new("vitest"), &vit_args);
+        let vit_inspected = inspect("vitest", &["run"]);
         assert_eq!(vit_inspected.runner, RunnerKind::Vitest);
         let shaped_vit = shape_command(
             &vit_inspected,
@@ -495,10 +985,10 @@ mod tests {
             "tc_6",
             AdapterCapabilities::default(),
         );
-        assert_eq!(shaped_vit.args, to_vec(&["run", "--maxWorkers", "2"]));
+        assert_eq!(shaped_vit.args, to_vec(&["run", "--maxWorkers=2"]));
 
         let vit_explicit_args = to_vec(&["run", "--maxWorkers=1"]);
-        let vit_explicit = inspect_command(Path::new("vitest"), &vit_explicit_args);
+        let vit_explicit = inspect("vitest", &["run", "--maxWorkers=1"]);
         assert_eq!(vit_explicit.explicit_workers, Some(1));
         let shaped_vit_exp = shape_command(
             &vit_explicit,
@@ -515,11 +1005,14 @@ mod tests {
         for (bin, args) in [
             ("cargo", to_vec(&["test"])),
             ("cargo", to_vec(&["nextest", "run"])),
+            ("cargo-nextest", to_vec(&["run"])),
             ("pytest", to_vec(&["tests/"])),
+            ("jest", to_vec(&["--coverage"])),
             ("vitest", to_vec(&["run"])),
+            ("go", to_vec(&["test", "./..."])),
             ("echo", to_vec(&["hello"])),
         ] {
-            let inspected = inspect_command(Path::new(bin), &args);
+            let inspected = inspect_command_with_env(Path::new(bin), &args, &|_| None);
             let shaped = shape_command(
                 &inspected,
                 &args,
@@ -534,5 +1027,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn pytest_worker_control_distinguishes_auto_serial_and_numeric() {
+        assert_eq!(
+            pytest_worker_control(&to_vec(&["-n", "auto"])),
+            WorkerControl::Adaptive
+        );
+        assert_eq!(
+            pytest_worker_control(&to_vec(&["-n", "0"])),
+            WorkerControl::Serial
+        );
+        assert_eq!(
+            pytest_worker_control(&to_vec(&["--numprocesses=4"])),
+            WorkerControl::Numeric(4)
+        );
+        assert_eq!(
+            pytest_worker_control(&to_vec(&["-p", "no:xdist"])),
+            WorkerControl::Serial
+        );
+        assert_eq!(
+            pytest_worker_control(&to_vec(&["tests/"])),
+            WorkerControl::None
+        );
+    }
+
+    #[test]
+    fn worker_scanners_stop_at_option_separator() {
+        assert_eq!(
+            jest_worker_control(&to_vec(&["--", "-w", "2"])),
+            WorkerControl::None
+        );
+        assert_eq!(
+            vitest_worker_control(&to_vec(&["--", "--maxWorkers=2"])),
+            WorkerControl::None
+        );
+        assert_eq!(
+            pytest_worker_control(&to_vec(&["--", "-n", "2"])),
+            WorkerControl::None
+        );
     }
 }

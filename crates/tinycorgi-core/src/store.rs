@@ -51,6 +51,11 @@ CREATE INDEX IF NOT EXISTS idx_run_history_fp_id
 CREATE INDEX IF NOT EXISTS idx_run_history_ts
     ON run_history (recorded_at_unix_s);
 
+CREATE TABLE IF NOT EXISTS run_git_tree (
+    run_id INTEGER PRIMARY KEY REFERENCES run_history(id) ON DELETE CASCADE,
+    tree_hash TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS job_diagnostics (
     job_id TEXT PRIMARY KEY,
     fingerprint_key TEXT NOT NULL,
@@ -219,13 +224,33 @@ impl HistoryStore {
 
     /// Records a finished run (and optional diagnosis) in one WAL transaction.
     pub fn record_run(&mut self, run: &RecordedRun<'_>) -> Result<(), StoreError> {
+        self.record_run_with_tree(run, None).map(|_| ())
+    }
+
+    /// Records a run with a client-verified clean Git tree and returns whether it
+    /// passed after a test failure in that same fingerprint, worker count, and tree.
+    pub fn record_run_with_tree(
+        &mut self,
+        run: &RecordedRun<'_>,
+        verified_tree: Option<&str>,
+    ) -> Result<bool, StoreError> {
         let fp_key = fingerprint_storage_key(run.fingerprint);
         let workers = i64::from(run.allocated_workers.max(1));
         let peak_mb = i64::try_from(run.peak_mb).unwrap_or(i64::MAX);
         let duration_ms = i64::try_from(run.duration_ms).unwrap_or(i64::MAX);
         let outcome = run.outcome_class.as_str();
 
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let flaky_candidate = run.outcome_class == OutcomeClass::Passed
+            && match verified_tree {
+                Some(tree) => {
+                    previous_outcome_for_tree(&tx, &fp_key, workers, tree)?.as_deref()
+                        == Some(OutcomeClass::TestFailure.as_str())
+                }
+                None => false,
+            };
         tx.execute(
             "INSERT INTO run_history (
                 lease_id, fingerprint_key, repo_id, runner, subcommand, normalized_target,
@@ -248,30 +273,41 @@ impl HistoryStore {
             ],
         )?;
 
-        if let Some(diag) = run.diagnosis {
-            let payload_json = serde_json::to_string(diag)?;
+        if let Some(tree) = verified_tree {
             tx.execute(
-                "INSERT INTO job_diagnostics (
-                    job_id, fingerprint_key, session_id, outcome_class,
-                    payload_json, recorded_at_unix_s
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                ON CONFLICT(job_id) DO UPDATE SET
-                    outcome_class = excluded.outcome_class,
-                    payload_json = excluded.payload_json,
-                    recorded_at_unix_s = excluded.recorded_at_unix_s",
-                params![
-                    diag.job_id.as_str(),
-                    &fp_key,
-                    diag.session_id.as_str(),
-                    outcome,
-                    payload_json,
-                    run.recorded_at_unix_s,
-                ],
+                "INSERT INTO run_git_tree (run_id, tree_hash) VALUES (?1, ?2)",
+                params![tx.last_insert_rowid(), tree],
             )?;
+        }
+        if let Some(diag) = run.diagnosis {
+            let mut flagged;
+            let diagnosis = if flaky_candidate {
+                flagged = diag.clone();
+                flagged.flaky_candidate = true;
+                &flagged
+            } else {
+                diag
+            };
+            write_diagnosis(&tx, diagnosis, &fp_key, outcome, run.recorded_at_unix_s)?;
         }
 
         tx.commit()?;
-        Ok(())
+        Ok(flaky_candidate)
+    }
+
+    /// Saves a diagnostic for a request that did not acquire a lease.
+    pub fn record_admission_diagnosis(
+        &self,
+        diagnosis: &DiagnosisPayload,
+        recorded_at_unix_s: i64,
+    ) -> Result<(), StoreError> {
+        write_diagnosis(
+            &self.conn,
+            diagnosis,
+            &fingerprint_storage_key(&diagnosis.fingerprint),
+            diagnosis.classification.as_str(),
+            recorded_at_unix_s,
+        )
     }
 
     /// Loads the most recent successful positive-peak samples in oldest-to-newest order.
@@ -433,6 +469,52 @@ impl HistoryStore {
             pruned_expired_diagnostics,
         })
     }
+}
+
+fn previous_outcome_for_tree(
+    conn: &Connection,
+    fingerprint_key: &str,
+    workers: i64,
+    tree: &str,
+) -> Result<Option<String>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT runs.outcome_class FROM run_history AS runs
+         JOIN run_git_tree AS trees ON trees.run_id = runs.id
+         WHERE runs.fingerprint_key = ?1 AND runs.allocated_workers = ?2 AND trees.tree_hash = ?3
+         ORDER BY runs.id DESC LIMIT 1",
+            params![fingerprint_key, workers, tree],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn write_diagnosis(
+    conn: &Connection,
+    diagnosis: &DiagnosisPayload,
+    fingerprint_key: &str,
+    outcome: &str,
+    recorded_at_unix_s: i64,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO job_diagnostics (
+             job_id, fingerprint_key, session_id, outcome_class,
+             payload_json, recorded_at_unix_s
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(job_id) DO UPDATE SET
+             outcome_class = excluded.outcome_class,
+             payload_json = excluded.payload_json,
+             recorded_at_unix_s = excluded.recorded_at_unix_s",
+        params![
+            diagnosis.job_id.as_str(),
+            fingerprint_key,
+            diagnosis.session_id.as_str(),
+            outcome,
+            serde_json::to_string(diagnosis)?,
+            recorded_at_unix_s,
+        ],
+    )?;
+    Ok(())
 }
 
 /// Builds the canonical storage key for a command [`Fingerprint`].

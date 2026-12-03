@@ -644,6 +644,7 @@ async fn windows_named_pipe_rejects_remote_and_enforces_dacl() {
                 reason: "ok-roundtrip".to_string(),
                 exit_code_suggestion: 0,
                 agent_hint: String::new(),
+                diagnosis_id: None,
             },
         )
         .await

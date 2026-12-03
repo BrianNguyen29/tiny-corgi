@@ -163,6 +163,9 @@ pub enum ClientMsg {
         /// CPU evidence sampled by the client near a managed timeout.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         deadline_cpu: Option<DeadlineCpuWindow>,
+        /// Git tree observed with a clean checkout both before and after the run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verified_git_tree_hash: Option<String>,
         /// Kernel cgroup `oom_kill` count.
         cgroup_oom_kills: u64,
         /// Kernel cgroup `high` throttle event count.
@@ -239,6 +242,9 @@ pub enum DaemonMsg {
         exit_code_suggestion: i32,
         /// Structured guidance for the caller or coding agent.
         agent_hint: String,
+        /// Lookup ID when the daemon saved an admission diagnosis.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diagnosis_id: Option<LeaseId>,
     },
     /// Acknowledgment for a heartbeat, optionally requesting cancellation.
     HeartbeatAck {

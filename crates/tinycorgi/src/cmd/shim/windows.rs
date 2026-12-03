@@ -1,0 +1,226 @@
+//! Windows shim links: `.exe` hard links to the current executable plus `PATHEXT`
+//! resolution and a fail-closed `cmd.exe` launch path for `.cmd`/`.bat` runners.
+
+use std::ffi::{OsStr, OsString};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, bail};
+use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+    OPEN_EXISTING,
+};
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+use super::DEPTH_ENV;
+use super::cmd_policy::{cmd_command_string, pathext_candidates, pathext_suffixes};
+use crate::cmd::doctor::{is_executable_file, path_directories};
+
+/// Exit status reported when a candidate never ran.
+const EXIT_NOT_RUN: i32 = 127;
+
+/// Link file name for `runner`; Windows links must end in `.exe` to be launchable.
+pub(super) fn link_file_name(runner: &str) -> OsString {
+    OsString::from(format!("{runner}.exe"))
+}
+
+/// Runner name for `argv[0]`, ignoring the `.exe` suffix and letter case.
+pub(super) fn shim_name(argv0: &Path) -> Option<String> {
+    argv0.file_stem()?.to_str().map(str::to_ascii_lowercase)
+}
+
+/// Whether `path` is a hard link to the current executable.
+pub(super) fn owned_link(path: &Path, executable: &Path) -> bool {
+    match (file_identity(path), file_identity(executable)) {
+        (Ok(link), Ok(current)) => link == current,
+        _ => false,
+    }
+}
+
+/// Creates the shim hard link at `path`.
+///
+/// Hard links keep the file index identical, which is what `status` and
+/// `uninstall` use to prove ownership. A copy would lose that identity, so a
+/// cross-volume `--dir` fails here instead of installing an unverifiable shim.
+pub(super) fn create_link(executable: &Path, path: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(executable, path).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!(
+                "hard link to {} failed ({error}); Windows shims must live on the same volume as the tinycorgi binary",
+                executable.display()
+            ),
+        )
+    })
+}
+
+/// Finds the first real runner named `name` on absolute `PATH` entries.
+///
+/// Candidates are probed in `PATHEXT` order, so an `.exe` beside a `.cmd` wins.
+/// Files with the same volume serial and file index as the current executable are
+/// skipped, so a shim never forwards to itself.
+pub(super) fn locate_real_runner(name: &str, executable: &Path) -> anyhow::Result<PathBuf> {
+    let identity = file_identity(executable)
+        .with_context(|| format!("inspect current executable {}", executable.display()))?;
+    let suffixes = pathext_suffixes(std::env::var_os("PATHEXT").as_deref());
+    for directory in path_directories() {
+        for candidate_name in pathext_candidates(name, &suffixes) {
+            let candidate = directory.join(candidate_name);
+            if !is_executable_file(&candidate) {
+                continue;
+            }
+            match file_identity(&candidate) {
+                // The shim itself sits on PATH ahead of the real runner.
+                Ok(file) if file == identity => {}
+                Ok(_) => return Ok(candidate),
+                // An unverifiable candidate could be this executable in disguise.
+                Err(_) => {}
+            }
+        }
+    }
+    bail!("could not find a real {name} executable on absolute PATH entries")
+}
+
+/// Runs `program` with argv, streams, and exit status preserved.
+pub(super) fn run(program: &Path, args: &[OsString], cwd: &Path, depth: u8) -> i32 {
+    if is_batch_file(program) {
+        run_via_cmd(program, args, cwd, depth)
+    } else {
+        run_executable(program, args, cwd, depth)
+    }
+}
+
+fn run_executable(program: &Path, args: &[OsString], cwd: &Path, depth: u8) -> i32 {
+    match base_command(program, cwd, depth).args(args).status() {
+        Ok(status) => status.code().unwrap_or(EXIT_NOT_RUN),
+        Err(error) => {
+            eprintln!(
+                "[tinycorgi] failed to execute {}: {error}",
+                program.display()
+            );
+            EXIT_NOT_RUN
+        }
+    }
+}
+
+/// Launches a `.cmd`/`.bat` runner through `cmd.exe /d /s /c` with a verbatim,
+/// fully quoted command line; no other shell is involved.
+fn run_via_cmd(program: &Path, args: &[OsString], cwd: &Path, depth: u8) -> i32 {
+    if in_system_temp_directory(program) {
+        eprintln!(
+            "[tinycorgi] refusing to run {} through cmd.exe: batch runners in the shared temp directory are not trusted",
+            program.display()
+        );
+        return EXIT_NOT_RUN;
+    }
+    let Some(command) = cmd_command_string(program, args) else {
+        eprintln!(
+            "[tinycorgi] refusing to run {} through cmd.exe: an argument cannot be quoted verbatim (no %name%, !name!, double quotes, control characters, or trailing backslash); call the runner directly instead",
+            program.display()
+        );
+        return EXIT_NOT_RUN;
+    };
+    let shell = match system_cmd() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("[tinycorgi] failed to resolve the system cmd.exe: {error}");
+            return EXIT_NOT_RUN;
+        }
+    };
+    match base_command(&shell, cwd, depth)
+        .args(["/d", "/v:off", "/s", "/c"])
+        .raw_arg(command)
+        .status()
+    {
+        Ok(status) => status.code().unwrap_or(EXIT_NOT_RUN),
+        Err(error) => {
+            eprintln!(
+                "[tinycorgi] failed to execute {} for {}: {error}",
+                shell.display(),
+                program.display()
+            );
+            EXIT_NOT_RUN
+        }
+    }
+}
+
+fn system_cmd() -> std::io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt as _;
+
+    let mut buffer = [0u16; 260];
+    // SAFETY: the buffer is writable for the given capacity. The returned length excludes NUL on success.
+    let count = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), 260) } as usize;
+    if count == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if count >= buffer.len() {
+        return Err(std::io::Error::other(
+            "system directory exceeds the supported path length",
+        ));
+    }
+    Ok(PathBuf::from(OsString::from_wide(&buffer[..count])).join("cmd.exe"))
+}
+
+fn base_command(program: &Path, cwd: &Path, depth: u8) -> Command {
+    let mut command = Command::new(program);
+    command.current_dir(cwd).env(DEPTH_ENV, depth.to_string());
+    command
+}
+
+pub(super) fn is_batch_file(program: &Path) -> bool {
+    program
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+        })
+}
+
+fn in_system_temp_directory(program: &Path) -> bool {
+    let Ok(temp) = std::env::temp_dir().canonicalize() else {
+        return false;
+    };
+    program
+        .parent()
+        .and_then(|parent| parent.canonicalize().ok())
+        .is_some_and(|parent| parent == temp)
+}
+
+/// Volume serial number and file index of `path`, the Windows stand-in for `(dev, inode)`.
+fn file_identity(path: &Path) -> std::io::Result<(u32, u64)> {
+    let wide = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    // SAFETY: `wide` is NUL-terminated and outlives the call, the handle is owned
+    // by `OwnedHandle` right after creation, and `information` is a valid
+    // `BY_HANDLE_FILE_INFORMATION` for the duration of `GetFileInformationByHandle`.
+    unsafe {
+        let handle = CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        let handle = OwnedHandle::from_raw_handle(handle);
+        let mut information = std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>();
+        if GetFileInformationByHandle(handle.as_raw_handle(), &raw mut information) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let file_index =
+            (u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow);
+        Ok((information.dwVolumeSerialNumber, file_index))
+    }
+}

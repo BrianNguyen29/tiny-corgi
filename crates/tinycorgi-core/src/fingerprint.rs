@@ -14,6 +14,9 @@ const WORKER_VALUE_FLAGS: &[&str] = &[
     "-n",
     "--numprocesses",
     "--maxWorkers",
+    "--max-workers",
+    "--minWorkers",
+    "--min-workers",
     "-w",
     "-parallel",
     "--build-jobs",
@@ -24,6 +27,9 @@ const WORKER_PREFIX_FLAGS: &[&str] = &[
     "--test-threads=",
     "--numprocesses=",
     "--maxWorkers=",
+    "--max-workers=",
+    "--minWorkers=",
+    "--min-workers=",
     "--build-jobs=",
 ];
 
@@ -76,6 +82,22 @@ pub fn resolve_git_tree_hash(cwd: &Path) -> Option<String> {
     if hash.is_empty() { None } else { Some(hash) }
 }
 
+/// Reports whether Git sees changes to tracked, staged, or unignored files in this checkout.
+#[must_use]
+pub fn git_worktree_is_clean(cwd: &Path) -> bool {
+    Command::new("git")
+        .args([
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+            "--ignore-submodules=none",
+        ])
+        .current_dir(cwd)
+        .output()
+        .is_ok_and(|output| output.status.success() && output.stdout.is_empty())
+}
+
 /// Builds a normalized [`Fingerprint`] stripping worker flags and collapsing leaf test file paths.
 #[must_use]
 pub fn build_fingerprint(
@@ -84,7 +106,8 @@ pub fn build_fingerprint(
     subcommand: &str,
     raw_args: &[String],
 ) -> Fingerprint {
-    let normalized_target = crate::diagnostics::redact_secrets(&normalize_target_args(raw_args));
+    let normalized_target =
+        crate::diagnostics::redact_secrets(&normalize_runner_args(raw_args, runner == "go"));
     Fingerprint {
         repo_id: repo_id.to_string(),
         runner: runner.to_string(),
@@ -96,20 +119,33 @@ pub fn build_fingerprint(
 /// Strips worker flags and groups leaf test file paths by parent directory (`tests/api/*`).
 #[must_use]
 pub fn normalize_target_args(raw_args: &[String]) -> String {
+    normalize_runner_args(raw_args, false)
+}
+
+fn normalize_runner_args(raw_args: &[String], go: bool) -> String {
     let mut tokens = Vec::new();
     let mut skip_next = false;
+    let mut go_options = go;
 
     for arg in raw_args {
         if skip_next {
             skip_next = false;
             continue;
         }
-        if WORKER_VALUE_FLAGS.contains(&arg.as_str()) {
+        if go && arg == "--" {
+            go_options = false;
+        }
+        if go && !go_options {
+            tokens.push(arg.clone());
+            continue;
+        }
+        if WORKER_VALUE_FLAGS.contains(&arg.as_str()) || (go_options && arg == "-p") {
             skip_next = true;
             continue;
         }
         if WORKER_PREFIX_FLAGS.iter().any(|p| arg.starts_with(p))
             || is_short_attached_worker_flag(arg)
+            || (go_options && (arg.starts_with("-p=") || arg.starts_with("-parallel=")))
         {
             continue;
         }

@@ -14,7 +14,9 @@ use tinycorgi_core::adapters::{
     probe_pytest_xdist_available, shape_command,
 };
 use tinycorgi_core::config_loader::{RepoHintsLoad, load_repo_hints, select_clamped_profile};
-use tinycorgi_core::fingerprint::{build_fingerprint, resolve_git_tree_hash, resolve_repo_id};
+use tinycorgi_core::fingerprint::{
+    build_fingerprint, git_worktree_is_clean, resolve_git_tree_hash, resolve_repo_id,
+};
 use tinycorgi_core::ipc::{
     IpcError, LocalIpcStream, connect_local_verified, read_frame, send_and_recv, write_frame,
 };
@@ -68,8 +70,8 @@ pub struct ExecutionRequest {
     pub max_workers: Option<u32>,
     /// Ingress path tag reported to the daemon (`cli_run` or `direct_shim`).
     pub origin: IngressOrigin,
-    /// Recursion level for a Unix PATH shim invocation.
-    #[cfg(unix)]
+    /// Recursion level for a PATH shim invocation.
+    #[cfg(any(unix, windows))]
     pub shim_depth: Option<u8>,
 }
 
@@ -99,6 +101,7 @@ struct PreparedLeaseMeta {
     session_id: SessionId,
     locks: Vec<LockKey>,
     request_msg: ClientMsg,
+    clean_tree: Option<(PathBuf, String)>,
 }
 
 struct ReannounceContext {
@@ -112,6 +115,7 @@ struct ReannounceContext {
     started: Instant,
     started_at_unix_s: i64,
     deadline_cpu: Option<DeadlineCpuWindow>,
+    clean_tree: Option<(PathBuf, String)>,
     deadline_sec: u64,
     socket_path: PathBuf,
     config_path: Option<PathBuf>,
@@ -150,6 +154,7 @@ enum LeaseNegotiation {
         reason: String,
         exit_code_suggestion: i32,
         agent_hint: String,
+        diagnosis_id: Option<LeaseId>,
     },
 }
 
@@ -184,10 +189,16 @@ async fn build_lease_meta(
     backend: &dyn PlatformBackend,
 ) -> anyhow::Result<PreparedLeaseMeta> {
     let cwd_owned = req.cwd.clone();
-    let (repo_id, git_tree_hash, hints) = tokio::task::spawn_blocking(move || {
+    let (repo_id, git_tree_hash, clean_tree, hints) = tokio::task::spawn_blocking(move || {
+        let hash = resolve_git_tree_hash(&cwd_owned);
+        let clean = hash
+            .as_ref()
+            .filter(|_| git_worktree_is_clean(&cwd_owned))
+            .map(|tree| (cwd_owned.clone(), tree.clone()));
         (
             resolve_repo_id(&cwd_owned),
-            resolve_git_tree_hash(&cwd_owned),
+            hash,
+            clean,
             load_repo_hints(&cwd_owned),
         )
     })
@@ -263,6 +274,7 @@ async fn build_lease_meta(
         session_id,
         locks,
         request_msg,
+        clean_tree,
     })
 }
 
@@ -444,15 +456,15 @@ async fn run_managed(
             reason,
             exit_code_suggestion,
             agent_hint,
+            diagnosis_id,
         }) => {
-            eprintln!("[tinycorgi] rejected: {reason}");
-            if !agent_hint.is_empty() {
-                eprintln!("[tinycorgi] hint: {agent_hint}");
-            }
-            if let Some(trace) = trace {
-                trace.finish(exit_code_suggestion, &ContainmentStats::default());
-            }
-            return Ok(exit_code_suggestion);
+            return Ok(print_rejection(
+                &reason,
+                &agent_hint,
+                diagnosis_id.as_ref(),
+                exit_code_suggestion,
+                trace,
+            ));
         }
         Err(NegotiationError::Unavailable(err)) => {
             // Unleased fail-open: no trace file is written so consumers see missing telemetry.
@@ -500,6 +512,7 @@ async fn run_managed(
         started,
         started_at_unix_s: started_unix_s,
         deadline_cpu: None,
+        clean_tree: lease_meta.clean_tree,
         deadline_sec: granted.deadline_sec,
         socket_path: socket_path.to_path_buf(),
         config_path: req.config.clone(),
@@ -538,8 +551,13 @@ fn build_prepared_and_spec(
         granted.lease_id.as_str(),
         caps,
     );
+    if std::env::var_os("TINYCORGI_QUIET").is_none_or(|quiet| quiet != "1") {
+        for warning in &shaped.warnings {
+            eprintln!("[tinycorgi] warning: {warning}");
+        }
+    }
     let env_overrides = shaped.env_overrides;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let env_overrides = {
         let mut env_overrides = env_overrides;
         if let Some(depth) = req.shim_depth {
@@ -562,6 +580,26 @@ fn build_prepared_and_spec(
         cpu_weight: granted.cpu_weight,
     };
     (prepared, spec)
+}
+
+fn print_rejection(
+    reason: &str,
+    agent_hint: &str,
+    diagnosis_id: Option<&LeaseId>,
+    exit_code: i32,
+    trace: Option<JobTrace>,
+) -> i32 {
+    eprintln!("[tinycorgi] rejected: {reason}");
+    if !agent_hint.is_empty() {
+        eprintln!("[tinycorgi] hint: {agent_hint}");
+    }
+    if let Some(id) = diagnosis_id {
+        eprintln!("[tinycorgi] diagnosis job={}", id.as_str());
+    }
+    if let Some(trace) = trace {
+        trace.finish(exit_code, &ContainmentStats::default());
+    }
+    exit_code
 }
 
 async fn wait_for_lease_grant(
@@ -621,11 +659,13 @@ async fn wait_for_lease_grant(
                 reason,
                 exit_code_suggestion,
                 agent_hint,
+                diagnosis_id,
             } => {
                 return Ok(LeaseNegotiation::Rejected {
                     reason,
                     exit_code_suggestion,
                     agent_hint,
+                    diagnosis_id,
                 });
             }
             unexpected => {
@@ -709,15 +749,19 @@ async fn watch_daemon(
         let Some(mut live) = stream.take() else {
             continue;
         };
-        let usage_mb = stats.snapshot().current_mb;
+        let snapshot = stats.snapshot();
+        let usage_mb = snapshot.current_mb;
         ctx.reservation_mb = ratchet_reservation_mb(ctx.reservation_mb, usage_mb);
         let sample = if ctx.started.elapsed().saturating_add(Duration::from_secs(5))
             >= Duration::from_secs(ctx.deadline_sec)
         {
-            timeout(Duration::from_millis(100), CpuSample::read(&ctx.handle))
-                .await
-                .ok()
-                .flatten()
+            timeout(
+                Duration::from_millis(100),
+                CpuSample::read(&ctx.handle, snapshot.win32_job_cpu_sample),
+            )
+            .await
+            .ok()
+            .flatten()
         } else {
             None
         };
@@ -842,6 +886,7 @@ async fn spawn_managed(
         cgroup_peak_mb: None,
         launch_failed: true,
         deadline_cpu: None,
+        verified_git_tree_hash: None,
         cgroup_oom_kills: 0,
         cgroup_memory_high_events: 0,
         win32_job_memory_limit_hit: false,
@@ -899,6 +944,7 @@ async fn report_completion(
         cgroup_peak_mb: stats.cgroup_peak_mb,
         launch_failed: false,
         deadline_cpu: ctx.deadline_cpu,
+        verified_git_tree_hash: verified_completed_tree(ctx.clean_tree.clone()).await,
         cgroup_oom_kills: stats.cgroup_oom_kills,
         cgroup_memory_high_events: stats.cgroup_memory_high_events,
         win32_job_memory_limit_hit: stats.win32_job_memory_limit_hit,
@@ -920,6 +966,22 @@ async fn report_completion(
             diagnosis.recommended_action.message
         );
     }
+}
+
+async fn verified_completed_tree(clean_tree: Option<(PathBuf, String)>) -> Option<String> {
+    let (cwd, expected) = clean_tree?;
+    timeout(
+        Duration::from_millis(400),
+        tokio::task::spawn_blocking(move || {
+            (resolve_git_tree_hash(&cwd).as_deref() == Some(expected.as_str())
+                && git_worktree_is_clean(&cwd))
+            .then_some(expected)
+        }),
+    )
+    .await
+    .ok()?
+    .ok()
+    .flatten()
 }
 
 async fn probe_adapter_capabilities(
@@ -1006,7 +1068,7 @@ fn spawn_detached_daemon(socket_path: &Path, config_path: Option<&Path>) -> anyh
 }
 
 async fn run_unmanaged(req: &ExecutionRequest) -> anyhow::Result<i32> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if let Some(depth) = req.shim_depth {
         return Ok(crate::cmd::shim::exec_runner(
             &req.program,

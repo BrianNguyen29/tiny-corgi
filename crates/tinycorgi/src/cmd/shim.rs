@@ -1,19 +1,41 @@
-//! Opt-in Unix PATH links for supported direct runner adapters.
+//! Opt-in PATH links for supported direct runner adapters.
+//!
+//! Unix links are symlinks to this executable. Windows links are hard links to
+//! `tinycorgi.exe` carrying a `.exe` suffix (`cargo.exe`, `pytest.exe`, …), and a
+//! link that resolves to a real `.cmd`/`.bat` runner is launched through
+//! `cmd.exe /d /s /c` only when every operand can be quoted verbatim.
 
 use std::ffi::{OsStr, OsString};
-use std::os::unix::fs::{MetadataExt, symlink};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, ensure};
 use clap::{Args, Subcommand};
+use tinycorgi_core::adapters::{RunnerKind, inspect_command};
 use tinycorgi_protocol::{IngressOrigin, LeaseId};
 
-use crate::cmd::doctor::{default_shim_dir, is_executable_file, path_directories};
+use crate::cmd::doctor::default_shim_dir;
 use crate::executor::ExecutionRequest;
 
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+use unix as imp;
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as imp;
+
+#[cfg(any(windows, test))]
+mod cmd_policy;
+
 pub(crate) const DEPTH_ENV: &str = "TINYCORGI_SHIM_DEPTH";
-const RUNNERS: &[&str] = &["cargo", "cargo-nextest", "pytest", "vitest"];
+
+/// Nested shim hops allowed before the chain is treated as a resolution loop.
+const MAX_DEPTH: u8 = 4;
+
+const DIRECT_RUNNERS: &[&str] = &["cargo", "cargo-nextest", "go", "jest", "pytest", "vitest"];
+const ENTRYPOINTS: &[&str] = &["npm", "pnpm", "yarn", "bun", "uv", "make"];
 
 #[derive(Debug, Args)]
 pub struct ShimArgs {
@@ -55,50 +77,85 @@ pub fn execute(args: &ShimArgs) -> anyhow::Result<i32> {
     };
     let executable = std::env::current_exe()?.canonicalize()?;
     match args.command {
-        ShimCommand::Install { .. } => install_links(&dir, &executable)?,
+        ShimCommand::Install { .. } => {
+            let config = crate::config::load_host_config(None)?;
+            let enabled = DIRECT_RUNNERS
+                .iter()
+                .copied()
+                .filter(|name| config.shims.direct.iter().any(|value| value == name))
+                .chain(
+                    ENTRYPOINTS
+                        .iter()
+                        .copied()
+                        .filter(|name| config.shims.entrypoints.iter().any(|value| value == name)),
+                )
+                .chain(
+                    ["python", "python3"]
+                        .into_iter()
+                        .filter(|_| config.shims.python),
+                );
+            install_links(&dir, &executable, enabled)?;
+        }
         ShimCommand::Uninstall { .. } => uninstall_links(&dir, &executable)?,
         ShimCommand::Status { .. } => {
-            for name in RUNNERS {
-                let path = dir.join(name);
+            for (file_name, path) in link_paths(&dir) {
                 let state = match std::fs::symlink_metadata(&path) {
-                    Ok(_) if owned_link(&path, &executable) => "installed",
+                    Ok(_) if imp::owned_link(&path, &executable) => "installed",
                     Ok(_) => "other",
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => "missing",
                     Err(error) => {
                         return Err(error).with_context(|| format!("inspect {}", path.display()));
                     }
                 };
-                println!("{name}\t{state}");
+                println!("{}\t{state}", file_name.to_string_lossy());
             }
         }
     }
     Ok(0)
 }
 
-fn owned_link(path: &Path, executable: &Path) -> bool {
-    path.read_link().is_ok_and(|target| target == executable)
+/// Link file name and full path for every supported runner, in report order.
+fn link_paths(dir: &Path) -> impl Iterator<Item = (OsString, PathBuf)> {
+    shim_names().map(|runner| {
+        let file_name = imp::link_file_name(runner);
+        let path = dir.join(&file_name);
+        (file_name, path)
+    })
 }
 
-fn install_links(dir: &Path, executable: &Path) -> anyhow::Result<()> {
+fn shim_names() -> impl Iterator<Item = &'static str> {
+    DIRECT_RUNNERS
+        .iter()
+        .chain(ENTRYPOINTS)
+        .copied()
+        .chain(["python", "python3"])
+}
+
+fn install_links(
+    dir: &Path,
+    executable: &Path,
+    enabled: impl Iterator<Item = &'static str>,
+) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let dir = dir.canonicalize()?;
-    for name in RUNNERS {
-        let path = dir.join(name);
-        if std::fs::symlink_metadata(&path).is_ok() {
+    let links: Vec<_> = enabled
+        .map(|name| dir.join(imp::link_file_name(name)))
+        .collect();
+    for path in &links {
+        if std::fs::symlink_metadata(path).is_ok() {
             ensure!(
-                owned_link(&path, executable),
+                imp::owned_link(path, executable),
                 "{} already exists",
                 path.display()
             );
         }
     }
-    for name in RUNNERS {
-        let path = dir.join(name);
-        match symlink(executable, &path) {
+    for path in &links {
+        match imp::create_link(executable, path) {
             Ok(()) => {}
             Err(error)
                 if error.kind() == std::io::ErrorKind::AlreadyExists
-                    && owned_link(&path, executable) => {}
+                    && imp::owned_link(path, executable) => {}
             Err(error) => return Err(error).with_context(|| format!("install {}", path.display())),
         }
     }
@@ -107,9 +164,8 @@ fn install_links(dir: &Path, executable: &Path) -> anyhow::Result<()> {
 }
 
 fn uninstall_links(dir: &Path, executable: &Path) -> anyhow::Result<()> {
-    for name in RUNNERS {
-        let path = dir.join(name);
-        if owned_link(&path, executable)
+    for (_, path) in link_paths(dir) {
+        if imp::owned_link(&path, executable)
             && let Err(error) = std::fs::remove_file(&path)
             && error.kind() != std::io::ErrorKind::NotFound
         {
@@ -122,13 +178,13 @@ fn uninstall_links(dir: &Path, executable: &Path) -> anyhow::Result<()> {
 pub(crate) fn invocation() -> Option<(String, Vec<OsString>)> {
     let mut args = std::env::args_os();
     let argv0 = PathBuf::from(args.next()?);
-    let name = argv0.file_name()?.to_str()?;
-    RUNNERS
-        .contains(&name)
-        .then(|| (name.into(), args.collect()))
+    let name = imp::shim_name(&argv0)?;
+    shim_names()
+        .any(|runner| runner == name)
+        .then(|| (name, args.collect()))
 }
 
-pub(crate) fn dispatch(name: &str, args: Vec<OsString>) -> anyhow::Result<i32> {
+pub(crate) fn dispatch(name: &str, args: &[OsString]) -> anyhow::Result<i32> {
     let depth = match std::env::var(DEPTH_ENV) {
         Ok(value) => value
             .parse::<u8>()
@@ -136,16 +192,25 @@ pub(crate) fn dispatch(name: &str, args: Vec<OsString>) -> anyhow::Result<i32> {
         Err(std::env::VarError::NotPresent) => 0,
         Err(error) => return Err(error).context("invalid shim recursion depth"),
     };
-    ensure!(depth < 4, "shim recursion limit reached for {name}");
-    let program = locate_real_runner(name, &std::env::current_exe()?)?;
+    ensure!(depth < MAX_DEPTH, "shim recursion limit reached for {name}");
+    let program = imp::locate_real_runner(name, &std::env::current_exe()?)?;
     let cwd = std::env::current_dir()?;
-    let nested = std::env::var("TINYCORGI_LEASE").is_ok_and(|id| LeaseId::try_new(id).is_ok());
+    // Use the batch quoting policy before launching any .cmd/.bat runner.
+    #[cfg(windows)]
+    if imp::is_batch_file(&program) {
+        return Ok(imp::run(&program, args, &cwd, depth + 1));
+    }
+    if std::env::var("TINYCORGI_LEASE").is_ok_and(|id| LeaseId::try_new(id).is_ok()) {
+        return Ok(imp::run(&program, args, &cwd, depth + 1));
+    }
     let utf8 = args
         .iter()
         .map(|arg| arg.to_str().map(str::to_owned))
         .collect::<Option<Vec<_>>>();
-    let Some(raw_args) = utf8.filter(|args| !nested && managed_invocation(name, args)) else {
-        return Ok(exec_runner(&program, args, &cwd, depth + 1));
+    let Some((raw_args, origin)) =
+        utf8.and_then(|args| managed_origin(name, &args).map(|origin| (args, origin)))
+    else {
+        return Ok(imp::run(&program, args, &cwd, depth + 1));
     };
     crate::init_tracing();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -161,53 +226,66 @@ pub(crate) fn dispatch(name: &str, args: Vec<OsString>) -> anyhow::Result<i32> {
         socket: None,
         config: None,
         max_workers: None,
-        origin: IngressOrigin::DirectShim,
+        origin,
         shim_depth: Some(depth + 1),
     }))
 }
 
-fn locate_real_runner(name: &str, executable: &Path) -> anyhow::Result<PathBuf> {
-    let identity = executable.metadata()?;
-    path_directories()
-        .into_iter()
-        .map(|dir| dir.join(name))
-        .find(|candidate| {
-            is_executable_file(candidate)
-                && candidate
-                    .metadata()
-                    .is_ok_and(|file| file.dev() != identity.dev() || file.ino() != identity.ino())
-        })
-        .with_context(|| {
-            format!("could not find a real {name} executable on absolute PATH entries")
-        })
-}
-
-fn managed_invocation(name: &str, args: &[String]) -> bool {
+fn managed_origin(name: &str, args: &[String]) -> Option<IngressOrigin> {
     if args
         .iter()
         .take_while(|arg| arg.as_str() != "--")
         .any(|arg| matches!(arg.as_str(), "-h" | "--help" | "--version"))
     {
+        return None;
+    }
+    if managed_direct_invocation(name, args) {
+        return Some(IngressOrigin::DirectShim);
+    }
+    let first = args.first()?.as_str();
+    let second = args.get(1).map(String::as_str);
+    let managed = match (name, first, second) {
+        ("npm" | "pnpm" | "yarn" | "bun", "run", Some(script)) => is_build_or_test_target(script),
+        ("pnpm", "exec", Some("jest" | "vitest"))
+        | ("npm", "t" | "test", _)
+        | ("uv", "run", Some("pytest" | "py.test")) => true,
+        ("pnpm" | "yarn" | "bun" | "make", target, _) => is_build_or_test_target(target),
+        ("uv", "tool", Some("run")) => {
+            matches!(args.get(2).map(String::as_str), Some("pytest" | "py.test"))
+        }
+        _ => false,
+    };
+    managed.then_some(IngressOrigin::EntrypointShim)
+}
+
+fn is_build_or_test_target(name: &str) -> bool {
+    matches!(
+        name.split([':', '-']).next(),
+        Some("test" | "build" | "check" | "ci")
+    )
+}
+
+fn managed_direct_invocation(name: &str, args: &[String]) -> bool {
+    if !matches!(name, "python" | "python3") && !DIRECT_RUNNERS.contains(&name) {
         return false;
     }
-    let mut command = args
-        .iter()
-        .take_while(|arg| !arg.starts_with('-'))
-        .map(String::as_str)
-        .filter(|arg| !arg.starts_with('+'));
-    match (name, command.next()) {
-        ("cargo", Some("nextest")) => matches!(command.next(), Some("run" | "archive")),
-        ("cargo", Some("build" | "check" | "clippy" | "test" | "bench" | "run" | "doc"))
-        | ("cargo-nextest", Some("run" | "archive"))
-        | ("vitest", Some("run")) => true,
-        ("pytest", _) => !args.iter().any(|arg| {
-            matches!(
-                arg.as_str(),
-                "--fixtures" | "--fixtures-per-test" | "--collect-only" | "--co"
-            )
-        }),
-        _ => false,
-    }
+    let inspected = inspect_command(Path::new(name), args);
+    !inspected.passthrough
+        && match inspected.runner {
+            RunnerKind::Cargo => matches!(
+                inspected.subcommand.as_str(),
+                "build" | "check" | "clippy" | "test" | "bench" | "run" | "doc"
+            ),
+            RunnerKind::Nextest => matches!(inspected.subcommand.as_str(), "run" | "archive"),
+            RunnerKind::Go => matches!(inspected.subcommand.as_str(), "build" | "test" | "install"),
+            RunnerKind::Pytest | RunnerKind::Jest => true,
+            RunnerKind::Vitest => {
+                inspected.subcommand == "run"
+                    || (args.is_empty()
+                        && std::env::var("CI").is_ok_and(|ci| matches!(ci.as_str(), "true" | "1")))
+            }
+            RunnerKind::Generic => false,
+        }
 }
 
 pub(crate) fn exec_runner<I, S>(program: &Path, args: I, cwd: &Path, depth: u8) -> i32
@@ -215,14 +293,9 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let error = std::process::Command::new(program)
-        .args(args)
-        .current_dir(cwd)
-        .env(DEPTH_ENV, depth.to_string())
-        .exec();
-    eprintln!(
-        "[tinycorgi] failed to execute {}: {error}",
-        program.display()
-    );
-    127
+    let args = args
+        .into_iter()
+        .map(|arg| arg.as_ref().to_os_string())
+        .collect::<Vec<_>>();
+    imp::run(program, &args, cwd, depth)
 }

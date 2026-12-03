@@ -63,7 +63,19 @@ impl CpuSample {
         self.finished.elapsed() >= Duration::from_millis(500)
     }
 
-    pub(super) async fn read(handle: &ContainmentHandle) -> Option<Self> {
+    pub(super) async fn read(
+        handle: &ContainmentHandle,
+        win32_sample: Option<(Instant, u64)>,
+    ) -> Option<Self> {
+        if matches!(handle, ContainmentHandle::Win32Job { .. }) {
+            let (at, usage_us) = win32_sample?;
+            return (at.elapsed() <= Duration::from_millis(500)).then_some(Self {
+                started: at,
+                finished: at,
+                usage_us,
+                stall_us: None,
+            });
+        }
         let ContainmentHandle::SystemdScope { cgroup_path, .. } = handle else {
             return None;
         };

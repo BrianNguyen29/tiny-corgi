@@ -1,4 +1,4 @@
-//! End-to-end tests for the opt-in Unix direct runner links.
+//! End-to-end tests for opt-in Unix shim installation and forwarding.
 
 #![cfg(unix)]
 
@@ -14,6 +14,7 @@ fn install(dir: &Path) {
             Command::new(env!("CARGO_BIN_EXE_tinycorgi"))
                 .args(["shim", "install", "--dir"])
                 .arg(dir)
+                .env("XDG_CONFIG_HOME", dir.join("config"))
                 .output()
                 .expect("install shims")
                 .status
@@ -53,6 +54,68 @@ fn shim_nested_lease_never_double_requests_daemon() {
     assert_eq!(output.status.code(), Some(42));
     assert_eq!(output.stdout, b"tc_parent:argument with spaces");
     assert_eq!(output.stderr, b"");
+}
+
+#[test]
+fn entrypoint_shim_passes_through_queries_and_nested_commands() {
+    let sandbox = tempfile::TempDir::new().expect("sandbox");
+    let shims = sandbox.path().join("shims");
+    let real = sandbox.path().join("real");
+    fs::create_dir(&real).expect("real runners");
+    install(&shims);
+    executable(
+        &real.join("npm"),
+        "#!/bin/sh\nprintf '%s:%s:%s' \"$TINYCORGI_LEASE\" \"$1\" \"$2\"\nexit 19\n",
+    );
+    for (args, lease, expected) in [
+        (["--version", ""], "", ":--version:"),
+        (["install", "package"], "", ":install:package"),
+        (["run", "test"], "tc_parent", "tc_parent:run:test"),
+    ] {
+        let output = Command::new(shims.join("npm"))
+            .args(args)
+            .env(
+                "PATH",
+                std::env::join_paths([&shims, &real]).expect("fixture PATH"),
+            )
+            .env("TINYCORGI_SOCKET", sandbox.path().join("missing.sock"))
+            .env("TINYCORGI_DISABLE_AUTOSTART", "1")
+            .env("TINYCORGI_LEASE", lease)
+            .env_remove("TINYCORGI_SHIM_DEPTH")
+            .output()
+            .expect("invoke npm shim");
+        assert_eq!(output.status.code(), Some(19));
+        assert_eq!(output.stdout, expected.as_bytes());
+        assert_eq!(output.stderr, b"");
+    }
+}
+
+#[test]
+fn host_config_controls_python_shim_installation() {
+    let sandbox = tempfile::TempDir::new().expect("sandbox");
+    let config = sandbox.path().join("config");
+    fs::create_dir_all(config.join("tinycorgi")).expect("config directory");
+    fs::write(
+        config.join("tinycorgi/config.toml"),
+        "[shims]\ndirect = []\nentrypoints = []\npython = true\n",
+    )
+    .expect("host config");
+    let shims = sandbox.path().join("shims");
+    let output = Command::new(env!("CARGO_BIN_EXE_tinycorgi"))
+        .args(["shim", "install", "--dir"])
+        .arg(&shims)
+        .env("XDG_CONFIG_HOME", config)
+        .output()
+        .expect("install interpreter shims");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(shims.join("python").is_symlink());
+    assert!(shims.join("python3").is_symlink());
+    assert!(!shims.join("cargo").exists());
+    assert!(!shims.join("npm").exists());
 }
 
 #[test]
@@ -133,7 +196,7 @@ fn shim_status_and_uninstall_leave_foreign_links_and_files_alone() {
     assert!(status.status.success());
     assert_eq!(
         status.stdout,
-        b"cargo\tother\ncargo-nextest\tinstalled\npytest\tother\nvitest\tinstalled\n"
+        b"cargo\tother\ncargo-nextest\tinstalled\ngo\tinstalled\njest\tinstalled\npytest\tother\nvitest\tinstalled\nnpm\tinstalled\npnpm\tinstalled\nyarn\tinstalled\nbun\tinstalled\nuv\tinstalled\nmake\tinstalled\npython\tmissing\npython3\tmissing\n"
     );
     assert!(command("uninstall").status.success());
     assert!(command("uninstall").status.success());
