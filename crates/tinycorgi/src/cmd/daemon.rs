@@ -34,7 +34,9 @@ use tokio::time::Instant;
 
 use crate::config::{load_host_config, resolve_socket_path};
 
+mod reservation_shadow;
 mod scheduler_trace;
+use reservation_shadow::{ReservationShadow, ShadowGrant};
 use scheduler_trace::SchedulerTrace;
 
 const SCHEDULER_TICK_MS: u64 = 250;
@@ -63,13 +65,22 @@ pub struct DaemonArgs {
     /// Write scheduler inputs to a new JSONL file. On Windows, use a private directory; the file inherits its ACL.
     #[arg(long)]
     pub scheduler_trace: Option<PathBuf>,
+    /// Write Linux reservation shadow observations to a new private JSONL file.
+    #[arg(long, requires = "reservation_shadow_profile")]
+    pub reservation_shadow: Option<PathBuf>,
+    /// Cache/toolchain label shared by the commands in this shadow campaign.
+    #[arg(long, requires = "reservation_shadow")]
+    pub reservation_shadow_profile: Option<String>,
 }
 
 /// Starts the single-owner control plane daemon and runs until `SIGINT`/`SIGTERM`.
 pub async fn execute(args: DaemonArgs) -> anyhow::Result<()> {
     let cfg = load_host_config(args.config.as_deref())?;
     let socket_path = resolve_socket_path(args.socket.as_deref());
-    let db_path = args.db.unwrap_or_else(HistoryStore::default_db_path);
+    let db_path = args
+        .db
+        .clone()
+        .unwrap_or_else(HistoryStore::default_db_path);
     let retention_days = cfg.policy.log_retention_days;
     let store_task =
         tokio::task::spawn_blocking(move || init_store_and_worker(&db_path, retention_days));
@@ -98,26 +109,24 @@ pub async fn execute(args: DaemonArgs) -> anyhow::Result<()> {
     #[cfg(windows)]
     let listener = tinycorgi_core::ipc::windows_pipe::bind_listener(&socket_path)
         .with_context(|| format!("failed to bind Named Pipe at {}", socket_path.display()))?;
-    let scheduler_trace = SchedulerTrace::start(args.scheduler_trace.as_deref(), &cfg)
-        .inspect_err(|_| {
-            #[cfg(unix)]
-            let _ = std::fs::remove_file(&socket_path);
-        })?;
+    let telemetry = DaemonTelemetry::start(&args, &cfg).inspect_err(|_| {
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&socket_path);
+    })?;
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<ActorCommand>(256);
     let actor_backend = Arc::clone(&backend);
-    let actor_cfg = cfg.clone();
     let db_worker_handle = store_init.worker;
     let actor_task = tokio::spawn(async move {
         run_scheduler_actor(
             cmd_rx,
-            actor_cfg,
+            cfg,
             actor_backend,
             initial_pressure,
             discovered_handles,
             store_init.initial_history,
             store_init.tx,
-            scheduler_trace,
+            telemetry,
         )
         .await;
     });
@@ -382,6 +391,7 @@ where
         fingerprint,
         session_id,
         worktree_path,
+        git_tree_hash,
         raw_command,
         priority,
         explicit_workers,
@@ -413,6 +423,7 @@ where
             fingerprint,
             session_id,
             worktree_path,
+            git_tree_hash,
             raw_command,
             priority,
             explicit_workers,
@@ -463,6 +474,9 @@ where
         exit_code,
         signal,
         peak_mb,
+        cgroup_peak_mb,
+        launch_failed,
+        deadline_cpu,
         cgroup_oom_kills,
         cgroup_memory_high_events,
         win32_job_memory_limit_hit,
@@ -480,6 +494,9 @@ where
             exit_code,
             signal,
             peak_mb,
+            cgroup_peak_mb,
+            launch_failed,
+            deadline_cpu,
             cgroup_oom_kills,
             cgroup_memory_high_events,
             win32_job_memory_limit_hit,
@@ -529,6 +546,7 @@ struct EnqueuePayload {
     fingerprint: Fingerprint,
     session_id: String,
     worktree_path: String,
+    git_tree_hash: Option<String>,
     raw_command: Vec<String>,
     priority: Priority,
     explicit_workers: Option<u32>,
@@ -547,6 +565,9 @@ struct ReportPayload {
     exit_code: Option<i32>,
     signal: Option<String>,
     peak_mb: Option<u64>,
+    cgroup_peak_mb: Option<u64>,
+    launch_failed: bool,
+    deadline_cpu: Option<tinycorgi_protocol::DeadlineCpuWindow>,
     cgroup_oom_kills: u64,
     cgroup_memory_high_events: u64,
     win32_job_memory_limit_hit: bool,
@@ -558,6 +579,7 @@ struct ReportPayload {
 struct PendingMeta {
     client_identity: Option<(u32, u64)>,
     worktree_path: String,
+    git_tree_hash: Option<String>,
     raw_command: Vec<String>,
     explicit_workers: Option<u32>,
     wait_tx: mpsc::Sender<DaemonMsg>,
@@ -572,6 +594,34 @@ struct ActiveMeta {
     memory_max_mb: Option<u64>,
     handle: Option<ContainmentHandle>,
     cancel_reason: Option<String>,
+    shadow_grant: Option<ShadowGrant>,
+}
+
+struct DaemonTelemetry {
+    scheduler_trace: Option<SchedulerTrace>,
+    reservation_shadow: Option<ReservationShadow>,
+}
+
+impl DaemonTelemetry {
+    fn start(args: &DaemonArgs, cfg: &HostConfig) -> anyhow::Result<Self> {
+        let reservation_shadow = if let Some((path, profile)) = args
+            .reservation_shadow
+            .as_deref()
+            .zip(args.reservation_shadow_profile.as_ref())
+        {
+            anyhow::ensure!(
+                cfg!(target_os = "linux"),
+                "reservation shadow requires Linux cgroup peak telemetry"
+            );
+            Some(ReservationShadow::start(path, profile.clone())?)
+        } else {
+            None
+        };
+        Ok(Self {
+            scheduler_trace: SchedulerTrace::start(args.scheduler_trace.as_deref(), cfg)?,
+            reservation_shadow,
+        })
+    }
 }
 
 struct ContainmentCleanup {
@@ -587,7 +637,7 @@ struct DaemonActor {
     cfg: HostConfig,
     backend: Arc<dyn PlatformBackend>,
     state: SchedulerState,
-    scheduler_trace: Option<SchedulerTrace>,
+    telemetry: DaemonTelemetry,
     last_pressure_at: Duration,
     next_request_id: u64,
     pending: BTreeMap<u64, PendingMeta>,
@@ -644,6 +694,7 @@ impl DaemonActor {
             PendingMeta {
                 client_identity: payload.client_identity,
                 worktree_path: payload.worktree_path,
+                git_tree_hash: payload.git_tree_hash,
                 raw_command: payload.raw_command,
                 explicit_workers: payload.explicit_workers,
                 wait_tx: payload.wait_tx,
@@ -699,7 +750,7 @@ impl DaemonActor {
             self.notify_pending_reconciling(now);
             return;
         }
-        let decisions = match &mut self.scheduler_trace {
+        let decisions = match &mut self.telemetry.scheduler_trace {
             Some(trace) => trace.decide(&mut self.state, &self.cfg, now),
             None => decide(&mut self.state, &self.cfg, now),
         };
@@ -742,6 +793,8 @@ impl DaemonActor {
                             })
                             .is_ok()
                         {
+                            let shadow_grant =
+                                self.shadow_grant(&lease_id, meta.git_tree_hash, memory_high_mb);
                             self.active.insert(
                                 lease_id,
                                 ActiveMeta {
@@ -752,6 +805,7 @@ impl DaemonActor {
                                     memory_max_mb,
                                     handle: None,
                                     cancel_reason: None,
+                                    shadow_grant,
                                 },
                             );
                         } else {
@@ -787,6 +841,24 @@ impl DaemonActor {
                 }
             }
         }
+    }
+
+    fn shadow_grant(
+        &self,
+        lease_id: &LeaseId,
+        git_tree_hash: Option<String>,
+        memory_high_mb: u64,
+    ) -> Option<ShadowGrant> {
+        let shadow = self.telemetry.reservation_shadow.as_ref()?;
+        let lease = self.state.running.get(lease_id)?;
+        shadow.grant(
+            &lease.fingerprint,
+            git_tree_hash,
+            lease.allocated_workers,
+            u64::try_from(lease.granted_at.as_millis()).unwrap_or(u64::MAX),
+            lease.reservation_mb,
+            memory_high_mb,
+        )
     }
 
     fn notify_waiter(
@@ -1034,7 +1106,14 @@ impl DaemonActor {
         {
             self.finish_report(report);
         } else {
-            self.active.remove(lease_id);
+            if let Some(grant) = self
+                .active
+                .remove(lease_id)
+                .and_then(|meta| meta.shadow_grant)
+                && let Some(shadow) = self.telemetry.reservation_shadow.as_mut()
+            {
+                shadow.complete(lease_id.clone(), grant, None, None, false);
+            }
             self.state.release_lease(lease_id);
             self.run_scheduler_step();
         }
@@ -1098,6 +1177,7 @@ impl DaemonActor {
                             memory_max_mb: None,
                             handle: Some(announced.handle.clone()),
                             cancel_reason: None,
+                            shadow_grant: None,
                         });
                     meta.handle = Some(announced.handle.clone());
                 }
@@ -1152,8 +1232,24 @@ impl DaemonActor {
 
     fn finish_report(&mut self, report: ReportPayload) {
         let leased = self.state.release_lease(&report.lease_id);
-        let meta = self.active.remove(&report.lease_id);
+        let mut meta = self.active.remove(&report.lease_id);
         let diagnosis = self.build_diagnosis(&report, leased.as_ref(), meta.as_ref());
+        if let Some(shadow) = self.telemetry.reservation_shadow.as_mut()
+            && let Some(meta) = meta.as_mut()
+            && let Some(grant) = meta.shadow_grant.take()
+        {
+            let kernel_peak_mb = match meta.handle {
+                Some(ContainmentHandle::SystemdScope { .. }) => report.cgroup_peak_mb,
+                _ => None,
+            };
+            shadow.complete(
+                report.lease_id.clone(),
+                grant,
+                Some(diagnosis.classification),
+                kernel_peak_mb,
+                report.cgroup_memory_high_events > 0,
+            );
+        }
 
         if diagnosis.classification == OutcomeClass::Passed
             && let Some(ref lease) = leased
@@ -1251,17 +1347,21 @@ impl DaemonActor {
             self.classify_reported_oom(report, &fingerprint, allocated_workers, &mut evidence)
         } else if let Some(reason) = meta.and_then(|m| m.cancel_reason.as_ref()) {
             if reason.contains("deadline") {
+                evidence.extend(deadline_cpu_evidence(report.deadline_cpu, meta));
                 OutcomeClass::Timeout
             } else {
                 OutcomeClass::Cancelled
             }
+        } else if report.launch_failed && meta.is_some_and(|m| m.handle.is_none()) {
+            evidence.push(Evidence::ContainedLaunchFailed);
+            OutcomeClass::InfraError
         } else if report.exit_code == Some(0) {
             OutcomeClass::Passed
         } else {
             log_outcome.unwrap_or(OutcomeClass::TestFailure)
         };
 
-        let recommended_action = recommend_for_outcome(classification, allocated_workers);
+        let recommended_action = diagnosis_action(classification, allocated_workers, &evidence);
 
         DiagnosisPayload {
             schema_version: 1,
@@ -1400,7 +1500,7 @@ async fn run_scheduler_actor(
     discovered_handles: Vec<ContainmentHandle>,
     initial_history: HashMap<Fingerprint, VecDeque<HistoricalRunSample>>,
     db_tx: Option<std::sync::mpsc::Sender<PersistTask>>,
-    scheduler_trace: Option<SchedulerTrace>,
+    telemetry: DaemonTelemetry,
 ) {
     let mut state = SchedulerState::new(initial_pressure);
     let lease_epoch = compute_daemon_lease_epoch();
@@ -1411,7 +1511,7 @@ async fn run_scheduler_actor(
         cfg,
         backend,
         state,
-        scheduler_trace,
+        telemetry,
         last_pressure_at: Duration::ZERO,
         next_request_id: 1,
         pending: BTreeMap::new(),
@@ -1443,8 +1543,16 @@ async fn run_scheduler_actor(
         };
         dispatch_actor_command(&mut actor, cmd);
     }
-    if let Some(trace) = actor.scheduler_trace.take() {
+    if let Some(trace) = actor.telemetry.scheduler_trace.take() {
         trace.finish().await;
+    }
+    if let Some(mut shadow) = actor.telemetry.reservation_shadow.take() {
+        for (lease_id, meta) in actor.active {
+            if let Some(grant) = meta.shadow_grant {
+                shadow.complete(lease_id, grant, None, None, false);
+            }
+        }
+        shadow.finish().await;
     }
 }
 
@@ -1545,6 +1653,52 @@ impl DaemonActor {
                 agent_hint: "Only owner session can cancel without --force".to_string(),
             });
         }
+    }
+}
+
+fn deadline_cpu_evidence(
+    window: Option<tinycorgi_protocol::DeadlineCpuWindow>,
+    meta: Option<&ActiveMeta>,
+) -> Option<Evidence> {
+    let window = window?;
+    let handle = meta?.handle.as_ref()?;
+    (matches!(handle, ContainmentHandle::SystemdScope { .. })
+        && (500_000..=10_000_000).contains(&window.elapsed_us)
+        && window
+            .stall_us
+            .is_none_or(|stall| stall <= window.elapsed_us))
+    .then_some(Evidence::DeadlineCpu { window })
+}
+
+fn diagnosis_action(
+    classification: OutcomeClass,
+    workers: u32,
+    evidence: &[Evidence],
+) -> RecommendedAction {
+    let mut action = recommend_for_outcome(classification, workers);
+    let message = evidence.iter().find_map(|item| match item {
+        Evidence::DeadlineCpu { window } => deadline_cpu_guidance(*window),
+        _ => None,
+    });
+    if let Some(message) = message {
+        message.clone_into(&mut action.message);
+    }
+    action
+}
+
+fn deadline_cpu_guidance(window: tinycorgi_protocol::DeadlineCpuWindow) -> Option<&'static str> {
+    match (window.usage_us, window.stall_us) {
+        (_, Some(stall)) if stall >= window.elapsed_us / 5 => Some(
+            "Workload exceeded its deadline and had sustained runnable CPU stalls. Check CPU quota or contention.",
+        ),
+        (usage, Some(stall))
+            if usage <= window.elapsed_us / 100 && stall <= window.elapsed_us / 100 =>
+        {
+            Some(
+                "Workload exceeded its deadline with little CPU activity or runnable CPU stall. Check blocking I/O or a hung runner.",
+            )
+        }
+        _ => None,
     }
 }
 
@@ -1812,7 +1966,43 @@ fn unix_timestamp_secs() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{OutcomeClass, classify_oom};
+    use super::{OutcomeClass, classify_oom, deadline_cpu_guidance};
+    use tinycorgi_protocol::DeadlineCpuWindow;
+
+    #[test]
+    fn timeout_guidance_requires_cpu_evidence_for_its_specific_claim() {
+        let idle = DeadlineCpuWindow {
+            elapsed_us: 2_000_000,
+            usage_us: 10_000,
+            stall_us: Some(0),
+        };
+        assert!(
+            deadline_cpu_guidance(idle)
+                .is_some_and(|message| message.contains("little CPU activity"))
+        );
+        let starved = DeadlineCpuWindow {
+            stall_us: Some(800_000),
+            ..idle
+        };
+        assert!(
+            deadline_cpu_guidance(starved)
+                .is_some_and(|message| message.contains("runnable CPU stalls"))
+        );
+        assert_eq!(
+            deadline_cpu_guidance(DeadlineCpuWindow {
+                stall_us: None,
+                ..idle
+            }),
+            None
+        );
+        assert_eq!(
+            deadline_cpu_guidance(DeadlineCpuWindow {
+                usage_us: 1_900_000,
+                ..idle
+            }),
+            None
+        );
+    }
 
     #[test]
     fn oom_regression_requires_baseline_and_normal_host_pressure() {

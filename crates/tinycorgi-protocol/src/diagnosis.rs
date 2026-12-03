@@ -57,10 +57,28 @@ impl OutcomeClass {
     }
 }
 
+/// Kernel CPU counters observed over a window ending near a managed deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeadlineCpuWindow {
+    /// Monotonic time between samples in microseconds.
+    pub elapsed_us: u64,
+    /// Increase in the scope's `cpu.stat:usage_usec`.
+    pub usage_us: u64,
+    /// Increase in the scope's `cpu.pressure:some total`, when readable in both samples.
+    pub stall_us: Option<u64>,
+}
+
 /// Structured quantitative evidence supporting an [`OutcomeClass`] decision.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum Evidence {
+    /// Contained launch returned an error before providing the client with a handle.
+    ContainedLaunchFailed,
+    /// CPU activity observed shortly before a deadline cancellation.
+    DeadlineCpu {
+        /// Scope CPU counter deltas and their observation interval.
+        window: DeadlineCpuWindow,
+    },
     /// Kernel cgroup v2 `memory.events` recorded an OOM kill.
     CgroupOomKill {
         /// Number of `oom_kill` events recorded in the scope.

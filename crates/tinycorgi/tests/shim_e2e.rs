@@ -111,6 +111,47 @@ fn shim_blocks_cwd_hijacking_and_recursive_depth() {
 }
 
 #[test]
+fn shim_status_and_uninstall_leave_foreign_links_and_files_alone() {
+    let sandbox = tempfile::TempDir::new().expect("sandbox");
+    let dir = sandbox.path().join("shims");
+    let command = |verb: &str| {
+        Command::new(env!("CARGO_BIN_EXE_tinycorgi"))
+            .args(["shim", verb, "--dir"])
+            .arg(&dir)
+            .output()
+            .expect("run shim command")
+    };
+    assert!(command("status").status.success());
+    assert!(!dir.exists());
+    install(&dir);
+    fs::remove_file(dir.join("cargo")).expect("replace cargo link");
+    let foreign = sandbox.path().join("foreign");
+    symlink(&foreign, dir.join("cargo")).expect("foreign dangling link");
+    fs::remove_file(dir.join("pytest")).expect("replace pytest link");
+    fs::write(dir.join("pytest"), "existing file").expect("existing file");
+    let status = command("status");
+    assert!(status.status.success());
+    assert_eq!(
+        status.stdout,
+        b"cargo\tother\ncargo-nextest\tinstalled\npytest\tother\nvitest\tinstalled\n"
+    );
+    assert!(command("uninstall").status.success());
+    assert!(command("uninstall").status.success());
+    assert_eq!(
+        dir.join("cargo")
+            .read_link()
+            .expect("foreign link preserved"),
+        foreign
+    );
+    assert_eq!(
+        fs::read(dir.join("pytest")).expect("foreign file preserved"),
+        b"existing file"
+    );
+    assert!(!dir.join("vitest").exists());
+    assert!(!dir.join("cargo-nextest").exists());
+}
+
+#[test]
 fn shim_install_preserves_existing_files() {
     let sandbox = tempfile::TempDir::new().expect("sandbox");
     let occupied = sandbox.path().join("cargo");

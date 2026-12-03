@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::diagnosis::DiagnosisPayload;
+use crate::diagnosis::{DeadlineCpuWindow, DiagnosisPayload};
 use crate::model::{Fingerprint, IngressOrigin, LeaseId, LockKey, Priority, SessionId};
 
 /// Current wire protocol version.
@@ -154,6 +154,15 @@ pub enum ClientMsg {
         signal: Option<String>,
         /// Observed peak memory in megabytes.
         peak_mb: Option<u64>,
+        /// Peak read from cgroup v2 `memory.peak`, when available independently of fallback telemetry.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cgroup_peak_mb: Option<u64>,
+        /// The client failed to establish the contained command after receiving a lease.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        launch_failed: bool,
+        /// CPU evidence sampled by the client near a managed timeout.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline_cpu: Option<DeadlineCpuWindow>,
         /// Kernel cgroup `oom_kill` count.
         cgroup_oom_kills: u64,
         /// Kernel cgroup `high` throttle event count.

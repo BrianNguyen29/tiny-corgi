@@ -1,10 +1,10 @@
 use std::collections::VecDeque;
 use std::io::IsTerminal;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tinycorgi_core::diagnostics::{MAX_LOG_TAIL_BYTES, redact_secrets};
 use tinycorgi_core::platform::{ContainedChild, StdioPolicy};
-use tinycorgi_protocol::HostConfig;
+use tinycorgi_protocol::{ContainmentHandle, DeadlineCpuWindow, HostConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::ChildStderr;
 use tokio::task::JoinHandle;
@@ -48,6 +48,66 @@ impl Drop for DiagnosticCapture {
         if let Some(task) = &self.0 {
             task.abort();
         }
+    }
+}
+
+pub(super) struct CpuSample {
+    at: Instant,
+    usage_us: u64,
+    stall_us: Option<u64>,
+}
+
+impl CpuSample {
+    pub(super) fn window_ready(&self) -> bool {
+        self.at.elapsed() >= Duration::from_millis(500)
+    }
+
+    pub(super) async fn read(handle: &ContainmentHandle) -> Option<Self> {
+        let ContainmentHandle::SystemdScope { cgroup_path, .. } = handle else {
+            return None;
+        };
+        let path = std::path::Path::new(cgroup_path);
+        let usage = tokio::fs::read_to_string(path.join("cpu.stat"))
+            .await
+            .ok()?;
+        let usage_us = usage
+            .lines()
+            .find_map(|line| line.strip_prefix("usage_usec "))?
+            .parse()
+            .ok()?;
+        let stall_us = tokio::fs::read_to_string(path.join("cpu.pressure"))
+            .await
+            .ok()
+            .and_then(|raw| {
+                raw.lines()
+                    .find_map(|line| line.strip_prefix("some "))?
+                    .split_whitespace()
+                    .find_map(|field| field.strip_prefix("total="))?
+                    .parse()
+                    .ok()
+            });
+        Some(Self {
+            at: Instant::now(),
+            usage_us,
+            stall_us,
+        })
+    }
+
+    pub(super) fn window_since(&self, first: &Self) -> Option<DeadlineCpuWindow> {
+        let elapsed_us =
+            u64::try_from(self.at.checked_duration_since(first.at)?.as_micros()).ok()?;
+        if !(500_000..=10_000_000).contains(&elapsed_us) {
+            return None;
+        }
+        let stall_us = self
+            .stall_us
+            .zip(first.stall_us)
+            .and_then(|(last, first)| last.checked_sub(first));
+        Some(DeadlineCpuWindow {
+            elapsed_us,
+            usage_us: self.usage_us.checked_sub(first.usage_us)?,
+            stall_us,
+        })
     }
 }
 

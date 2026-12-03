@@ -60,6 +60,13 @@ fn sample_client_messages(
             exit_code: Some(137),
             signal: Some("SIGKILL".to_string()),
             peak_mb: Some(2180),
+            cgroup_peak_mb: Some(2179),
+            launch_failed: false,
+            deadline_cpu: Some(tinycorgi_protocol::DeadlineCpuWindow {
+                elapsed_us: 500_000,
+                usage_us: 20,
+                stall_us: Some(100),
+            }),
             cgroup_oom_kills: 1,
             cgroup_memory_high_events: 42,
             win32_job_memory_limit_hit: false,

@@ -859,6 +859,9 @@ fn fixture_report(lease_id: LeaseId, peak_mb: Option<u64>) -> ClientMsg {
         exit_code: Some(0),
         signal: None,
         peak_mb,
+        cgroup_peak_mb: None,
+        launch_failed: false,
+        deadline_cpu: None,
         cgroup_oom_kills: 0,
         cgroup_memory_high_events: 0,
         win32_job_memory_limit_hit: false,
@@ -1325,6 +1328,126 @@ fn assert_jobs_still_running(jobs: &mut [(Child, PathBuf)], context: &str) {
             job.try_wait().expect("poll fixture job").is_none(),
             "job{} must still be running {context}",
             idx + 1
+        );
+    }
+}
+
+#[tokio::test]
+async fn repo_deadline_keeps_elapsed_budget_and_lock_across_restart() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let sock = tmp.path().join("deadline.sock");
+    let slice = format!("tinycorgi_deadline_restart_{}", std::process::id());
+    let daemon_env = [
+        ("TINYCORGI_RECONCILE_WINDOW_MS", "500"),
+        ("TINYCORGI_ORPHAN_RECLAIM_MS", "20000"),
+    ];
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(tmp.path())
+            .status()
+            .await
+            .expect("initialize deadline fixture repository")
+            .success()
+    );
+    fs::write(tmp.path().join(".tinycorgi.toml"),
+        "schema_version = 1\n[[profile]]\nname = 'short-build'\nrunner = 'cargo'\nargs_match = ['test']\ndeadline_sec = 12\nlocks = ['repo:deadline']\n")
+        .expect("write repo deadline and lock");
+    let cargo = tmp.path().join("cargo");
+    fs::write(&cargo, "#!/bin/sh\nsleep 30 &\nchild=$!\nprintf '%s %s %s\\n' \"$TINYCORGI_LEASE\" \"$$\" \"$child\" > \"$DEADLINE_MARKER\"\nwait \"$child\"\n")
+        .expect("write contained deadline fixture");
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).expect("chmod fixture");
+    let marker = tmp.path().join("started");
+    let mut old_daemon = start_daemon_with_env(&sock, &slice, &daemon_env).await;
+    let mut client = Command::new(tinycorgi_bin())
+        .args(["run", "--no-autostart", "--socket"])
+        .arg(&sock)
+        .args(["--"])
+        .arg(&cargo)
+        .args(["test", "-j1"])
+        .current_dir(tmp.path())
+        .env("TINYCORGI_SLICE", &slice)
+        .env("DEADLINE_MARKER", &marker)
+        .env("TINYCORGI_CLIENT_HEARTBEAT_MS", "400")
+        .env_remove("TINYCORGI_LEASE")
+        .kill_on_drop(true)
+        .spawn()
+        .expect("run scoped deadline fixture");
+    let started = wait_for_file(&marker, 8_000).await;
+    let workload_start = tokio::time::Instant::now();
+    let mut fields = started.split_whitespace();
+    let lease_id = LeaseId::try_new(fields.next().expect("lease ID")).expect("valid lease ID");
+    let pids: Vec<i32> = fields
+        .map(|field| field.parse().expect("process ID"))
+        .collect();
+    assert_eq!(pids.len(), 2);
+    assert!(pids.iter().copied().all(process_alive));
+
+    tokio::time::sleep_until(workload_start + Duration::from_secs(6)).await;
+    old_daemon.kill().await.expect("stop only the old daemon");
+    let daemon = start_daemon_with_env(&sock, &slice, &daemon_env).await;
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if query_status(&sock).await.is_some_and(|status| {
+                status.locks.iter().any(|held| {
+                    held.lease_id == lease_id && held.lock.as_str().ends_with(":deadline")
+                })
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("daemon restores the same repo lock");
+    let exit = tokio::time::timeout_at(workload_start + Duration::from_secs(16), client.wait())
+        .await
+        .expect("client exits by the original deadline plus cleanup grace")
+        .expect("client exit status");
+    assert!(!exit.success());
+    assert!(pids.into_iter().all(|pid| !process_alive(pid)));
+    assert_idle_timeout_diagnosis(&sock, &lease_id).await;
+    let drained = query_status(&sock)
+        .await
+        .expect("daemon status after cleanup");
+    assert_eq!(drained.locks, [] as [tinycorgi_protocol::HeldLockView; 0]);
+    shutdown_daemon(daemon).await;
+}
+
+async fn assert_idle_timeout_diagnosis(sock: &Path, lease_id: &LeaseId) {
+    let explanation = Command::new(tinycorgi_bin())
+        .args(["explain", lease_id.as_str(), "--json", "--db"])
+        .arg(sock.with_extension("db"))
+        .output()
+        .await
+        .expect("read deadline diagnosis");
+    assert!(
+        explanation.status.success(),
+        "{}",
+        String::from_utf8_lossy(&explanation.stderr)
+    );
+    let diagnosis: tinycorgi_protocol::DiagnosisPayload =
+        serde_json::from_slice(&explanation.stdout).expect("deadline diagnosis JSON");
+    assert_eq!(
+        diagnosis.classification,
+        tinycorgi_protocol::OutcomeClass::Timeout
+    );
+    if tinycorgi_core::platform::current_backend()
+        .probe_capabilities()
+        .await
+        .level
+        == tinycorgi_protocol::CapabilityLevel::L3Contain
+    {
+        assert!(
+            diagnosis.evidence.iter().any(|item| matches!(item,
+                tinycorgi_protocol::Evidence::DeadlineCpu { window }
+                if window.usage_us <= window.elapsed_us / 100
+                    && window.stall_us.is_none_or(|stall| stall <= window.elapsed_us / 100)
+            )),
+            "expected idle CPU evidence: {:?}",
+            diagnosis.evidence
         );
     }
 }

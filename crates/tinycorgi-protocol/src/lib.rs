@@ -12,8 +12,8 @@ pub use config::{
     ProfileRule, ProjectMeta, RepoHintsConfig, ShimsConfig, UnavailablePolicy,
 };
 pub use diagnosis::{
-    DiagnosisPayload, Evidence, ExecutionSummary, OutcomeClass, RecommendedAction,
-    RecommendedActionType,
+    DeadlineCpuWindow, DiagnosisPayload, Evidence, ExecutionSummary, OutcomeClass,
+    RecommendedAction, RecommendedActionType,
 };
 pub use ipc::{
     ActiveJobView, ClientMsg, ContainmentHandle, DaemonMsg, HeldLockView, HostStatusSnapshot,

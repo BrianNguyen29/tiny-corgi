@@ -305,6 +305,67 @@ async fn explain_json_matches_schema_contract() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn failed_contained_launch_is_explainable_after_owner_exits() {
+    let tmp = TempDir::new().expect("tempdir");
+    let socket = tmp.path().join("ipc/test.sock");
+    let config = tmp.path().join("host.toml");
+    fs::write(
+        &config,
+        "[host]\nmemory_reserve_mb = 256\nunknown_job_mb = 256\n",
+    )
+    .expect("write isolated host config");
+    let daemon = start_test_daemon_with_config(&socket, Some(&config)).await;
+    let workload = timeout_output(
+        tokio::process::Command::new(tinycorgi_bin())
+            .args(["run", "--no-autostart", "--socket"])
+            .arg(&socket)
+            .args(["--lock", "host:port:22332", "--"])
+            .arg(tmp.path().join("missing-executable"))
+            .env("TINYCORGI_SLICE", test_slice(&socket))
+            .env_remove("TINYCORGI_LEASE"),
+    )
+    .await;
+    assert_eq!(workload.status.code(), Some(1));
+    assert_eq!(workload.stdout, [] as [u8; 0]);
+    let stderr = String::from_utf8_lossy(&workload.stderr);
+    let lease = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("[tinycorgi] contained launch failed job="))
+        .unwrap_or_else(|| panic!("missing failed lease ID in stderr: {stderr}"));
+    let diagnosis = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        loop {
+            let output = timeout_output(
+                tokio::process::Command::new(tinycorgi_bin())
+                    .args(["explain", lease, "--json", "--db"])
+                    .arg(socket.with_extension("db")),
+            )
+            .await;
+            if output.status.success() {
+                break serde_json::from_slice::<tinycorgi_protocol::DiagnosisPayload>(
+                    &output.stdout,
+                )
+                .expect("schema-compatible diagnosis");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("launch diagnostic persisted after owner exit");
+    assert_eq!(
+        diagnosis.classification,
+        tinycorgi_protocol::OutcomeClass::InfraError
+    );
+    assert!(
+        diagnosis
+            .evidence
+            .contains(&tinycorgi_protocol::Evidence::ContainedLaunchFailed)
+    );
+    assert_eq!(diagnosis.execution.exit_code, None);
+    stop_test_daemon(daemon).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn shim_manages_cargo_and_preserves_explicit_workers() {
     let tmp = TempDir::new().expect("tempdir");
     let root = tmp.path();

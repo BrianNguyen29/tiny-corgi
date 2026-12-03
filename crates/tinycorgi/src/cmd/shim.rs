@@ -29,22 +29,64 @@ enum ShimCommand {
         #[arg(long)]
         dir: Option<PathBuf>,
     },
+    /// Remove links that point to the current tinycorgi binary.
+    Uninstall {
+        /// Link directory (defaults to ~/.tinycorgi/shims).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Report the state of each supported direct runner link.
+    Status {
+        /// Link directory (defaults to ~/.tinycorgi/shims).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
 }
 
-pub fn execute(args: ShimArgs) -> anyhow::Result<i32> {
-    let ShimCommand::Install { dir } = args.command;
+pub fn execute(args: &ShimArgs) -> anyhow::Result<i32> {
+    let dir = match &args.command {
+        ShimCommand::Install { dir }
+        | ShimCommand::Uninstall { dir }
+        | ShimCommand::Status { dir } => dir.as_deref(),
+    };
     let dir = match dir {
-        Some(dir) => dir,
+        Some(dir) => dir.to_path_buf(),
         None => default_shim_dir().context("no default shim directory; supply --dir")?,
     };
     let executable = std::env::current_exe()?.canonicalize()?;
-    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    match args.command {
+        ShimCommand::Install { .. } => install_links(&dir, &executable)?,
+        ShimCommand::Uninstall { .. } => uninstall_links(&dir, &executable)?,
+        ShimCommand::Status { .. } => {
+            for name in RUNNERS {
+                let path = dir.join(name);
+                let state = match std::fs::symlink_metadata(&path) {
+                    Ok(_) if owned_link(&path, &executable) => "installed",
+                    Ok(_) => "other",
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => "missing",
+                    Err(error) => {
+                        return Err(error).with_context(|| format!("inspect {}", path.display()));
+                    }
+                };
+                println!("{name}\t{state}");
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn owned_link(path: &Path, executable: &Path) -> bool {
+    path.read_link().is_ok_and(|target| target == executable)
+}
+
+fn install_links(dir: &Path, executable: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let dir = dir.canonicalize()?;
     for name in RUNNERS {
         let path = dir.join(name);
         if std::fs::symlink_metadata(&path).is_ok() {
             ensure!(
-                path.read_link().is_ok_and(|target| target == executable),
+                owned_link(&path, executable),
                 "{} already exists",
                 path.display()
             );
@@ -52,16 +94,29 @@ pub fn execute(args: ShimArgs) -> anyhow::Result<i32> {
     }
     for name in RUNNERS {
         let path = dir.join(name);
-        match symlink(&executable, &path) {
+        match symlink(executable, &path) {
             Ok(()) => {}
             Err(error)
                 if error.kind() == std::io::ErrorKind::AlreadyExists
-                    && path.read_link().is_ok_and(|target| target == executable) => {}
+                    && owned_link(&path, executable) => {}
             Err(error) => return Err(error).with_context(|| format!("install {}", path.display())),
         }
     }
     println!("{}", dir.display());
-    Ok(0)
+    Ok(())
+}
+
+fn uninstall_links(dir: &Path, executable: &Path) -> anyhow::Result<()> {
+    for name in RUNNERS {
+        let path = dir.join(name);
+        if owned_link(&path, executable)
+            && let Err(error) = std::fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error).with_context(|| format!("remove {}", path.display()));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn invocation() -> Option<(String, Vec<OsString>)> {

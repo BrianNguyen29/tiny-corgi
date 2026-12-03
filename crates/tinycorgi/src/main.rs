@@ -83,7 +83,7 @@ async fn run_cli() -> i32 {
         Some(Commands::Preset(args)) => ("preset", cmd::preset::execute(args).await.map(|()| 0)),
         Some(Commands::Explain(args)) => ("explain", cmd::explain::execute(args)),
         #[cfg(unix)]
-        Some(Commands::Shim(args)) => ("shim", cmd::shim::execute(args)),
+        Some(Commands::Shim(args)) => ("shim", cmd::shim::execute(&args)),
         None => {
             println!(
                 "tinycorgi {} (protocol v{}); run `tinycorgi --help` for usage",

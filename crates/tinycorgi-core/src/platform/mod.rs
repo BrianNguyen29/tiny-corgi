@@ -99,6 +99,8 @@ pub struct ContainmentStats {
     pub current_mb: u64,
     /// Peak observed memory footprint in megabytes (`memory.peak` when supported by kernel).
     pub peak_mb: Option<u64>,
+    /// Peak actually read from cgroup v2 `memory.peak`, without a sampled or synthetic fallback.
+    pub cgroup_peak_mb: Option<u64>,
     /// Count of kernel cgroup `oom_kill` events recorded for the scope.
     pub cgroup_oom_kills: u64,
     /// Count of kernel cgroup `memory.events` `high` throttle events.

@@ -25,8 +25,9 @@ use tinycorgi_core::platform::{
 };
 use tinycorgi_core::scheduler::ratchet_reservation_mb;
 use tinycorgi_protocol::{
-    ClampedProfileHints, ClientMsg, ContainmentHandle, DaemonMsg, Fingerprint, HostConfig,
-    IngressOrigin, LeaseId, LockKey, Priority, ReannouncedLease, SessionId, UnavailablePolicy,
+    ClampedProfileHints, ClientMsg, ContainmentHandle, DaemonMsg, DeadlineCpuWindow, Fingerprint,
+    HostConfig, IngressOrigin, LeaseId, LockKey, Priority, ReannouncedLease, SessionId,
+    UnavailablePolicy,
 };
 use tokio::process::Command;
 use tokio::time::timeout;
@@ -34,7 +35,7 @@ use tokio::time::timeout;
 use crate::config::{load_host_config, resolve_socket_path};
 
 mod diagnostic_capture;
-use diagnostic_capture::DiagnosticCapture;
+use diagnostic_capture::{CpuSample, DiagnosticCapture};
 
 const AUTOSTART_DEADLINE: Duration = Duration::from_secs(2);
 const AUTOSTART_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -108,7 +109,9 @@ struct ReannounceContext {
     allocated_workers: u32,
     locks: Vec<LockKey>,
     handle: ContainmentHandle,
+    started: Instant,
     started_at_unix_s: i64,
+    deadline_cpu: Option<DeadlineCpuWindow>,
     deadline_sec: u64,
     socket_path: PathBuf,
     config_path: Option<PathBuf>,
@@ -470,21 +473,21 @@ async fn run_managed(
 
     let started = Instant::now();
     let started_unix_s = unix_timestamp_secs();
-    let mut child = backend.spawn_contained(prepared, spec).await?;
+    let mut child = spawn_managed(
+        backend.as_ref(),
+        prepared,
+        spec,
+        &mut stream,
+        &mut trace,
+        started,
+    )
+    .await?;
     let capture = DiagnosticCapture::start(&mut child, cfg.policy.max_log_bytes_per_job);
     if let Some(trace) = trace.as_mut() {
         trace.mark_workload_started();
     }
     let handle = child.handle().clone();
-    let attached = ClientMsg::Attached {
-        lease_id: granted.lease_id.clone(),
-        handle: handle.clone(),
-    };
-    let mut active_stream =
-        match timeout(DAEMON_RESPONSE_TIMEOUT, write_frame(&mut stream, &attached)).await {
-            Ok(Ok(())) => Some(stream),
-            _ => None,
-        };
+    let mut active_stream = announce_attachment(stream, &granted.lease_id, &handle).await;
 
     let mut reannounce_ctx = ReannounceContext {
         lease_id: granted.lease_id.clone(),
@@ -494,7 +497,9 @@ async fn run_managed(
         allocated_workers: granted.allocated_workers,
         locks: lease_meta.locks,
         handle,
+        started,
         started_at_unix_s: started_unix_s,
+        deadline_cpu: None,
         deadline_sec: granted.deadline_sec,
         socket_path: socket_path.to_path_buf(),
         config_path: req.config.clone(),
@@ -511,19 +516,7 @@ async fn run_managed(
     )
     .await?;
 
-    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let _ = timeout(
-        DAEMON_RESPONSE_TIMEOUT,
-        report_completion(
-            active_stream,
-            &reannounce_ctx,
-            duration_ms,
-            &summary,
-            &stats,
-            capture.finish().await,
-        ),
-    )
-    .await;
+    report_completed_job(active_stream, &reannounce_ctx, &summary, &stats, capture).await;
 
     let exit_code = exit_code_from_summary(&summary);
     if let Some(trace) = trace {
@@ -694,6 +687,8 @@ async fn watch_daemon(
     ctx: &mut ReannounceContext,
     stats: &dyn StatsReader,
 ) -> Option<String> {
+    let mut previous_cpu: Option<CpuSample> = None;
+    let mut latest_window = None;
     loop {
         if stream.is_none() {
             let usage_mb = stats.snapshot().current_mb;
@@ -716,6 +711,23 @@ async fn watch_daemon(
         };
         let usage_mb = stats.snapshot().current_mb;
         ctx.reservation_mb = ratchet_reservation_mb(ctx.reservation_mb, usage_mb);
+        let sample = if ctx.started.elapsed().saturating_add(Duration::from_secs(5))
+            >= Duration::from_secs(ctx.deadline_sec)
+        {
+            timeout(Duration::from_millis(100), CpuSample::read(&ctx.handle))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        if let Some(window) = sample
+            .as_ref()
+            .zip(previous_cpu.as_ref())
+            .and_then(|(last, first)| last.window_since(first))
+        {
+            latest_window = Some((Instant::now(), window));
+        }
         let heartbeat = ClientMsg::Heartbeat {
             lease_id: ctx.lease_id.clone(),
             usage_mb,
@@ -732,12 +744,23 @@ async fn watch_daemon(
                 cancel_reason,
             })) => {
                 *stream = Some(live);
+                if cancel_reason.as_deref() == Some("deadline exceeded") {
+                    ctx.deadline_cpu = latest_window
+                        .filter(|(observed_at, _)| observed_at.elapsed() <= Duration::from_secs(3))
+                        .map(|(_, window)| window);
+                }
                 return cancel_reason;
             }
             Ok(Ok(DaemonMsg::HeartbeatAck {
                 should_cancel: false,
                 ..
-            })) => *stream = Some(live),
+            })) => {
+                *stream = Some(live);
+                if sample.is_some() && previous_cpu.as_ref().is_none_or(CpuSample::window_ready) {
+                    // Retain a baseline long enough to classify short heartbeat intervals.
+                    previous_cpu = sample;
+                }
+            }
             _ => {
                 tracing::warn!(lease = %ctx.lease_id, "daemon heartbeat unavailable; keeping child alive and reconnecting");
             }
@@ -777,6 +800,81 @@ async fn try_reconnect_and_reannounce(
     }
 }
 
+async fn announce_attachment(
+    mut stream: LocalIpcStream,
+    lease_id: &LeaseId,
+    handle: &ContainmentHandle,
+) -> Option<LocalIpcStream> {
+    let attached = ClientMsg::Attached {
+        lease_id: lease_id.clone(),
+        handle: handle.clone(),
+    };
+    timeout(DAEMON_RESPONSE_TIMEOUT, write_frame(&mut stream, &attached))
+        .await
+        .ok()?
+        .ok()?;
+    Some(stream)
+}
+
+async fn spawn_managed(
+    backend: &dyn PlatformBackend,
+    prepared: PreparedCommand,
+    spec: ContainmentSpec,
+    stream: &mut LocalIpcStream,
+    trace: &mut Option<JobTrace>,
+    started: Instant,
+) -> anyhow::Result<ContainedChild> {
+    let lease_id = spec.lease_id.clone();
+    let error = match backend.spawn_contained(prepared, spec).await {
+        Ok(child) => return Ok(child),
+        Err(error) => error,
+    };
+    if let Some(trace) = trace.take() {
+        trace.finish(1, &ContainmentStats::default());
+    }
+    eprintln!("[tinycorgi] contained launch failed job={lease_id}");
+    let report = ClientMsg::Report {
+        lease_id,
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        exit_code: None,
+        signal: None,
+        peak_mb: None,
+        cgroup_peak_mb: None,
+        launch_failed: true,
+        deadline_cpu: None,
+        cgroup_oom_kills: 0,
+        cgroup_memory_high_events: 0,
+        win32_job_memory_limit_hit: false,
+        matched_log_patterns: Vec::new(),
+        stderr_tail: String::new(),
+    };
+    // The daemon keeps an unattached lease until the owner exits and discovery confirms cleanup.
+    let _ = timeout(DAEMON_RESPONSE_TIMEOUT, write_frame(stream, &report)).await;
+    Err(error.into())
+}
+
+async fn report_completed_job(
+    stream: Option<LocalIpcStream>,
+    ctx: &ReannounceContext,
+    summary: &ExitStatusSummary,
+    stats: &ContainmentStats,
+    capture: DiagnosticCapture,
+) {
+    let duration_ms = u64::try_from(ctx.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let _ = timeout(
+        DAEMON_RESPONSE_TIMEOUT,
+        report_completion(
+            stream,
+            ctx,
+            duration_ms,
+            summary,
+            stats,
+            capture.finish().await,
+        ),
+    )
+    .await;
+}
+
 async fn report_completion(
     stream: Option<LocalIpcStream>,
     ctx: &ReannounceContext,
@@ -798,6 +896,9 @@ async fn report_completion(
         exit_code: summary.exit_code,
         signal: summary.signal_name.clone(),
         peak_mb: stats.peak_mb,
+        cgroup_peak_mb: stats.cgroup_peak_mb,
+        launch_failed: false,
+        deadline_cpu: ctx.deadline_cpu,
         cgroup_oom_kills: stats.cgroup_oom_kills,
         cgroup_memory_high_events: stats.cgroup_memory_high_events,
         win32_job_memory_limit_hit: stats.win32_job_memory_limit_hit,

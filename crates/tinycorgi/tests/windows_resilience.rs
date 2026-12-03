@@ -77,26 +77,38 @@ async fn wait_for_file(path: &Path) -> String {
     .expect("workload writes marker")
 }
 
-fn start_workload(endpoint: &Path, config: &Path, marker: &Path, mode: &str) -> Child {
-    cli()
+fn workload_command(endpoint: &Path, config: &Path, marker: &Path, mode: &str) -> Command {
+    let mut command = cli();
+    command
         .arg("run")
         .arg("--no-autostart")
         .arg("--socket")
         .arg(endpoint)
         .arg("--config")
         .arg(config)
-        .args(["--lock", "repo:windows_recovery", "--"])
+        .env(FIXTURE_ENV, mode)
+        .env("TINYCORGI_TEST_WINDOWS_MARKER", marker)
+        .env("TINYCORGI_SESSION_ID", SESSION)
+        .env("TINYCORGI_CLIENT_HEARTBEAT_MS", "700");
+    command
+}
+
+fn spawn_fixture(command: &mut Command) -> Child {
+    command
+        .arg("--")
         .arg(std::env::current_exe().expect("current test binary"))
         .args([
             "--exact",
             "windows_restart_then_cancel_keeps_exclusive_lease",
         ])
-        .env(FIXTURE_ENV, mode)
-        .env("TINYCORGI_TEST_WINDOWS_MARKER", marker)
-        .env("TINYCORGI_SESSION_ID", SESSION)
-        .env("TINYCORGI_CLIENT_HEARTBEAT_MS", "700")
         .spawn()
         .expect("spawn managed client")
+}
+
+fn start_workload(endpoint: &Path, config: &Path, marker: &Path, mode: &str) -> Child {
+    spawn_fixture(
+        workload_command(endpoint, config, marker, mode).args(["--lock", "repo:windows_recovery"]),
+    )
 }
 
 async fn run_fixture(mode: &str) {
@@ -233,4 +245,176 @@ async fn windows_restart_then_cancel_keeps_exclusive_lease() {
     assert!(second_status.success());
     assert!(second_marker.is_file());
     daemon.kill().await.expect("stop test daemon");
+}
+
+async fn git(cwd: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .kill_on_drop(true)
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .await
+        .expect("run Git for worktree fixture");
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+async fn make_worktrees(root: &Path) -> [std::path::PathBuf; 3] {
+    let repo = root.join("repo");
+    let sibling = root.join("sibling");
+    let other = root.join("other");
+    for dir in [&repo, &other] {
+        std::fs::create_dir(dir).expect("fixture checkout directory");
+        git(dir, &["init", "-q"]).await;
+        git(
+            dir,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "fixture",
+            ],
+        )
+        .await;
+    }
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            sibling.to_str().expect("fixture path"),
+            "HEAD",
+        ],
+    )
+    .await;
+    [repo, sibling, other]
+}
+
+async fn wait_for_scoped_contenders(endpoint: &Path, lease: &str, count: usize) {
+    timeout(Duration::from_secs(6), async {
+        loop {
+            if status(endpoint).await.is_ok_and(|snapshot| {
+                snapshot.queued.len() == count
+                    && snapshot
+                        .locks
+                        .iter()
+                        .filter(|held| held.lease_id.as_str() == lease)
+                        .count()
+                        == 3
+            }) {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("all three competing scopes wait on the holder");
+}
+
+#[tokio::test]
+async fn windows_worktree_repo_and_host_locks_follow_distinct_scopes() {
+    let tmp = TempDir::new().expect("tempdir");
+    let [repo, sibling, other] = make_worktrees(tmp.path()).await;
+    let endpoint = tmp.path().join("scopes.sock");
+    let config = tmp.path().join("config.toml");
+    let db = tmp.path().join("state.db");
+    std::fs::write(&config, "[host]\nmemory_reserve_mb = 256\nunknown_job_mb = 256\n[policy]\non_daemon_unavailable = 'fail'\nkill_grace_sec = 1\n").expect("host policy");
+    let mut daemon = start_daemon(&endpoint, &config, &db, "0").await;
+    let holder_marker = tmp.path().join("holder.started");
+    let mut holder = spawn_fixture(
+        workload_command(&endpoint, &config, &holder_marker, "hold")
+            .current_dir(&repo)
+            .args([
+                "--lock",
+                "worktree:build",
+                "--lock",
+                "repo:db",
+                "--lock",
+                "host:port:22333",
+            ]),
+    );
+    let info = wait_for_file(&holder_marker).await;
+    let lease = info.split_whitespace().next().expect("holder lease");
+
+    for (label, cwd, lock) in [
+        ("sibling-worktree", &sibling, "worktree:build"),
+        ("other-repo", &other, "repo:db"),
+    ] {
+        let marker = tmp.path().join(format!("{label}.started"));
+        let mut client = spawn_fixture(
+            workload_command(&endpoint, &config, &marker, "quick")
+                .current_dir(cwd)
+                .args(["--lock", lock]),
+        );
+        assert!(
+            timeout(Duration::from_secs(6), client.wait())
+                .await
+                .expect("isolated job finishes")
+                .expect("isolated job exit")
+                .success()
+        );
+        assert!(marker.exists());
+    }
+    let mut contenders = Vec::new();
+    for (label, cwd, lock) in [
+        ("same-worktree", &repo, "worktree:build"),
+        ("same-repo", &sibling, "repo:db"),
+        ("same-host", &other, "host:port:22333"),
+    ] {
+        let marker = tmp.path().join(format!("{label}.started"));
+        let client = spawn_fixture(
+            workload_command(&endpoint, &config, &marker, "quick")
+                .current_dir(cwd)
+                .args(["--lock", lock])
+                .env("TINYCORGI_SESSION_ID", label),
+        );
+        contenders.push((client, marker));
+    }
+    wait_for_scoped_contenders(&endpoint, lease, contenders.len()).await;
+    assert!(contenders.iter().all(|(_, marker)| !marker.exists()));
+    let cancel = cli()
+        .args(["cancel", lease, "--socket"])
+        .arg(&endpoint)
+        .env("TINYCORGI_SESSION_ID", SESSION)
+        .output()
+        .await
+        .expect("cancel holder");
+    assert!(
+        cancel.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cancel.stderr)
+    );
+    assert!(
+        !timeout(Duration::from_secs(8), holder.wait())
+            .await
+            .expect("holder exits")
+            .expect("holder status")
+            .success()
+    );
+    for (mut client, marker) in contenders {
+        assert!(
+            timeout(Duration::from_secs(8), client.wait())
+                .await
+                .expect("released contender exits")
+                .expect("contender status")
+                .success()
+        );
+        assert!(marker.exists());
+    }
+    let snapshot = status(&endpoint).await.expect("final status");
+    assert_eq!(snapshot.locks.len(), 0);
+    daemon
+        .kill()
+        .await
+        .expect("stop scoped-lock fixture daemon");
 }

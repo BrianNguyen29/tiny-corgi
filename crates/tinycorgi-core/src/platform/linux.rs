@@ -1230,6 +1230,7 @@ fn sample_cgroup_fds(
             guard.peak_mb = Some(best_peak);
         }
         if let Some(pk_mb) = parsed_peak_mb {
+            guard.cgroup_peak_mb = Some(guard.cgroup_peak_mb.unwrap_or(0).max(pk_mb));
             guard.peak_mb = Some(guard.peak_mb.unwrap_or(0).max(pk_mb));
         }
     }
