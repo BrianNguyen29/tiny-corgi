@@ -2,6 +2,11 @@ name: Matched Git and Cargo I/O weights
 
 on:
   workflow_call:
+    inputs:
+      backgrounds:
+        description: JSON array of background workloads to measure
+        type: string
+        default: '["cargo","fio"]'
 
 permissions:
   contents: read
@@ -13,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        background: [cargo, fio]
+        background: ${{ fromJSON(inputs.backgrounds) }}
     env:
       TINYCORGI_IO_BACKGROUND: ${{ matrix.background }}
       FIXTURE_REV: 0621a9a44376a784dd927e312c533f65b91d2b19

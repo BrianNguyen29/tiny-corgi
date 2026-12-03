@@ -7,7 +7,7 @@ on:
         description: Run C1, mixed workloads, interactive probes, or adaptive slots
         type: choice
         default: c1
-        options: [c1, mixed, interactive-batch, interactive-delayed, interactive-stagger-cargo-first, interactive-stagger-interactive-first, adaptive-slots, kernel-controls, sched-ext, real-io]
+        options: [c1, mixed, interactive-batch, interactive-delayed, interactive-stagger-cargo-first, interactive-stagger-interactive-first, adaptive-slots, kernel-controls, sched-ext, real-io, real-io-fio]
       mode:
         description: Workload scale
         type: choice
@@ -23,8 +23,10 @@ permissions:
 
 jobs:
   real-io:
-    if: inputs.comparison == 'real-io'
+    if: inputs.comparison == 'real-io' || inputs.comparison == 'real-io-fio'
     uses: ./.github/workflows/real-io-reference.yml
+    with:
+      backgrounds: ${{ inputs.comparison == 'real-io-fio' && '["fio"]' || '["cargo","fio"]' }}
   sched-ext:
     if: inputs.comparison == 'sched-ext'
     uses: ./.github/workflows/sched-ext-reference.yml
