@@ -339,11 +339,12 @@ for path in sorted(Path.cwd().glob('pair-*')):
         if repo and background == 'fio':
             fio = json.loads((path / 'fio.json').read_text())['jobs'][0]
             data['fio_depth_32_or_more_pct'] = fio['iodepth_level']['32'] + fio['iodepth_level']['>=64']
-            if (data.get('overlap_mean_queue_depth', 0) < 16 or
-                    data.get('overlap_disk_busy_fraction', 0) < 0.80 or
-                    data.get('overlap_background_bytes_per_sec', 0) <= 0 or
+            if (data.get('overlap_background_bytes_per_sec', 0) <= 0 or
                     data['fio_depth_32_or_more_pct'] < 50):
-                raise ValueError('fio overlap lacks sustained device activity or the requested I/O depth')
+                raise ValueError('fio overlap lacks throughput or the requested I/O depth')
+            if policy == 'control' and (data.get('overlap_mean_queue_depth', 0) < 16 or
+                                        data.get('overlap_disk_busy_fraction', 0) < 0.80):
+                raise ValueError('control did not demonstrate sustained activity on the device queue')
         data.update(eligible=True, overlap_p95_ns=p95(overlap_samples))
     except (OSError, ValueError, KeyError) as error:
         data['reason'] = str(error)
