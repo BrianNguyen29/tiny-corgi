@@ -1,0 +1,82 @@
+name: Matched Git and Cargo I/O weights
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      FIXTURE_REV: 0621a9a44376a784dd927e312c533f65b91d2b19
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Prepare pinned source and the delegated I/O controller
+        run: |
+          systemd-detect-virt --vm
+          test "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs
+          grep -qw io /sys/fs/cgroup/cgroup.controllers
+          unit="user@$(id -u).service"
+          ! grep -Fq "/$unit/" /proc/self/cgroup
+          sudo loginctl enable-linger "$(id -un)"
+          sudo mkdir -p "/run/systemd/system/$unit.d"
+          printf '[Service]\nDelegate=cpu cpuset io memory pids\nIOAccounting=yes\n' | sudo tee "/run/systemd/system/$unit.d/90-tinycorgi-io-experiment.conf" > /dev/null
+          sudo systemctl daemon-reload
+          sudo systemctl restart "$unit"
+          {
+              echo "XDG_RUNTIME_DIR=/run/user/$(id -u)"
+              echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus"
+          } >> "$GITHUB_ENV"
+          rustup toolchain install 1.100.0 --profile minimal
+          cargo +1.100.0 build --release --locked -p tinycorgi
+          repo="$RUNNER_TEMP/io-fixture"
+          git init -q "$repo"
+          git -C "$repo" fetch -q --depth=1 https://github.com/BrianNguyen29/tiny-corgi.git "$FIXTURE_REV"
+          git -C "$repo" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$repo" rev-parse HEAD)" = "$FIXTURE_REV"
+          cargo +1.100.0 fetch --locked --manifest-path "$repo/Cargo.toml"
+      - name: Compare four matched pairs at each weight
+        run: |
+          out="$RUNNER_TEMP/real-io"
+          mkdir "$out"
+          cli="$PWD/target/release/tinycorgi"
+          script="$PWD/bench/tinycorgi-bench/scripts/probe-kernel-io.sh"
+          cd "$out"
+          "$cli" doctor --json > host.json
+          device=$(jq -r '.cgroup.latency_controls.workspace_queue_device // ""' host.json)
+          qos=/sys/fs/cgroup/io.cost.qos
+          if [[ ! "$device" =~ ^[0-9]+:[0-9]+$ || ! -f "$qos" ]]; then
+              printf '%s\n' '{"status":"INCOMPLETE","reason":"no exact device queue or IOCost control"}' > status.json
+              exit 0
+          fi
+          awk -v device="$device" '$1 == device' "$qos" > iocost-before.log
+          restore=0
+          restore_iocost() {
+              if [[ "$restore" == 1 ]]; then
+                  printf '%s enable=0\n' "$device" | sudo tee "$qos" > iocost-restore.log
+              fi
+          }
+          trap restore_iocost EXIT
+          if ! grep -qw enable=1 iocost-before.log; then
+              printf '%s enable=1 ctrl=auto\n' "$device" | sudo tee "$qos" > iocost-write.log
+              restore=1
+          fi
+          awk -v device="$device" '$1 == device' "$qos" > iocost-enabled.log
+          grep -qw enable=1 iocost-enabled.log
+          export TINYCORGI_IO_REPO="$RUNNER_TEMP/io-fixture"
+          for weight in 100 300 500; do
+              TINYCORGI_IO_TREATMENT_WEIGHT="$weight" bash "$script" "$cli" "$out/weight-$weight"
+          done
+          find weight-* -name report.json -print0 | xargs -0 sha256sum > reports.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: real-io-weights
+          path: ${{ runner.temp }}/real-io/
+          if-no-files-found: warn
+          retention-days: 7

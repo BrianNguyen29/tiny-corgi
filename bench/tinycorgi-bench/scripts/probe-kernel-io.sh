@@ -6,9 +6,23 @@ cli=$(realpath -- "${1:?path to tinycorgi}")
 mkdir -- "${2:?new output/work directory on the test device}"
 cd -- "$2"
 work=$PWD
+repo=${TINYCORGI_IO_REPO:-}
+if [[ -n "$repo" ]]; then
+    repo=$(realpath "$repo")
+    git -C "$repo" rev-parse HEAD > fixture-revision
+    test -z "$(git -C "$repo" status --porcelain)"
+    test -f "$repo/.git/index"
+    test "$(stat -c %d "$work")" = "$(stat -c %d "$repo")"
+fi
+export TINYCORGI_IO_REPO="$repo"
 latency_ms=${TINYCORGI_IO_LATENCY_MS:-}
 if [[ -n "$latency_ms" && ! "$latency_ms" =~ ^[1-9][0-9]{0,3}$ ]]; then
     printf 'TINYCORGI_IO_LATENCY_MS must be between 1 and 9999\n' >&2
+    exit 64
+fi
+treatment_weight=${TINYCORGI_IO_TREATMENT_WEIGHT:-1000}
+if [[ ! "$treatment_weight" =~ ^[1-9][0-9]{0,4}$ ]] || (( treatment_weight > 10000 )); then
+    printf '%s\n' 'TINYCORGI_IO_TREATMENT_WEIGHT must be between 1 and 10000' >&2
     exit 64
 fi
 load_writes=${TINYCORGI_IO_LOAD_WRITES:-160}
@@ -63,6 +77,7 @@ python_tool="$work/io_fixture.py"
 cat > "$python_tool" <<'PY'
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -98,17 +113,36 @@ while not barrier.exists():
     if time.monotonic() - start > 10:
         sys.exit('peer failed to become ready')
     time.sleep(0.01)
-count, block = (160, 4096) if role == 'probe' else (int(sys.argv[2]), 1024**2)
-payload = bytes(block)
+repo = os.environ['TINYCORGI_IO_REPO']
 started = time.monotonic_ns()
 samples = []
-with open(role + '.data', 'wb', buffering=0) as f:
-    for _ in range(count):
-        before = time.monotonic_ns()
-        if f.write(payload) != len(payload):
-            sys.exit('short write')
-        os.fsync(f.fileno())
-        samples.append((before, time.monotonic_ns()))
+block = 0
+if repo:
+    if role == 'probe':
+        with open(Path(repo) / '.git/index', 'rb') as index:
+            for _ in range(160):
+                # Evict only the campaign checkout's index before timing Git.
+                os.posix_fadvise(index.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                before = time.monotonic_ns()
+                subprocess.run(['git', '-C', repo, '--no-optional-locks', 'status', '--porcelain',
+                                '--untracked-files=no'], check=True, stdout=subprocess.DEVNULL)
+                samples.append((before, time.monotonic_ns()))
+    else:
+        subprocess.run(['cargo', '+1.100.0', 'build', '--offline', '--locked', '-p', 'tinycorgi', '-j', '4'],
+                       check=True, cwd=repo, stdout=sys.stderr, env={**os.environ,
+                           'CARGO_TARGET_DIR': str(Path.cwd() / 'target'), 'CARGO_INCREMENTAL': '0',
+                           'CARGO_PROFILE_DEV_DEBUG': '0'})
+        samples.append((started, time.monotonic_ns()))
+else:
+    count, block = (160, 4096) if role == 'probe' else (int(sys.argv[2]), 1024**2)
+    payload = bytes(block)
+    with open(role + '.data', 'wb', buffering=0) as output:
+        for _ in range(count):
+            before = time.monotonic_ns()
+            if output.write(payload) != len(payload):
+                sys.exit('short write')
+            os.fsync(output.fileno())
+            samples.append((before, time.monotonic_ns()))
 finished = time.monotonic_ns()
 print(json.dumps(dict(started_ns=started, finished_ns=finished, block_bytes=block, samples_ns=samples,
                       latencies_ns=[end - start for start, end in samples])))
@@ -125,6 +159,9 @@ if [[ ! -r "$parent/io.stat" || ! -r "$parent/$control_file" ]]; then
     printf '%s\n' '{"status":"INCOMPLETE","reason":"I/O controller unavailable at the dedicated slice"}' > report.json
     exit 0
 fi
+command_timeout=35
+sampler_timeout=45
+if [[ -n "$repo" ]]; then command_timeout=240; sampler_timeout=255; fi
 for pair in 1 2 3 4; do
     order=(control treatment)
     if (( pair % 2 == 0 )); then order=(treatment control); fi
@@ -134,18 +171,18 @@ for pair in 1 2 3 4; do
             if [[ -n "$latency_ms" ]]; then
                 probe_properties+=(-p "IODeviceLatencyTargetSec=/dev/block/$controller ${latency_ms}ms")
             else
-                probe_properties=(-p IOWeight=1000)
+                probe_properties=(-p "IOWeight=$treatment_weight")
             fi
         fi
         arm="$work/pair-$pair-$policy"
         mkdir "$arm"
         (
             cd "$arm"
-            timeout 45 python3 -u "$python_tool" sample "$parent" "$controller" "$probe" "$load" > io-stat.jsonl &
+            timeout "$sampler_timeout" python3 -u "$python_tool" sample "$parent" "$controller" "$probe" "$load" > io-stat.jsonl &
             sampler_pid=$!
-            timeout 35 systemd-run --user --scope --quiet --unit="$probe" --slice="$slice" "${probe_properties[@]}" python3 "$python_tool" probe > probe.json 2> probe.stderr &
+            timeout "$command_timeout" systemd-run --user --scope --quiet --unit="$probe" --slice="$slice" "${probe_properties[@]}" python3 "$python_tool" probe > probe.json 2> probe.stderr &
             probe_pid=$!
-            timeout 35 systemd-run --user --scope --quiet --unit="$load" --slice="$slice" -p IOWeight=100 python3 "$python_tool" load "$load_writes" > load.json 2> load.stderr &
+            timeout "$command_timeout" systemd-run --user --scope --quiet --unit="$load" --slice="$slice" -p IOWeight=100 python3 "$python_tool" load "$load_writes" > load.json 2> load.stderr &
             load_pid=$!
             for (( attempt=0; attempt<100; attempt++ )); do
                 [[ -f ready-probe && -f ready-load ]] && break
@@ -161,19 +198,23 @@ for pair in 1 2 3 4; do
             printf '%s %s\n' "$probe_status" "$load_status" > statuses
             systemctl --user stop "$probe" "$load" >/dev/null 2>&1 || true
             rm -f -- probe.data load.data
+            if [[ -n "$repo" ]]; then
+                test ! -d "$parent/$load"
+                rm -rf -- "$arm/target"
+            fi
         )
     done
 done
-python3 - "$controller" "$probe" "$load" "$latency_ms" <<'PY'
+python3 - "$controller" "$probe" "$load" "$latency_ms" "$treatment_weight" "$repo" <<'PY'
 import json, math, sys
 from pathlib import Path
 
-device, probe_scope, load_scope, latency_ms = sys.argv[1:]
+device, probe_scope, load_scope, latency_ms, treatment_weight, repo = sys.argv[1:]
 arms = {}
 for path in sorted(Path.cwd().glob('pair-*')):
     _, number, policy = path.name.split('-')
     pair = int(number)
-    weight = 1000 if policy == 'treatment' and not latency_ms else 100
+    weight = int(treatment_weight) if policy == 'treatment' and not latency_ms else 100
     target = 1000 * int(latency_ms) if policy == 'treatment' and latency_ms else None
     data = dict(pair=pair, policy=policy, probe_weight=weight, probe_latency_target_us=target, eligible=False)
     arms[(pair, policy)] = data
@@ -189,8 +230,10 @@ for path in sorted(Path.cwd().glob('pair-*')):
         stat = [json.loads(line)['scopes'] for line in (path / 'io-stat.jsonl').read_text().splitlines()]
         for role, expected in ((probe_scope, weight), (load_scope, 100)):
             rows = [sample[role] for sample in stat if sample[role] and sample[role]['stat']]
-            if not rows or not any(int(dict(field.split('=') for field in row['stat'].split()[1:]).get('wbytes', 0)) > 0 for row in rows):
-                raise ValueError('no peer writes recorded for workspace device')
+            counters = [dict(field.split('=') for field in row['stat'].split()[1:]) for row in rows]
+            fields = ('rbytes', 'wbytes') if repo and role == probe_scope else ('wbytes',)
+            if not any(sum(int(c.get(field, 0)) for field in fields) > 0 for c in counters):
+                raise ValueError('no I/O for the peer recorded on the workspace queue')
             if not any(row.get('weight') == f'default {expected}' for row in rows):
                 raise ValueError('requested weight not verified')
             if role == probe_scope and target is not None:
@@ -199,7 +242,7 @@ for path in sorted(Path.cwd().glob('pair-*')):
                     raise ValueError('requested latency target not verified')
         latencies = sorted(probe['latencies_ns'])
         if len(latencies) != 160 or not load['latencies_ns']:
-            raise ValueError('incomplete write/fsync samples')
+            raise ValueError('incomplete foreground or background samples')
         overlap_samples = sorted(end - start for start, end in probe['samples_ns'] if lo <= start <= end <= hi)
         load_duration_ns = load['finished_ns'] - load['started_ns']
         data.update(p95_ns=latencies[math.ceil(0.95 * (len(latencies) - 1))], overlap_ns=hi - lo,
@@ -220,9 +263,14 @@ for pair in range(1, 5):
         pairs.append(dict(pair=pair, p95=treatment['p95_ns'] / base['p95_ns'],
                           overlap_p95=treatment['overlap_p95_ns'] / base['overlap_p95_ns'],
                           background_duration=treatment['load_duration_ns'] / base['load_duration_ns'],
+                          treatment_overlap_p95_ns=treatment['overlap_p95_ns'],
                           makespan=treatment['makespan_ns'] / base['makespan_ns']))
 devices = json.loads(Path('device.json').read_text())
-report = dict(status='MEASURED' if len(pairs) == 4 else 'INCOMPLETE', **devices,
+status = 'MEASURED' if len(pairs) == 4 else 'INCOMPLETE'
+if repo and not latency_ms and status == 'MEASURED':
+    status = 'PASS' if all(pair['treatment_overlap_p95_ns'] < 1_000_000
+                           and pair['background_duration'] <= 1.05 for pair in pairs) else 'FAIL'
+report = dict(status=status, **devices, workload='git_status_with_cargo_build' if repo else 'fsync',
               control='latency' if latency_ms else 'weight', arms=list(arms.values()), pairs=pairs)
 Path('report.json').write_text(json.dumps(report, indent=2) + '\n')
 PY
