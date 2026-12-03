@@ -1,0 +1,105 @@
+name: Adaptive command slots with fixed workers
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        type: string
+        default: reference
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        cache: [warm, cold]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CACHE: ${{ matrix.cache }}
+      BENCH_MODE: ${{ inputs.mode }}
+      RUSTUP_TOOLCHAIN: '1.100.0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      FIXTURE_REV: 0621a9a44376a784dd927e312c533f65b91d2b19
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Build the harness and prepare the pinned Cargo cases
+        shell: bash
+        run: |
+          systemd-detect-virt --vm
+          test "$(nproc)" -ge 4
+          test -r /proc/pressure/io
+          test -r /proc/pressure/memory
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo build --release --locked -p tinycorgi-bench
+          fixture="$RUNNER_TEMP/adaptive-fixture"
+          git fetch --no-tags --depth=1 origin "$FIXTURE_REV"
+          git worktree add --detach "$fixture" "$FIXTURE_REV"
+          export FIXTURE="$fixture"
+          export OUT="$RUNNER_TEMP/adaptive"
+          export TARGETS="$RUNNER_TEMP/adaptive-targets"
+          mkdir -p "$OUT" "$TARGETS"
+          {
+              git -C "$fixture" rev-parse HEAD
+              rustc --version
+              uname -r
+              nproc
+              awk '/^(MemTotal|SwapTotal):/' /proc/meminfo
+          } > "$OUT/provenance.log"
+          (cd "$fixture" && cargo fetch --locked)
+          cat > "$OUT/run-fixture.sh" <<'BASH'
+          set -euo pipefail
+          seed=$1
+          cache=$2
+          action=$3
+          target="$TARGETS/warm-$seed"
+          if [[ "$cache" == cold ]]; then
+              target=$(mktemp -d "$TARGETS/cold.XXXXXX")
+              trap 'rm -rf -- "$target"' EXIT
+          fi
+          test "$(git rev-parse HEAD)" = "$FIXTURE_REV"
+          base=(cargo test --locked --offline -p tinycorgi-core --test proptest_scheduler --target-dir "$target" -j 2)
+          case "$action" in
+              prepare) "${base[@]}" --no-run ;;
+              measure) PROPTEST_CASES="${FIXTURE_CASES:-22000}" PROPTEST_RNG_SEED="$seed" "${base[@]}" -- --test-threads=2 ;;
+              *) exit 64 ;;
+          esac
+          BASH
+          if [[ "$CACHE" == warm ]]; then
+              for seed in 14519 25309; do
+                  (cd "$fixture" && bash "$OUT/run-fixture.sh" "$seed" "$CACHE" prepare)
+              done
+          fi
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          cwd, cache, out = (os.environ[key] for key in ('FIXTURE', 'CACHE', 'OUT'))
+          jobs = []
+          for seed in ('14519', '25309'):
+              cmd = ['/bin/bash', str(Path(out) / 'run-fixture.sh'), seed, cache, 'measure']
+              jobs.append(dict(label='scheduler-properties-' + seed, cwd=cwd, j2=cmd, preset=cmd))
+          (Path(out) / 'case.json').write_text(json.dumps(dict(label='scheduler properties at fixed j2', cache_state=cache, jobs=jobs), indent=2))
+          PY
+          extra=()
+          rounds=6
+          if [[ "$BENCH_MODE" == smoke ]]; then
+              extra=(--adaptive-slots-smoke)
+              rounds=1
+              export FIXTURE_CASES=512
+          fi
+          ./target/release/tinycorgi-bench compare-presets --case "$OUT/case.json" --adaptive-slots \
+              --repeat "$rounds" --probe-interval-ms 400 --timeout-secs 300 --settle-secs 120 \
+              --out "$OUT/measurement" "${extra[@]}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: adaptive-${{ matrix.cache }}-${{ inputs.mode }}
+          path: ${{ runner.temp }}/adaptive/
+          if-no-files-found: warn
+          retention-days: 7

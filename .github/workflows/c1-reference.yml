@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       comparison:
-        description: Run C1, mixed workloads, or the interactive probe follow-up
+        description: Run C1, mixed workloads, interactive probes, or adaptive slots
         type: choice
         default: c1
-        options: [c1, mixed, interactive-batch, interactive-delayed]
+        options: [c1, mixed, interactive-batch, interactive-delayed, adaptive-slots]
       mode:
         description: Workload scale
         type: choice
@@ -22,8 +22,13 @@ permissions:
   contents: read
 
 jobs:
+  adaptive:
+    if: inputs.comparison == 'adaptive-slots'
+    uses: ./.github/workflows/adaptive-slots-reference.yml
+    with:
+      mode: ${{ inputs.mode }}
   mixed:
-    if: inputs.comparison != 'c1'
+    if: inputs.comparison == 'mixed' || startsWith(inputs.comparison, 'interactive-')
     uses: ./.github/workflows/mixed-admission-reference.yml
     with:
       mode: ${{ inputs.mode }}
