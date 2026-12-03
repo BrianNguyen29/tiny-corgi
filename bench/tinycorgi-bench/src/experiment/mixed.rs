@@ -1424,8 +1424,7 @@ fn attach_scope_samples(
         if let Some(unit) = job.scope_unit.as_deref()
             && let Some(sample) = scopes.get(unit)
         {
-            // Only a fully read scope counts: `max` present means all four files were read.
-            job.applied_limits = Some(sample.limits.clone()).filter(|limits| limits.max.is_some());
+            job.applied_limits.clone_from(&sample.limits);
             job.scope = sample.stats.clone();
         }
         record.jobs.push(job);
@@ -1443,7 +1442,7 @@ fn attach_scope_samples(
 /// Per-scope sysfs sample accumulated while an arm runs.
 #[derive(Debug, Default)]
 struct ScopeSample {
-    limits: ScopeLimits,
+    limits: Option<ScopeLimits>,
     stats: WorkerCgroupStats,
 }
 
@@ -1466,8 +1465,13 @@ fn sample_slice_scopes(slice: &Path, into: &mut BTreeMap<String, ScopeSample>) {
         }
         let sample = into.entry(name).or_default();
         let limits = ScopeLimits::read(&path);
-        if limits.max.is_some() {
-            sample.limits = limits;
+        // Scope teardown can make individual cgroup files disappear between reads.
+        if limits.high.is_some()
+            && limits.max.is_some()
+            && limits.swap_max.is_some()
+            && limits.cpu_weight.is_some()
+        {
+            sample.limits = Some(limits);
         }
         if let Some(stats) = sample_scope(&path) {
             sample.stats.merge(&stats);
@@ -3183,6 +3187,32 @@ mod tests {
         args.interactive_probe_variant = InteractiveProbeVariant::Control;
         validate_interactive_case(&args, &only_interactive)
             .expect("the control policy needs no competitor");
+    }
+
+    #[test]
+    fn partial_scope_sample_does_not_replace_verified_limits() -> anyhow::Result<()> {
+        let slice = tempfile::tempdir()?;
+        let scope = slice.path().join("tinycorgi-test.scope");
+        fs::create_dir(&scope)?;
+        fs::write(scope.join("memory.high"), "128\n")?;
+        fs::write(scope.join("memory.max"), "256\n")?;
+        fs::write(scope.join("memory.swap.max"), "max\n")?;
+        let mut samples = BTreeMap::new();
+        sample_slice_scopes(slice.path(), &mut samples);
+        assert!(samples["tinycorgi-test.scope"].limits.is_none());
+        fs::write(scope.join("cpu.weight"), "50\n")?;
+        sample_slice_scopes(slice.path(), &mut samples);
+        let complete = samples["tinycorgi-test.scope"].limits.clone();
+        assert_eq!(
+            complete
+                .as_ref()
+                .and_then(|sample| sample.cpu_weight.as_deref()),
+            Some("50")
+        );
+        fs::remove_file(scope.join("cpu.weight"))?;
+        sample_slice_scopes(slice.path(), &mut samples);
+        assert_eq!(samples["tinycorgi-test.scope"].limits, complete);
+        Ok(())
     }
 
     #[test]
