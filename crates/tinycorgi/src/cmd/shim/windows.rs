@@ -1,6 +1,7 @@
 //! Windows shim links: `.exe` hard links to the current executable plus `PATHEXT`
 //! resolution and a fail-closed `cmd.exe` launch path for `.cmd`/`.bat` runners.
 
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -11,19 +12,16 @@ use std::process::Command;
 use anyhow::{Context, bail};
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
-    OPEN_EXISTING,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    GetFileInformationByHandle, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler};
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
-use super::DEPTH_ENV;
 use super::cmd_policy::{cmd_command_string, pathext_candidates, pathext_suffixes};
-use crate::cmd::doctor::{is_executable_file, path_directories};
-
-/// Exit status reported when a candidate never ran.
-const EXIT_NOT_RUN: i32 = 127;
+use super::{BatchLaunch, DEPTH_ENV, EXIT_NOT_RUN};
+use crate::cmd::doctor::path_directories;
 
 /// Link file name for `runner`; Windows links must end in `.exe` to be launchable.
 pub(super) fn link_file_name(runner: &str) -> OsString {
@@ -72,15 +70,10 @@ pub(super) fn locate_real_runner(name: &str, executable: &Path) -> anyhow::Resul
     for directory in path_directories() {
         for candidate_name in pathext_candidates(name, &suffixes) {
             let candidate = directory.join(candidate_name);
-            if !is_executable_file(&candidate) {
-                continue;
-            }
-            match file_identity(&candidate) {
-                // The shim itself sits on PATH ahead of the real runner.
-                Ok(file) if file == identity => {}
-                Ok(_) => return Ok(candidate),
-                // An unverifiable candidate could be this executable in disguise.
-                Err(_) => {}
+            if candidate != executable
+                && file_identity(&candidate).is_ok_and(|file| file != identity)
+            {
+                return Ok(candidate);
             }
         }
     }
@@ -89,11 +82,21 @@ pub(super) fn locate_real_runner(name: &str, executable: &Path) -> anyhow::Resul
 
 /// Runs `program` with argv, streams, and exit status preserved.
 pub(super) fn run(program: &Path, args: &[OsString], cwd: &Path, depth: u8) -> i32 {
+    run_with_env(program, args, cwd, depth, &BTreeMap::new())
+}
+
+pub(super) fn run_with_env(
+    program: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    depth: u8,
+    env: &BTreeMap<String, String>,
+) -> i32 {
     let _console_handler = ConsoleWaitHandler::install();
     if is_batch_file(program) {
-        run_via_cmd(program, args, cwd, depth)
+        run_via_cmd(program, args, cwd, depth, env)
     } else {
-        run_executable(program, args, cwd, depth)
+        run_executable(program, args, cwd, depth, env)
     }
 }
 
@@ -119,8 +122,18 @@ extern "system" fn ignore_console_interrupt(event: u32) -> i32 {
     i32::from(matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT))
 }
 
-fn run_executable(program: &Path, args: &[OsString], cwd: &Path, depth: u8) -> i32 {
-    match base_command(program, cwd, depth).args(args).status() {
+fn run_executable(
+    program: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    depth: u8,
+    env: &BTreeMap<String, String>,
+) -> i32 {
+    match base_command(program, cwd, depth)
+        .envs(env)
+        .args(args)
+        .status()
+    {
         Ok(status) => status.code().unwrap_or(EXIT_NOT_RUN),
         Err(error) => {
             eprintln!(
@@ -134,31 +147,24 @@ fn run_executable(program: &Path, args: &[OsString], cwd: &Path, depth: u8) -> i
 
 /// Launches a `.cmd`/`.bat` runner through `cmd.exe /d /s /c` with a verbatim,
 /// fully quoted command line; no other shell is involved.
-fn run_via_cmd(program: &Path, args: &[OsString], cwd: &Path, depth: u8) -> i32 {
-    if in_system_temp_directory(program) {
-        eprintln!(
-            "[tinycorgi] refusing to run {} through cmd.exe: batch runners in the shared temp directory are not trusted",
-            program.display()
-        );
-        return EXIT_NOT_RUN;
-    }
-    let Some(command) = cmd_command_string(program, args) else {
-        eprintln!(
-            "[tinycorgi] refusing to run {} through cmd.exe: an argument cannot be quoted verbatim (no %name%, !name!, double quotes, control characters, or trailing backslash); call the runner directly instead",
-            program.display()
-        );
-        return EXIT_NOT_RUN;
-    };
-    let shell = match system_cmd() {
-        Ok(path) => path,
-        Err(error) => {
-            eprintln!("[tinycorgi] failed to resolve the system cmd.exe: {error}");
+fn run_via_cmd(
+    program: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    depth: u8,
+    env: &BTreeMap<String, String>,
+) -> i32 {
+    let (shell, switches, command_line) = match batch_launch(program, args) {
+        Ok(launch) => launch.into_prepared_parts(),
+        Err(reason) => {
+            eprintln!("[tinycorgi] {reason}");
             return EXIT_NOT_RUN;
         }
     };
     match base_command(&shell, cwd, depth)
-        .args(["/d", "/v:off", "/s", "/c"])
-        .raw_arg(command)
+        .envs(env)
+        .args(switches)
+        .raw_arg(command_line)
         .status()
     {
         Ok(status) => status.code().unwrap_or(EXIT_NOT_RUN),
@@ -171,6 +177,29 @@ fn run_via_cmd(program: &Path, args: &[OsString], cwd: &Path, depth: u8) -> i32 
             EXIT_NOT_RUN
         }
     }
+}
+
+/// Validates and quotes a batch runner launch for either a plain passthrough or a
+/// contained managed launch. The command line is the single `/s /c` operand.
+pub(crate) fn batch_launch(program: &Path, args: &[OsString]) -> Result<BatchLaunch, String> {
+    if in_system_temp_directory(program) {
+        return Err(format!(
+            "refusing to run {} through cmd.exe: batch runners in the shared temp directory are not trusted",
+            program.display()
+        ));
+    }
+    let Some(command_line) = cmd_command_string(program, args) else {
+        return Err(format!(
+            "refusing to run {} through cmd.exe: an argument cannot be quoted verbatim (no %name%, !name!, double quotes, control characters, or trailing backslash); call the runner directly instead",
+            program.display()
+        ));
+    };
+    let shell =
+        system_cmd().map_err(|error| format!("failed to resolve the system cmd.exe: {error}"))?;
+    Ok(BatchLaunch {
+        shell,
+        command_line,
+    })
 }
 
 fn system_cmd() -> std::io::Result<PathBuf> {
@@ -242,6 +271,12 @@ fn file_identity(path: &Path) -> std::io::Result<(u32, u64)> {
         let mut information = std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>();
         if GetFileInformationByHandle(handle.as_raw_handle(), &raw mut information) == 0 {
             return Err(std::io::Error::last_os_error());
+        }
+        if information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "expected a runner file",
+            ));
         }
         let file_index =
             (u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow);

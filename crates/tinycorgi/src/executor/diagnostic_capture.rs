@@ -2,50 +2,84 @@ use std::collections::VecDeque;
 use std::io::IsTerminal;
 use std::time::{Duration, Instant};
 
+use tinycorgi_core::adapters::RunnerKind;
 use tinycorgi_core::diagnostics::{MAX_LOG_TAIL_BYTES, redact_secrets};
 use tinycorgi_core::platform::{ContainedChild, StdioPolicy};
 use tinycorgi_protocol::{ContainmentHandle, DeadlineCpuWindow, HostConfig};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::ChildStderr;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::task::JoinHandle;
 
-pub(super) fn stdio(config: &HostConfig) -> StdioPolicy {
-    if config.policy.capture_logs
-        && config.policy.max_log_bytes_per_job > 0
-        && !std::io::stderr().is_terminal()
+pub(super) fn stdio(config: &HostConfig, runner: RunnerKind) -> StdioPolicy {
+    if !config.policy.capture_logs
+        || config.policy.max_log_bytes_per_job == 0
+        || std::io::stderr().is_terminal()
     {
-        StdioPolicy::CaptureStderr
-    } else {
-        StdioPolicy::Inherit
+        return StdioPolicy::Inherit;
     }
+    if runner == RunnerKind::Pytest && !std::io::stdout().is_terminal() {
+        return StdioPolicy::CaptureOutput;
+    }
+    StdioPolicy::CaptureStderr
 }
 
-pub(super) struct DiagnosticCapture(Option<JoinHandle<String>>);
+pub(super) struct DiagnosticTails {
+    pub stderr: String,
+    pub stdout: String,
+}
+
+pub(super) struct DiagnosticCapture {
+    stderr: Option<JoinHandle<String>>,
+    stdout: Option<JoinHandle<String>>,
+}
 
 impl DiagnosticCapture {
     pub(super) fn start(child: &mut ContainedChild, limit: usize) -> Self {
-        Self(
-            child
+        let limit = limit.min(MAX_LOG_TAIL_BYTES);
+        let stdout = child.take_stdout();
+        let stderr_limit = if stdout.is_some() {
+            limit.div_ceil(2)
+        } else {
+            limit
+        };
+        Self {
+            stderr: child
                 .take_stderr()
-                .map(|stderr| tokio::spawn(tee_stderr(stderr, limit.min(MAX_LOG_TAIL_BYTES)))),
-        )
+                .map(|stderr| tokio::spawn(tee_output(stderr, tokio::io::stderr(), stderr_limit))),
+            stdout: stdout.map(|stdout| {
+                tokio::spawn(tee_output(
+                    stdout,
+                    tokio::io::stdout(),
+                    limit - stderr_limit,
+                ))
+            }),
+        }
     }
 
-    pub(super) async fn finish(mut self) -> String {
-        let Some(task) = self.0.as_mut() else {
-            return String::new();
-        };
-        tokio::time::timeout(Duration::from_millis(500), task)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default()
+    pub(super) async fn finish(mut self, cleanup_confirmed: bool) -> DiagnosticTails {
+        // A surviving process or inherited writer can hold a pipe open after root exit.
+        let wait = Duration::from_millis(if cleanup_confirmed { 2_000 } else { 500 });
+        let (stderr, stdout) = tokio::join!(
+            finish_tail(self.stderr.as_mut(), wait),
+            finish_tail(self.stdout.as_mut(), wait)
+        );
+        DiagnosticTails { stderr, stdout }
     }
+}
+
+async fn finish_tail(task: Option<&mut JoinHandle<String>>, wait: Duration) -> String {
+    let Some(task) = task else {
+        return String::new();
+    };
+    tokio::time::timeout(wait, task)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
 }
 
 impl Drop for DiagnosticCapture {
     fn drop(&mut self) {
-        if let Some(task) = &self.0 {
+        for task in [&self.stderr, &self.stdout].into_iter().flatten() {
             task.abort();
         }
     }
@@ -131,8 +165,12 @@ impl CpuSample {
     }
 }
 
-async fn tee_stderr(mut source: ChildStderr, limit: usize) -> String {
-    let mut output = Some(tokio::io::stderr());
+async fn tee_output(
+    mut source: impl AsyncRead + Unpin,
+    output: impl AsyncWrite + Unpin,
+    limit: usize,
+) -> String {
+    let mut output = Some(output);
     let mut chunk = [0; 8192];
     let mut tail = VecDeque::with_capacity(limit);
     let mut truncated = false;
@@ -140,7 +178,7 @@ async fn tee_stderr(mut source: ChildStderr, limit: usize) -> String {
         if n == 0 {
             break;
         }
-        for &byte in &chunk[..n] {
+        for &byte in chunk[..n].iter().filter(|_| limit > 0) {
             if tail.len() == limit {
                 tail.pop_front();
                 truncated = true;
@@ -164,5 +202,33 @@ async fn tee_stderr(mut source: ChildStderr, limit: usize) -> String {
     } else {
         raw
     };
-    redact_secrets(&String::from_utf8_lossy(whole_lines))
+    let redacted = redact_secrets(&String::from_utf8_lossy(whole_lines));
+    if redacted.len() <= limit {
+        redacted
+    } else {
+        let start = redacted.ceil_char_boundary(redacted.len() - limit);
+        redacted[start..]
+            .split_once('\n')
+            .map_or_else(String::new, |(_, rest)| rest.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DiagnosticCapture, tee_output};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn unfinished_drain_preserves_the_other_streams_tail() {
+        let (_writer, reader) = tokio::io::duplex(64);
+        let capture = DiagnosticCapture {
+            stderr: Some(tokio::spawn(tee_output(reader, tokio::io::sink(), 64))),
+            stdout: Some(tokio::spawn(async { String::from("completed stdout") })),
+        };
+        let tails = tokio::time::timeout(Duration::from_secs(4), capture.finish(true))
+            .await
+            .expect("open writer cannot keep a completed job alive indefinitely");
+        assert_eq!(tails.stderr, "");
+        assert_eq!(tails.stdout, "completed stdout");
+    }
 }

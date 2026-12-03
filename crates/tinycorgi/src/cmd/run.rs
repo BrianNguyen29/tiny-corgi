@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use clap::{Args, ValueEnum};
 use tinycorgi_protocol::{IngressOrigin, Priority};
 
-use crate::executor::{ExecutionRequest, execute_managed_command};
+use crate::executor::{ExecutionRequest, LaunchMode, execute_managed_command};
 
 /// CLI priority selector mapped to [`tinycorgi_protocol::Priority`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
@@ -69,6 +69,7 @@ pub async fn execute(args: RunArgs) -> anyhow::Result<i32> {
         config: args.config,
         max_workers: args.max_workers,
         origin: IngressOrigin::CliRun,
+        launch: LaunchMode::Direct,
         #[cfg(any(unix, windows))]
         shim_depth: None,
     };
