@@ -7,7 +7,7 @@ on:
         description: Workloads to measure
         type: choice
         default: single
-        options: [single, concurrent-linker, three-way-linker, offset-linker, real-cargo-linker, live-linker]
+        options: [single, concurrent-linker, three-way-linker, offset-linker, real-cargo-linker, live-linker, reclaim-file-cache]
       treatment_high_mib:
         description: Concurrent treatment MemoryHigh in MiB (0 means unlimited)
         type: number
@@ -99,11 +99,44 @@ jobs:
                   test "$TREATMENT_HIGH_MIB" = 0
                   control_high=3900
                   extra+=(--compare-offset-ms "$SECOND_JOB_OFFSET_MS") ;;
-              live-linker)
+              live-linker|reclaim-file-cache)
                   test "$TREATMENT_HIGH_MIB" = 0
                   control_high=3900
+                  if [[ "$COMPARISON" == reclaim-file-cache ]]; then LIVE_TREATMENT=reclaim; fi
                   extra+=(--live-controller "$LIVE_TREATMENT") ;;
           esac
+          if [[ "$COMPARISON" == reclaim-file-cache ]]; then
+              fixture="$RUNNER_TEMP/w1-file-cache.py"
+              cat > "$fixture" <<'PY'
+          import mmap
+          import os
+          import tempfile
+          import time
+
+          mib = 1024 * 1024
+          chunk = bytes([17]) * (16 * mib)
+          with tempfile.TemporaryFile(dir=os.environ['RUNNER_TEMP']) as file:
+              for _ in range(96):
+                  file.write(chunk)
+              file.flush()
+              os.fsync(file.fileno())
+              file.seek(0)
+              while file.read(len(chunk)):
+                  pass
+              with mmap.mmap(-1, 2784 * mib) as memory:
+                  for start in range(0, len(memory), len(chunk)):
+                      stop = min(start + len(chunk), len(memory))
+                      memory[start:stop] = chunk[:stop-start]
+                      if start % (128 * mib) == 0:
+                          time.sleep(.05)
+                  for index in range(28):
+                      offset = (index * 128 * mib) % len(memory)
+                      memory[offset:offset + len(chunk)] = chunk
+                      time.sleep(1)
+          PY
+              workload=()
+              command=(-- /usr/bin/python3 "$fixture")
+          fi
           if [[ "$COMPARISON" == real-cargo-linker ]]; then
               cargo +1.100.0 fetch --locked
               export RUSTUP_TOOLCHAIN=1.100.0 CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0
