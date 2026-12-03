@@ -178,6 +178,8 @@ struct ConcurrentMeasurement {
     /// Structured R3 evidence: capabilities, decisions, sysfs reads and final thaw state.
     #[serde(skip_serializing_if = "Option::is_none")]
     live_controller: Option<LiveControllerReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cleanup_watchdog_error: Option<String>,
     probe_ticks: Vec<ProbeTickRecord>,
     probe_error: Option<String>,
 }
@@ -228,6 +230,7 @@ impl From<&WorkerCgroupStats> for PhaseScope {
 impl ConcurrentMeasurement {
     fn eligible(&self) -> bool {
         !self.interrupted
+            && self.cleanup_watchdog_error.is_none()
             && self.errors.iter().all(Option::is_none)
             && self.ancestor_limits_confirmed
             && self.overlap_ms.is_some_and(|ms| ms > 0)
@@ -429,18 +432,7 @@ async fn measure_rounds(
                 let result = async {
                     measure_arm(
                         backend, cmd, [first?, second?], &probe, (slice, limits),
-                        ArmTiming {
-                            limit: Duration::from_secs(args.timeout_secs.get()),
-                            offset: Duration::from_millis(planned.offset_ms.unwrap_or(0)),
-                            record_phases: args.three_way_block || planned.offset_ms.is_some(),
-                            probe_interval: if planned.offset_ms.is_some() { OFFSET_PROBE_INTERVAL } else { Duration::from_secs(1) },
-                            ready_scopes: None,
-                            live: if planned.live {
-                                LiveArm::from_args(args)
-                            } else {
-                                None
-                            },
-                        },
+                        ArmTiming::new(args, &planned),
                         async { tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} } },
                     ).await
                 }.await;
@@ -451,7 +443,9 @@ async fn measure_rounds(
             }
             if let Some(result) = &arm.measurement {
                 measurements.interrupted = result.interrupted;
-                if result
+                if let Some(error) = &result.cleanup_watchdog_error {
+                    measurements.error = Some(error.clone());
+                } else if result
                     .jobs
                     .iter()
                     .flatten()
@@ -484,8 +478,27 @@ struct ArmTiming {
     offset: Duration,
     record_phases: bool,
     ready_scopes: Option<Arc<[AtomicBool; 2]>>,
+    watch_scope_owner: bool,
     /// Opt-in live treatment this arm runs; absent on the static control arm.
     live: Option<LiveArm>,
+}
+
+impl ArmTiming {
+    fn new(args: &CompareMemoryHighArgs, planned: &PlannedArm) -> Self {
+        Self {
+            limit: Duration::from_secs(args.timeout_secs.get()),
+            offset: Duration::from_millis(planned.offset_ms.unwrap_or(0)),
+            record_phases: args.three_way_block || planned.offset_ms.is_some(),
+            probe_interval: if planned.offset_ms.is_some() {
+                OFFSET_PROBE_INTERVAL
+            } else {
+                Duration::from_secs(1)
+            },
+            ready_scopes: None,
+            watch_scope_owner: args.live_controller.is_some(),
+            live: planned.live.then(|| LiveArm::from_args(args)).flatten(),
+        }
+    }
 }
 
 async fn measure_arm(
@@ -499,27 +512,11 @@ async fn measure_arm(
 ) -> anyhow::Result<ConcurrentMeasurement> {
     let (slice, limits) = shared;
     let parent_before = sample_scope(slice).context("read shared scope before arm")?;
-    let expected_limits = ScopeMemoryLimits {
-        high: Some(
-            specs[0]
-                .memory_high_mb
-                .map_or_else(|| "max".into(), |value| (value * MIB).to_string()),
-        ),
-        max: Some(
-            (specs[0]
-                .memory_max_mb
-                .context("missing per-job MemoryMax")?
-                * MIB)
-                .to_string(),
-        ),
-        swap_max: Some(
-            (specs[0]
-                .memory_swap_max_mb
-                .context("missing per-job swap cap")?
-                * MIB)
-                .to_string(),
-        ),
-    };
+    let expected_limits = expected_scope_limits(&specs[0]);
+    let watchdog = timing
+        .watch_scope_owner
+        .then(|| live::ScopeWatchdog::start(slice, &scope_units(&specs)))
+        .transpose()?;
     let host_before = fs::read_to_string("/proc/pressure/memory").ok();
     let stop = Arc::new(AtomicBool::new(false));
     let release = Instant::now();
@@ -546,6 +543,14 @@ async fn measure_arm(
         None => None,
     };
     stop.store(true, Ordering::Relaxed);
+    let cleanup_watchdog_error = match watchdog {
+        Some(watchdog) => watchdog
+            .finish()
+            .await
+            .err()
+            .map(|error| format!("{error:#}")),
+        None => None,
+    };
     let host_after = fs::read_to_string("/proc/pressure/memory").ok();
     let parent_after = sample_scope(slice).unwrap_or_default();
     samples.merge(&parent_after);
@@ -590,9 +595,27 @@ async fn measure_arm(
         host_psi_full_delta_us: psi_delta(host_before.as_deref(), host_after.as_deref(), "full"),
         phase_trace,
         live_controller,
+        cleanup_watchdog_error,
         probe_ticks,
         probe_error,
     })
+}
+
+fn expected_scope_limits(spec: &ContainmentSpec) -> ScopeMemoryLimits {
+    let format_limit = |limit: Option<u64>| {
+        Some(limit.map_or_else(|| "max".into(), |value| (value * MIB).to_string()))
+    };
+    ScopeMemoryLimits {
+        high: format_limit(spec.memory_high_mb),
+        max: format_limit(spec.memory_max_mb),
+        swap_max: format_limit(spec.memory_swap_max_mb),
+    }
+}
+
+fn scope_units(specs: &[ContainmentSpec; 2]) -> [String; 2] {
+    specs
+        .each_ref()
+        .map(|spec| format!("tinycorgi-{}.scope", spec.lease_id.as_str()))
 }
 
 struct ConcurrentJobs {
@@ -614,9 +637,7 @@ fn live_config(
         slice: slice.to_path_buf(),
         ready_scopes,
         cgroup_root: PathBuf::from(live::CGROUP_ROOT),
-        units: specs
-            .each_ref()
-            .map(|spec| format!("tinycorgi-{}.scope", spec.lease_id.as_str())),
+        units: scope_units(specs),
         systemctl: live::systemctl_program(),
         shell: live::shell_program(),
         job_hard_bytes: specs[0].memory_max_mb.map_or(u64::MAX, |mib| mib * MIB),
@@ -1265,6 +1286,7 @@ mod tests {
             host_psi_full_delta_us: Some(0),
             phase_trace: None,
             live_controller: None,
+            cleanup_watchdog_error: None,
             probe_ticks: vec![tick(p95_ms); samples],
             probe_error: None,
         }

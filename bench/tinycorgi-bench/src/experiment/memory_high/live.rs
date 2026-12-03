@@ -34,6 +34,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use clap::ValueEnum;
 use serde::Serialize;
 use tokio::io::AsyncReadExt;
@@ -522,6 +523,77 @@ fn read_ancestors(scope: &Path, root: &Path) -> Vec<Ancestor> {
             }
         })
         .collect()
+}
+
+/// Stops the two named benchmark scopes if the owner closes its pipe or dies.
+/// Normal completion closes the pipe after containment cleanup, so there is nothing to stop.
+pub(super) struct ScopeWatchdog(tokio::process::Child);
+
+impl ScopeWatchdog {
+    pub(super) fn start(slice: &Path, units: &[String; 2]) -> anyhow::Result<Self> {
+        let shell = shell_program().context("find shell for live-arm scope watchdog")?;
+        let systemctl =
+            systemctl_program().context("find systemctl for live-arm scope watchdog")?;
+        let timeout =
+            program_on_path("timeout").context("find timeout for live-arm scope watchdog")?;
+        let paths = units.each_ref().map(|unit| owned_scope_path(slice, unit));
+        let [Some(first), Some(second)] = paths else {
+            anyhow::bail!("live-arm watchdog needs exact owned scope paths");
+        };
+        let mut command = Command::new(shell);
+        command
+            .arg("-c")
+            .arg(
+                r#"
+                IFS= read -r message || :
+                if [ -d "$3" ] && [ -d "$5" ]; then
+                    exec "$1" --kill-after=1s 3s "$2" --user --no-block stop "$4" "$6"
+                elif [ -d "$3" ]; then
+                    exec "$1" --kill-after=1s 3s "$2" --user --no-block stop "$4"
+                elif [ -d "$5" ]; then
+                    exec "$1" --kill-after=1s 3s "$2" --user --no-block stop "$6"
+                fi
+            "#,
+            )
+            .arg("tinycorgi-live-watchdog")
+            .arg(timeout)
+            .arg(systemctl)
+            .arg(first)
+            .arg(&units[0])
+            .arg(second)
+            .arg(&units[1])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        command
+            .spawn()
+            .map(Self)
+            .context("start live-arm scope watchdog")
+    }
+
+    pub(super) async fn finish(self) -> anyhow::Result<()> {
+        self.finish_within(LIVE_STOP_GRACE).await
+    }
+
+    async fn finish_within(mut self, grace: Duration) -> anyhow::Result<()> {
+        drop(self.0.stdin.take());
+        let Ok(result) = tokio::time::timeout(grace, self.0.wait()).await else {
+            self.0
+                .start_kill()
+                .context("kill timed-out live-arm scope watchdog")?;
+            tokio::time::timeout(REAP_GRACE, self.0.wait())
+                .await
+                .context("reap timed-out live-arm scope watchdog")??;
+            anyhow::bail!("live-arm scope watchdog timed out and was reaped");
+        };
+        let result = result?;
+        anyhow::ensure!(
+            result.success(),
+            "live-arm scope watchdog exited with {result}"
+        );
+        Ok(())
+    }
 }
 
 /// The first `systemctl` on `PATH`, or `None` when the host has none.
@@ -1990,6 +2062,22 @@ mod tests {
         assert_eq!(frozen_flag("populated 1\nfrozen 0\n"), Some(false));
         assert_eq!(frozen_flag("populated 1\nfrozen 1\n"), Some(true));
         assert_eq!(frozen_flag("populated 1\n"), None);
+    }
+
+    #[tokio::test]
+    async fn stalled_scope_watchdog_is_killed_and_reaped() {
+        let process = Command::new("sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start stalled fixture");
+        let pid = process.id().expect("fixture PID");
+        let error = ScopeWatchdog(process)
+            .finish_within(Duration::from_millis(20))
+            .await
+            .expect_err("must time out");
+        assert!(error.to_string().contains("timed out and was reaped"));
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
     }
 
     #[test]
