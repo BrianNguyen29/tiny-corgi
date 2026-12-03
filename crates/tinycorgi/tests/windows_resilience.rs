@@ -137,6 +137,8 @@ async fn run_fixture(mode: &str) {
     .expect("write marker");
     if let Some(child) = &mut descendant {
         child.wait().await.expect("wait for descendant");
+    } else if mode == "warm" {
+        sleep(Duration::from_millis(300)).await;
     }
 }
 
@@ -321,6 +323,20 @@ async fn wait_for_scoped_contenders(endpoint: &Path, lease: &str, count: usize) 
     .expect("all three competing scopes wait on the holder");
 }
 
+async fn warm_lock_fixture(endpoint: &Path, config: &Path, repo: &Path) {
+    let marker = repo.join("warm.started");
+    let mut client =
+        spawn_fixture(workload_command(endpoint, config, &marker, "warm").current_dir(repo));
+    assert!(
+        timeout(Duration::from_secs(6), client.wait())
+            .await
+            .expect("warmup completes")
+            .expect("warmup exit status")
+            .success()
+    );
+    assert!(marker.exists());
+}
+
 #[tokio::test]
 async fn windows_worktree_repo_and_host_locks_follow_distinct_scopes() {
     let tmp = TempDir::new().expect("tempdir");
@@ -330,6 +346,8 @@ async fn windows_worktree_repo_and_host_locks_follow_distinct_scopes() {
     let db = tmp.path().join("state.db");
     std::fs::write(&config, "[host]\nmemory_reserve_mb = 256\nunknown_job_mb = 256\n[policy]\non_daemon_unavailable = 'fail'\nkill_grace_sec = 1\n").expect("host policy");
     let mut daemon = start_daemon(&endpoint, &config, &db, "0").await;
+    warm_lock_fixture(&endpoint, &config, &repo).await;
+    warm_lock_fixture(&endpoint, &config, &other).await;
     let holder_marker = tmp.path().join("holder.started");
     let mut holder = spawn_fixture(
         workload_command(&endpoint, &config, &holder_marker, "hold")

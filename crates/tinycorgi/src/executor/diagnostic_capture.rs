@@ -52,14 +52,15 @@ impl Drop for DiagnosticCapture {
 }
 
 pub(super) struct CpuSample {
-    at: Instant,
+    started: Instant,
+    finished: Instant,
     usage_us: u64,
     stall_us: Option<u64>,
 }
 
 impl CpuSample {
     pub(super) fn window_ready(&self) -> bool {
-        self.at.elapsed() >= Duration::from_millis(500)
+        self.finished.elapsed() >= Duration::from_millis(500)
     }
 
     pub(super) async fn read(handle: &ContainmentHandle) -> Option<Self> {
@@ -67,6 +68,7 @@ impl CpuSample {
             return None;
         };
         let path = std::path::Path::new(cgroup_path);
+        let started = Instant::now();
         let usage = tokio::fs::read_to_string(path.join("cpu.stat"))
             .await
             .ok()?;
@@ -87,22 +89,29 @@ impl CpuSample {
                     .ok()
             });
         Some(Self {
-            at: Instant::now(),
+            started,
+            finished: Instant::now(),
             usage_us,
             stall_us,
         })
     }
 
     pub(super) fn window_since(&self, first: &Self) -> Option<DeadlineCpuWindow> {
-        let elapsed_us =
-            u64::try_from(self.at.checked_duration_since(first.at)?.as_micros()).ok()?;
+        // Bracket both reads since the kernel takes its snapshots inside the filesystem calls.
+        let elapsed_us = u64::try_from(
+            self.finished
+                .checked_duration_since(first.started)?
+                .as_micros(),
+        )
+        .ok()?;
         if !(500_000..=10_000_000).contains(&elapsed_us) {
             return None;
         }
         let stall_us = self
             .stall_us
             .zip(first.stall_us)
-            .and_then(|(last, first)| last.checked_sub(first));
+            .and_then(|(last, first)| last.checked_sub(first))
+            .filter(|stall| *stall <= elapsed_us);
         Some(DeadlineCpuWindow {
             elapsed_us,
             usage_us: self.usage_us.checked_sub(first.usage_us)?,

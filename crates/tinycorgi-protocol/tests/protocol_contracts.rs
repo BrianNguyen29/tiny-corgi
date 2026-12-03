@@ -7,6 +7,34 @@ use tinycorgi_protocol::{
     RepoHintsConfig, SessionId, UnavailablePolicy, WireEnvelope,
 };
 
+#[test]
+fn report_from_older_client_omits_optional_evidence() {
+    let value = serde_json::json!({
+        "type": "report",
+        "lease_id": "tc_legacy",
+        "duration_ms": 10,
+        "exit_code": 42,
+        "signal": null,
+        "peak_mb": 15,
+        "cgroup_oom_kills": 0,
+        "cgroup_memory_high_events": 0,
+        "win32_job_memory_limit_hit": false,
+        "matched_log_patterns": [],
+        "stderr_tail": ""
+    });
+    let legacy: ClientMsg = serde_json::from_value(value.clone()).expect("older report decodes");
+    assert!(matches!(
+        legacy,
+        ClientMsg::Report {
+            cgroup_peak_mb: None,
+            launch_failed: false,
+            deadline_cpu: None,
+            ..
+        }
+    ));
+    assert_eq!(serde_json::to_value(legacy).expect("encode report"), value);
+}
+
 fn sample_fingerprint() -> Fingerprint {
     Fingerprint {
         repo_id: "repo_9f8a1c2b".to_string(),
