@@ -378,17 +378,33 @@ fn inspect_vitest(args: &[String]) -> InspectedCommand {
 
 fn inspect_go(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> InspectedCommand {
     let (subcommand, _) = go_subcommand(args);
-    let before = before_separator(args);
-    let package_jobs = scan_worker_flag(before, &["-p", "--p"]);
-    let test_parallel = scan_worker_flag(before, &["-parallel", "--parallel"]);
+    let (runner_args, binary_args) = if subcommand == "test" {
+        go_test_arg_regions(args)
+    } else {
+        (before_separator(args), &[][..])
+    };
+    let package_jobs = scan_worker_flag(runner_args, &["-p", "--p"]);
+    let test_parallel = scan_worker_flag(
+        runner_args,
+        &[
+            "-parallel",
+            "--parallel",
+            "-test.parallel",
+            "--test.parallel",
+        ],
+    );
+    let forwarded_parallel = scan_worker_flag(binary_args, &["-test.parallel", "--test.parallel"]);
     let goflags_jobs = goflags_worker_control(env("GOFLAGS"));
-    let worker_control_present =
-        package_jobs.present || test_parallel.present || goflags_jobs.present;
-    let explicit_workers = test_parallel
+    let worker_control_present = package_jobs.present
+        || test_parallel.present
+        || forwarded_parallel.present
+        || goflags_jobs.present;
+    let explicit_workers = forwarded_parallel
         .value
+        .or(test_parallel.value)
         .or(package_jobs.value)
         .or(goflags_jobs.value);
-    let passthrough = query_flag(args)
+    let passthrough = query_flag(runner_args)
         || matches!(
             subcommand.as_str(),
             "version" | "env" | "list" | "fmt" | "vet" | "mod" | "doc" | "help"
@@ -598,9 +614,22 @@ fn shape_go_args(original: &[String], subcommand: &str, workers: u32) -> Vec<Str
     shaped.extend_from_slice(&original[index + 1..]);
 
     if subcommand == "test" {
-        shaped = append_before_separator(&shaped, &["-parallel".to_string(), workers.to_string()]);
+        let end = go_test_arg_regions(&shaped).0.len();
+        shaped.splice(end..end, ["-parallel".to_string(), workers.to_string()]);
     }
     shaped
+}
+
+fn go_test_arg_regions(args: &[String]) -> (&[String], &[String]) {
+    let args = before_separator(args);
+    if let Some(boundary) = args
+        .iter()
+        .position(|arg| matches!(arg.as_str(), "-args" | "--args"))
+    {
+        (&args[..boundary], &args[boundary + 1..])
+    } else {
+        (args, &[])
+    }
 }
 
 fn append_before_separator(args: &[String], additions: &[String]) -> Vec<String> {

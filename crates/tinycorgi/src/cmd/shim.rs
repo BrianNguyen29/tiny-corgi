@@ -232,15 +232,15 @@ pub(crate) fn dispatch(name: &str, args: &[OsString]) -> anyhow::Result<i32> {
 }
 
 fn managed_origin(name: &str, args: &[String]) -> Option<IngressOrigin> {
+    if managed_direct_invocation(name, args) {
+        return Some(IngressOrigin::DirectShim);
+    }
     if args
         .iter()
         .take_while(|arg| arg.as_str() != "--")
         .any(|arg| matches!(arg.as_str(), "-h" | "--help" | "--version"))
     {
         return None;
-    }
-    if managed_direct_invocation(name, args) {
-        return Some(IngressOrigin::DirectShim);
     }
     let first = args.first()?.as_str();
     let second = args.get(1).map(String::as_str);

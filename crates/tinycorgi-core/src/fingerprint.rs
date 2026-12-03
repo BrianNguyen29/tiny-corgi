@@ -132,7 +132,7 @@ fn normalize_runner_args(raw_args: &[String], go: bool) -> String {
             skip_next = false;
             continue;
         }
-        if go && arg == "--" {
+        if go && matches!(arg.as_str(), "--" | "-args" | "--args") {
             go_options = false;
         }
         if go && !go_options {

@@ -320,6 +320,32 @@ fn go_and_jest_shaping_stops_at_the_option_separator() {
 }
 
 #[test]
+fn go_shaping_keeps_test_binary_arguments_after_dash_args() {
+    let args = ["test", "./...", "-args", "-parallel", "99"];
+    let inspected = inspect("go", &args);
+    assert_eq!(inspected.explicit_workers, None);
+    assert_eq!(
+        shape(&inspected, &args, 3),
+        to_vec(&[
+            "test",
+            "-p",
+            "3",
+            "./...",
+            "-parallel",
+            "3",
+            "-args",
+            "-parallel",
+            "99"
+        ])
+    );
+
+    let explicit = ["test", "./...", "-args", "-test.parallel=2"];
+    let inspected = inspect("go", &explicit);
+    assert_eq!(inspected.explicit_workers, Some(2));
+    assert_eq!(shape(&inspected, &explicit, 3), to_vec(&explicit));
+}
+
+#[test]
 fn worker_environment_controls_win_over_shaping() {
     let cargo = inspect_with_env("cargo", &["test"], &[("CARGO_BUILD_JOBS", "2")]);
     assert_eq!(cargo.explicit_workers, Some(2));
