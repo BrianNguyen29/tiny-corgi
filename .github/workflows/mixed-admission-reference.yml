@@ -20,7 +20,7 @@ on:
         description: Matched workloads and interactive release schedule
         type: choice
         default: mixed
-        options: [mixed, interactive-batch, interactive-delayed]
+        options: [mixed, interactive-batch, interactive-delayed, interactive-stagger-cargo-first, interactive-stagger-interactive-first]
 
 permissions:
   contents: read
@@ -134,18 +134,34 @@ jobs:
           PY
           rounds=4
           if [[ "$BENCH_MODE" == smoke ]]; then rounds=1; fi
+          command=(./target/release/tinycorgi-bench compare-mixed-admission
+              --shared-slice "$SHARED_SLICE" --case "$base/case.json" --scratch-dir "$base/scratch"
+              --mode "$BENCH_MODE" --workers 4 --probe-interval-ms 400 --timeout-secs 360 --settle-secs 120)
           criteria=(--p95-ratio-limit 1.05 --makespan-ratio-limit 0.90)
           case "$BENCH_COMPARISON" in
               mixed) ;;
               interactive-batch) criteria=(--interactive-admission) ;;
               interactive-delayed) criteria=(--interactive-admission --interactive-release-delay-ms 3000) ;;
+              interactive-stagger-cargo-first|interactive-stagger-interactive-first)
+                  dispatch=${BENCH_COMPARISON#interactive-stagger-}
+                  out="$RUNNER_TEMP/mixed"
+                  mkdir -p "$out"
+                  for ((round=1; round<=rounds; round++)); do
+                      variants=(control micro-stagger)
+                      if ((round % 2 == 0)); then variants=(micro-stagger control); fi
+                      for variant in "${variants[@]}"; do
+                          "${command[@]}" --out "$out/r$round-$variant" --repeat 1 --first-round "$round" \
+                              --interactive-admission --interactive-probe-variant "$variant" \
+                              --dispatch-plan "$dispatch" --ordered-lead-ms 250
+                      done
+                  done
+                  python3 bench/tinycorgi-bench/scripts/summarize-interactive-stagger.py "$out" "$rounds" \
+                      | tee "$out/stagger-pairs.json"
+                  exit 0
+                  ;;
               *) exit 64 ;;
           esac
-          ./target/release/tinycorgi-bench compare-mixed-admission \
-              --shared-slice "$SHARED_SLICE" --case "$base/case.json" --out "$RUNNER_TEMP/mixed" \
-              --scratch-dir "$base/scratch" \
-              --mode "$BENCH_MODE" --repeat "$rounds" --workers 4 --probe-interval-ms 400 \
-              --timeout-secs 360 --settle-secs 120 "${criteria[@]}"
+          "${command[@]}" --out "$RUNNER_TEMP/mixed" --repeat "$rounds" "${criteria[@]}"
       - name: Stop the shared slice
         if: always() && env.SHARED_SLICE != ''
         run: systemctl --user stop "$TINYCORGI_SLICE"

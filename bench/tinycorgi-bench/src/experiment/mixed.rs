@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
-use clap::Args;
+use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 use tinycorgi_core::adapters::{RunnerKind, inspect_command};
 use tinycorgi_core::platform::{PlatformBackend, current_backend};
@@ -123,6 +123,29 @@ pub(crate) struct CompareMixedAdmissionArgs {
     /// Time after batch release to submit the interactive pytest job (default: simultaneous).
     #[arg(long, requires = "interactive_admission", default_value = "0")]
     interactive_release_delay_ms: u64,
+    /// Policy variant the managed interactive-probe arm runs (`control` keeps the EV-040 policy).
+    #[arg(
+        long,
+        value_enum,
+        requires = "interactive_admission",
+        default_value_t = InteractiveProbeVariant::Control
+    )]
+    interactive_probe_variant: InteractiveProbeVariant,
+    /// Job submission order applied identically to every arm (default: legacy per-arm order).
+    #[arg(
+        long,
+        value_enum,
+        requires = "interactive_admission",
+        default_value_t = DispatchPlan::Legacy
+    )]
+    dispatch_plan: DispatchPlan,
+    /// Release the first planned job alone for this many milliseconds, then release the remaining jobs.
+    #[arg(
+        long,
+        requires = "interactive_admission",
+        conflicts_with = "interactive_release_delay_ms"
+    )]
+    ordered_lead_ms: Option<NonZeroU64>,
     /// Optional explicit path to `tinycorgi` binary (defaults to sibling `tinycorgi`).
     #[arg(long)]
     tinycorgi_bin: Option<PathBuf>,
@@ -197,7 +220,93 @@ const INTERACTIVE_ORDERS: [&[MixedArm]; ARM_COUNT] = {
 };
 const INTERACTIVE_PROBE_TOML: &str =
     "\n[policy.interactive_probe]\nrunner = 'pytest'\nmax_reservation_mb = 2000\n";
+/// Pre-registered `R1A` micro-stagger: a 3 s window after a competing cold-start lease of at least
+/// 512 MiB. Mirrors the 3 s release offset that met the `R1` criteria in `EV-040` while releasing
+/// every arm simultaneously.
+const INTERACTIVE_MICRO_STAGGER_TOML: &str = "\n[policy.interactive_probe.micro_stagger]\
+     \ndelay_ms = 3000\nmin_competing_reservation_mb = 512\n";
 const INTERACTIVE_COMPLETION_LIMIT_MS: u64 = 5000;
+/// Exact wake behaviour of the micro-stagger window: the daemon re-runs `decide` on enqueue,
+/// heartbeat, finish and pressure samples plus a tick clamped to `<= 250 ms`, so a held exception
+/// is released up to one wake after the window closes and never before it closes.
+const MICRO_STAGGER_WINDOW_BEHAVIOR: &str = "the delay starts at the competing cold-start lease's \
+     grant on the daemon monotonic clock; decide() wakes on enqueue, heartbeat, finish, pressure \
+     samples and a tick of at most 250 ms, so the exception can be released up to one wake after \
+     the window closes and never early";
+
+/// Policy variant for the managed interactive-probe arm (`R1B`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+enum InteractiveProbeVariant {
+    /// Probe exception only, identical to the `EV-040` control policy.
+    Control,
+    /// Probe exception plus the experimental `R1A` micro-stagger.
+    MicroStagger,
+}
+
+impl InteractiveProbeVariant {
+    /// Complete host config the treatment/control daemon arm loads.
+    fn host_config(self) -> String {
+        match self {
+            Self::Control => format!("{C1_HOST_CONFIG_TOML}{INTERACTIVE_PROBE_TOML}"),
+            Self::MicroStagger => format!(
+                "{C1_HOST_CONFIG_TOML}{INTERACTIVE_PROBE_TOML}{INTERACTIVE_MICRO_STAGGER_TOML}"
+            ),
+        }
+    }
+}
+
+/// Planned submission order for the jobs of one arm (`R1B`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+enum DispatchPlan {
+    /// Keep the pre-`R1B` behaviour: preset arms release priority-first, daemon arms keep the
+    /// manifest order.
+    Legacy,
+    /// Submit the manifest in file order for every arm (Cargo builds before the pytest job in the
+    /// `EV-036` fixture).
+    CargoFirst,
+    /// Submit interactive jobs before normal and background jobs for every arm.
+    InteractiveFirst,
+}
+
+/// Resolved submission order for one arm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DispatchOrder {
+    /// Manifest order.
+    Manifest,
+    /// Interactive first, then normal, then background, stable within a class.
+    InteractiveFirst,
+}
+
+fn resolved_dispatch_order(
+    plan: DispatchPlan,
+    interactive_admission: bool,
+    managed: bool,
+) -> DispatchOrder {
+    match plan {
+        DispatchPlan::InteractiveFirst => DispatchOrder::InteractiveFirst,
+        // The legacy interactive design reordered preset arms only.
+        DispatchPlan::Legacy if interactive_admission && !managed => {
+            DispatchOrder::InteractiveFirst
+        }
+        DispatchPlan::CargoFirst | DispatchPlan::Legacy => DispatchOrder::Manifest,
+    }
+}
+
+/// Indices into the manifest, in the order the arm submits the jobs.
+fn planned_job_order(jobs: &[PlannedJob], order: DispatchOrder) -> Vec<usize> {
+    let mut indices = (0..jobs.len()).collect::<Vec<_>>();
+    if order == DispatchOrder::InteractiveFirst {
+        indices.sort_by_key(|&index| match jobs[index].priority {
+            Priority::Interactive => 0,
+            Priority::Normal => 1,
+            Priority::Background => 2,
+        });
+    }
+    indices
+}
 
 impl CompareMixedAdmissionArgs {
     fn ratio_limits(&self) -> (Option<f64>, Option<f64>) {
@@ -540,6 +649,34 @@ struct LeaseProbeRecord {
     stderr: String,
 }
 
+/// Measured submission/grant timing of one job, kept per arm in the report (`R1B`).
+#[derive(Debug, Serialize)]
+struct DispatchTiming {
+    label: String,
+    /// Arm-relative time the harness spawned the command.
+    spawn_ms: Option<u64>,
+    /// Client-observed grant in milliseconds after the client started (daemon arm only).
+    grant_ms: Option<u64>,
+    /// Client-observed workload start after the client started (daemon arm only).
+    workload_started_ms: Option<u64>,
+    /// `spawn_ms + grant_ms`: estimated arm-relative time the client received the grant.
+    estimated_grant_ms: Option<u64>,
+}
+
+/// Planned versus measured dispatch order of one arm (`R1B`).
+#[derive(Debug, Serialize)]
+struct DispatchOrderAudit {
+    /// Resolved order this arm submitted its jobs in.
+    order: DispatchOrder,
+    /// Clock used for `observed`: the daemon grant estimate or the command spawn time.
+    timing_source: &'static str,
+    planned: Vec<String>,
+    observed: Vec<String>,
+    /// One entry per position whose observed job differs from the planned job.
+    mismatches: Vec<String>,
+    timings: Vec<DispatchTiming>,
+}
+
 #[derive(Debug, Serialize)]
 struct MixedArmRecord {
     round: usize,
@@ -568,6 +705,8 @@ struct MixedArmRecord {
     scratch_dir: Option<PathBuf>,
     leftover_scopes: Vec<String>,
     jobs: Vec<MixedJobRecord>,
+    /// Planned submission order and measured dispatch order for this arm (`R1B`).
+    dispatch: Option<DispatchOrderAudit>,
     scheduler: Option<SchedulerAudit>,
     lease_probe: Option<LeaseProbeRecord>,
 }
@@ -606,6 +745,7 @@ impl MixedArmRecord {
             scratch_dir: None,
             leftover_scopes: Vec::new(),
             jobs: Vec::new(),
+            dispatch: None,
             scheduler: None,
             lease_probe: None,
         }
@@ -718,7 +858,7 @@ async fn prepare(args: &CompareMixedAdmissionArgs) -> anyhow::Result<Prepared> {
     let config_path = args.out.join("host_config.toml");
     fs::write(&config_path, C1_HOST_CONFIG_TOML)?;
     if args.interactive_admission {
-        let config = format!("{C1_HOST_CONFIG_TOML}{INTERACTIVE_PROBE_TOML}");
+        let config = args.interactive_probe_variant.host_config();
         HostConfig::from_toml_str(&config).context("parse interactive probe host config")?;
         fs::write(args.out.join("host_config_interactive.toml"), config)?;
     }
@@ -773,6 +913,33 @@ fn validate_interactive_case(
             < Duration::from_secs(args.timeout_secs.get()),
         "interactive release delay must be shorter than the command timeout"
     );
+    if let Some(lead) = args.ordered_lead_ms {
+        ensure!(
+            args.dispatch_plan != DispatchPlan::Legacy,
+            "--ordered-lead-ms needs an explicit dispatch plan"
+        );
+        ensure!(
+            Duration::from_millis(lead.get()) < Duration::from_secs(args.timeout_secs.get()),
+            "ordered lead must be shorter than the command timeout"
+        );
+        if args.dispatch_plan == DispatchPlan::CargoFirst {
+            ensure!(
+                plan.jobs
+                    .first()
+                    .is_some_and(|job| job.runner.as_str() == "cargo"
+                        && job.priority != Priority::Interactive),
+                "--dispatch-plan cargo-first needs a non-interactive Cargo job first in the case file"
+            );
+        }
+    }
+    if args.interactive_probe_variant == InteractiveProbeVariant::MicroStagger {
+        ensure!(
+            plan.jobs
+                .iter()
+                .any(|job| job.priority != Priority::Interactive),
+            "the micro-stagger needs a competing cold-start job to open its window"
+        );
+    }
     Ok(())
 }
 
@@ -991,7 +1158,12 @@ async fn run_arm_jobs(
     record.scratch_dir = ctx
         .plan
         .prepare_arm_scratch(record.round, record.position, record.arm)?;
-    let mut pending = pending_commands(ctx, record, harness)?;
+    let order = resolved_dispatch_order(
+        ctx.args.dispatch_plan,
+        ctx.args.interactive_admission,
+        record.arm.managed(),
+    );
+    let (mut pending, planned) = pending_commands(ctx, record, harness, order)?;
     record.jobs_attempted = pending.len();
     let stop = Arc::new(AtomicBool::new(false));
     let pressure = spawn_pressure_sampler(ctx.backend, Arc::clone(&stop)).await?;
@@ -1017,6 +1189,12 @@ async fn run_arm_jobs(
     record.elapsed_ms = Some(elapsed);
     sample_slice_scopes(&ctx.slice.path, &mut scopes);
     attach_scope_samples(record, completed, &scopes);
+    record.dispatch = Some(dispatch_order_audit(
+        record.arm,
+        order,
+        planned,
+        &record.jobs,
+    ));
     if !task_errors.is_empty() {
         record
             .errors
@@ -1055,9 +1233,13 @@ fn pending_commands(
     ctx: &MixedContext<'_>,
     record: &MixedArmRecord,
     harness: Option<&BenchHarness<'_>>,
-) -> anyhow::Result<VecDeque<(JobInvocation, Command)>> {
+    order: DispatchOrder,
+) -> anyhow::Result<(VecDeque<(JobInvocation, Command)>, Vec<String>)> {
     let mut pending = VecDeque::with_capacity(ctx.plan.jobs.len());
-    for (index, job) in ctx.plan.jobs.iter().enumerate() {
+    let mut planned = Vec::with_capacity(ctx.plan.jobs.len());
+    let release_times = release_schedule(ctx.plan, ctx.args);
+    for index in planned_job_order(&ctx.plan.jobs, order) {
+        let job = &ctx.plan.jobs[index];
         let stem = format!(
             "r{}-p{}-{}-{}",
             record.round,
@@ -1066,11 +1248,7 @@ fn pending_commands(
             index + 1
         );
         let invocation = JobInvocation {
-            release_ms: if job.priority == Priority::Interactive {
-                ctx.args.interactive_release_delay_ms
-            } else {
-                0
-            },
+            release_ms: release_times[&job.label],
             label: job.label.clone(),
             session: job.session.clone(),
             runner: job.runner,
@@ -1083,18 +1261,86 @@ fn pending_commands(
             unit: (!record.arm.managed()).then(|| format!("mixed-{stem}.scope")),
         };
         let command = build_command(ctx, record.arm, &invocation, harness)?;
+        planned.push(job.label.clone());
         pending.push_back((invocation, command));
     }
-    if ctx.args.interactive_admission && !record.arm.managed() {
-        pending
-            .make_contiguous()
-            .sort_by_key(|(job, _)| match job.priority {
-                Priority::Interactive => 0,
-                Priority::Normal => 1,
-                Priority::Background => 2,
-            });
+    Ok((pending, planned))
+}
+
+/// Compares the planned submission order with the measured grant (daemon) or spawn order.
+fn dispatch_order_audit(
+    arm: MixedArm,
+    order: DispatchOrder,
+    planned: Vec<String>,
+    jobs: &[MixedJobRecord],
+) -> DispatchOrderAudit {
+    let timings = jobs
+        .iter()
+        .map(|job| {
+            let trace = job.client_trace.as_ref();
+            let grant_ms = trace.and_then(|trace| trace.grant_ms);
+            let estimated_grant_ms = job
+                .start_ms
+                .zip(grant_ms)
+                .map(|(spawn, grant)| spawn.saturating_add(grant));
+            DispatchTiming {
+                label: job.label.clone(),
+                spawn_ms: job.start_ms,
+                grant_ms,
+                workload_started_ms: trace.and_then(|trace| trace.workload_started_ms),
+                estimated_grant_ms,
+            }
+        })
+        .collect::<Vec<_>>();
+    let managed = arm.managed();
+    let mut measured = timings
+        .iter()
+        .filter_map(|timing| {
+            let clock = if managed {
+                timing.estimated_grant_ms
+            } else {
+                timing.spawn_ms
+            };
+            clock.map(|ms| (ms, timing))
+        })
+        .collect::<Vec<_>>();
+    measured.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.label.cmp(&b.1.label)));
+    let observed = measured
+        .iter()
+        .map(|(_, timing)| timing.label.clone())
+        .collect::<Vec<_>>();
+    let mut mismatches = planned
+        .iter()
+        .zip(observed.iter())
+        .enumerate()
+        .filter(|(_, (planned, observed))| planned != observed)
+        .map(|(position, (planned, observed))| {
+            format!(
+                "position {}: planned '{planned}', observed '{observed}'",
+                position + 1
+            )
+        })
+        .collect::<Vec<_>>();
+    if observed.len() != planned.len() {
+        mismatches.push(format!(
+            "planned {} job(s) but timed {} with a measured {}",
+            planned.len(),
+            observed.len(),
+            if managed { "grant" } else { "spawn" }
+        ));
     }
-    Ok(pending)
+    DispatchOrderAudit {
+        order,
+        timing_source: if managed {
+            "spawn + client grant"
+        } else {
+            "spawn"
+        },
+        planned,
+        observed,
+        mismatches,
+        timings,
+    }
 }
 
 /// Releases jobs into `max_concurrent` slots and samples the slice while they run.
@@ -2184,7 +2430,7 @@ fn comparison_report(
         "arms": records,
     });
     if ctx.args.interactive_admission {
-        annotate_interactive_report(&mut report, ctx.args, records, &comparisons);
+        annotate_interactive_report(&mut report, ctx.args, ctx.plan, records, &comparisons);
     }
     report
 }
@@ -2227,15 +2473,28 @@ fn case_json(plan: &CasePlan) -> serde_json::Value {
 fn annotate_interactive_report(
     report: &mut serde_json::Value,
     args: &CompareMixedAdmissionArgs,
+    plan: &CasePlan,
     records: &[MixedArmRecord],
     comparisons: &[RoundComparison],
 ) {
     report["experiment"] = serde_json::json!("mixed_interactive_admission");
     report["interactive_release_delay_ms"] = serde_json::json!(args.interactive_release_delay_ms);
+    report["interactive_probe_variant"] = serde_json::json!(args.interactive_probe_variant);
     report["interactive_host_config_toml"] =
-        serde_json::json!(format!("{C1_HOST_CONFIG_TOML}{INTERACTIVE_PROBE_TOML}"));
-    report["static_dispatch_policy"] =
-        serde_json::json!("priority first among released jobs, FIFO within each priority");
+        serde_json::json!(args.interactive_probe_variant.host_config());
+    report["micro_stagger_window_behavior"] = serde_json::json!(MICRO_STAGGER_WINDOW_BEHAVIOR);
+    report["dispatch_plan"] = serde_json::json!(args.dispatch_plan);
+    if let Some(lead) = args.ordered_lead_ms {
+        report["ordered_lead_ms"] = serde_json::json!(lead);
+    }
+    report["release_schedule_ms"] = serde_json::json!(release_schedule(plan, args));
+    let release_mismatches = release_mismatches(records);
+    let order_mismatches = dispatch_mismatches(records);
+    report["release_mismatches"] = serde_json::json!(release_mismatches);
+    report["dispatch_order_mismatches"] = serde_json::json!(order_mismatches);
+    report["static_dispatch_policy"] = serde_json::json!(
+        "preset slots admit released commands in submission order; FIFO within a slot"
+    );
     let (p95, makespan) = args.ratio_limits();
     report["registered_ratio_limits"] = serde_json::json!({"probe_p95": p95, "makespan": makespan, "interactive_completion_ms": INTERACTIVE_COMPLETION_LIMIT_MS});
     report["common_window_policy"] = serde_json::json!(
@@ -2268,6 +2527,77 @@ fn annotate_interactive_report(
 fn interactive_completion_ms(job: &MixedJobRecord) -> Option<u64> {
     job.success
         .then(|| job.finished_ms.saturating_sub(job.release_ms))
+}
+
+/// Release offset each job of the manifest is planned at; the same schedule is used by every arm.
+fn release_schedule(plan: &CasePlan, args: &CompareMixedAdmissionArgs) -> BTreeMap<String, u64> {
+    let order = resolved_dispatch_order(args.dispatch_plan, args.interactive_admission, true);
+    let leader = planned_job_order(&plan.jobs, order).first().copied();
+    plan.jobs
+        .iter()
+        .enumerate()
+        .map(|(index, job)| {
+            let release_ms = if let Some(lead) = args.ordered_lead_ms {
+                if Some(index) == leader { 0 } else { lead.get() }
+            } else if job.priority == Priority::Interactive {
+                args.interactive_release_delay_ms
+            } else {
+                0
+            };
+            (job.label.clone(), release_ms)
+        })
+        .collect()
+}
+
+/// Verifies every arm of a measured round released the same job at the same offset.
+fn release_mismatches(records: &[MixedArmRecord]) -> Vec<String> {
+    let mut mismatches = Vec::new();
+    for round in records.as_chunks::<ARM_COUNT>().0 {
+        let Some(first) = round.first() else {
+            continue;
+        };
+        let expected = first
+            .jobs
+            .iter()
+            .map(|job| (job.label.clone(), job.release_ms))
+            .collect::<BTreeMap<_, _>>();
+        for arm in &round[1..] {
+            for job in &arm.jobs {
+                if expected.get(&job.label) != Some(&job.release_ms) {
+                    mismatches.push(format!(
+                        "round {} {}: {} released at {} ms, first arm at {:?} ms",
+                        arm.round,
+                        arm.arm.slug(),
+                        job.label,
+                        job.release_ms,
+                        expected.get(&job.label)
+                    ));
+                }
+            }
+        }
+    }
+    mismatches
+}
+
+/// Reports each arm whose measured dispatch order differed from its planned order.
+fn dispatch_mismatches(records: &[MixedArmRecord]) -> Vec<serde_json::Value> {
+    records
+        .iter()
+        .filter_map(|arm| {
+            let dispatch = arm.dispatch.as_ref()?;
+            (!dispatch.mismatches.is_empty()).then(|| {
+                serde_json::json!({
+                    "round": arm.round,
+                    "arm": arm.arm,
+                    "order": dispatch.order,
+                    "timing_source": dispatch.timing_source,
+                    "planned": dispatch.planned,
+                    "observed": dispatch.observed,
+                    "mismatches": dispatch.mismatches,
+                })
+            })
+        })
+        .collect()
 }
 
 fn interactive_criteria(
@@ -2385,6 +2715,16 @@ fn print_summary(report: &serde_json::Value, path: &Path) {
             comparison["common_window_ms"],
             comparison["probe_p95_ratio"].as_f64().unwrap_or_default(),
             comparison["makespan_ratio"].as_f64().unwrap_or_default()
+        );
+    }
+    if let Some(order) = report.get("dispatch_plan") {
+        println!(
+            "  plan={order} variant={} release_mismatches={} order_mismatches={}",
+            report["interactive_probe_variant"].as_str().unwrap_or("-"),
+            report["release_mismatches"].as_array().map_or(0, Vec::len),
+            report["dispatch_order_mismatches"]
+                .as_array()
+                .map_or(0, Vec::len),
         );
     }
     for criterion in report["criteria"].as_array().into_iter().flatten() {
@@ -2517,6 +2857,36 @@ mod tests {
         }
     }
 
+    fn job_with_timing(
+        cfg: &HostConfig,
+        label: &str,
+        runner: RunnerKind,
+        spawn_ms: u64,
+        grant_ms: Option<u64>,
+    ) -> MixedJobRecord {
+        let mut record = job_record(
+            PredictedJob::derive_for(cfg, runner.as_str(), Priority::Normal, 1),
+            label,
+            runner,
+            None,
+        );
+        record.start_ms = Some(spawn_ms);
+        record.client_trace = grant_ms.map(|grant| ClientJobTrace {
+            request_ms: Some(0),
+            grant_ms: Some(grant),
+            workload_started_ms: Some(grant.saturating_add(5)),
+            workload_exited_ms: None,
+            client_finished_ms: grant.saturating_add(10),
+            allocated_workers: 1,
+            lease_id: format!("lease-{label}"),
+            queue_reasons: Vec::new(),
+            memory_high_events: 0,
+            oom_kills: 0,
+            exit_code: 0,
+        });
+        record
+    }
+
     fn granted_limits(expected: &PredictedJob) -> ScopeLimits {
         ScopeLimits {
             high: Some(bytes(expected.memory_high_mib)),
@@ -2615,6 +2985,9 @@ mod tests {
             makespan_ratio_limit: Some(1.10),
             interactive_admission: false,
             interactive_release_delay_ms: 0,
+            interactive_probe_variant: InteractiveProbeVariant::Control,
+            dispatch_plan: DispatchPlan::Legacy,
+            ordered_lead_ms: None,
             tinycorgi_bin: None,
         }
     }
@@ -2661,6 +3034,181 @@ mod tests {
         assert_eq!(MixedArm::PresetTwoSlot.max_concurrent(1), 1);
         assert_eq!(MixedArm::PresetConcurrent.max_concurrent(3), 3);
         assert_eq!(MixedArm::ManagedDaemon.max_concurrent(3), 3);
+    }
+
+    #[test]
+    fn dispatch_plans_apply_one_order_to_every_arm() {
+        assert_eq!(
+            resolved_dispatch_order(DispatchPlan::Legacy, false, false),
+            DispatchOrder::Manifest
+        );
+        assert_eq!(
+            resolved_dispatch_order(DispatchPlan::Legacy, true, false),
+            DispatchOrder::InteractiveFirst
+        );
+        assert_eq!(
+            resolved_dispatch_order(DispatchPlan::Legacy, true, true),
+            DispatchOrder::Manifest
+        );
+        for managed in [true, false] {
+            assert_eq!(
+                resolved_dispatch_order(DispatchPlan::CargoFirst, true, managed),
+                DispatchOrder::Manifest
+            );
+            assert_eq!(
+                resolved_dispatch_order(DispatchPlan::InteractiveFirst, true, managed),
+                DispatchOrder::InteractiveFirst
+            );
+        }
+
+        let cfg = c1_config();
+        let jobs = plan(&cfg).jobs;
+        assert_eq!(
+            planned_job_order(&jobs, DispatchOrder::Manifest),
+            vec![0, 1]
+        );
+        assert_eq!(
+            planned_job_order(&jobs, DispatchOrder::InteractiveFirst),
+            vec![1, 0]
+        );
+    }
+
+    #[test]
+    fn dispatch_audit_reports_measured_order_mismatches() {
+        let cfg = c1_config();
+        let labelled = |labels: &[&str]| labels.iter().map(|label| (*label).to_string()).collect();
+        let jobs = vec![
+            job_with_timing(&cfg, "build_a", RunnerKind::Cargo, 10, Some(500)),
+            job_with_timing(&cfg, "probe_b", RunnerKind::Pytest, 12, Some(40)),
+        ];
+        let audit = dispatch_order_audit(
+            MixedArm::ManagedInteractiveProbe,
+            DispatchOrder::Manifest,
+            labelled(&["build_a", "probe_b"]),
+            &jobs,
+        );
+        assert_eq!(audit.timing_source, "spawn + client grant");
+        assert_eq!(audit.observed, labelled(&["probe_b", "build_a"]));
+        assert_eq!(audit.mismatches.len(), 2, "{:?}", audit.mismatches);
+        assert_eq!(audit.timings[0].estimated_grant_ms, Some(510));
+        assert_eq!(audit.timings[0].workload_started_ms, Some(505));
+
+        // Preset arms have no client trace, so their measured order is the spawn order.
+        let mut preset = jobs;
+        for job in &mut preset {
+            job.client_trace = None;
+        }
+        let audit = dispatch_order_audit(
+            MixedArm::PresetOneSlot,
+            DispatchOrder::Manifest,
+            labelled(&["build_a", "probe_b"]),
+            &preset,
+        );
+        assert_eq!(audit.timing_source, "spawn");
+        assert_eq!(audit.observed, audit.planned);
+        assert!(audit.mismatches.is_empty(), "{:?}", audit.mismatches);
+    }
+
+    #[test]
+    fn micro_stagger_variant_adds_only_the_registered_stagger() {
+        let control = InteractiveProbeVariant::Control.host_config();
+        let treatment = InteractiveProbeVariant::MicroStagger.host_config();
+        let control_cfg = HostConfig::from_toml_str(&control).expect("control host config");
+        assert!(
+            control_cfg
+                .policy
+                .interactive_probe
+                .as_ref()
+                .expect("probe policy")
+                .micro_stagger
+                .is_none()
+        );
+        let treatment_cfg = HostConfig::from_toml_str(&treatment).expect("stagger host config");
+        let stagger = treatment_cfg
+            .policy
+            .interactive_probe
+            .as_ref()
+            .expect("probe policy")
+            .micro_stagger
+            .expect("micro-stagger policy");
+        assert_eq!(stagger.delay_ms, 3_000);
+        assert_eq!(stagger.min_competing_reservation_mb, 512);
+        assert!(
+            treatment.starts_with(&control),
+            "the treatment config must differ from the control only by its stagger"
+        );
+    }
+
+    #[test]
+    fn micro_stagger_case_needs_a_competing_job() {
+        let cfg = c1_config();
+        let full_plan = plan(&cfg);
+        let mut only_interactive = plan(&cfg);
+        only_interactive
+            .jobs
+            .retain(|job| job.priority == Priority::Interactive);
+        let mut args = registered_args();
+        args.interactive_admission = true;
+        args.interactive_probe_variant = InteractiveProbeVariant::MicroStagger;
+        let error = validate_interactive_case(&args, &only_interactive)
+            .expect_err("the stagger needs a competing job");
+        assert!(
+            error.to_string().contains("competing cold-start job"),
+            "{error:#}"
+        );
+        validate_interactive_case(&args, &full_plan).expect("the mixed manifest has a competitor");
+        args.interactive_probe_variant = InteractiveProbeVariant::Control;
+        validate_interactive_case(&args, &only_interactive)
+            .expect("the control policy needs no competitor");
+    }
+
+    #[test]
+    fn release_schedule_is_recorded_and_jobs_never_part_per_arm() {
+        let cfg = c1_config();
+        let mut args = registered_args();
+        args.interactive_admission = true;
+        args.interactive_release_delay_ms = 3_000;
+        let schedule = release_schedule(&plan(&cfg), &args);
+        assert_eq!(schedule.get("build_a"), Some(&0));
+        assert_eq!(schedule.get("probe_b"), Some(&3_000));
+
+        let mut records = vec![
+            arm(
+                1,
+                1,
+                MixedArm::PresetConcurrent,
+                &cfg,
+                Some(2_000),
+                ticks(40, 9.0),
+            ),
+            arm(
+                1,
+                2,
+                MixedArm::PresetTwoSlot,
+                &cfg,
+                Some(2_000),
+                ticks(40, 9.0),
+            ),
+            arm(
+                1,
+                3,
+                MixedArm::PresetOneSlot,
+                &cfg,
+                Some(8_000),
+                ticks(80, 4.0),
+            ),
+            arm(
+                1,
+                4,
+                MixedArm::ManagedDaemon,
+                &cfg,
+                Some(4_000),
+                ticks(80, 2.0),
+            ),
+        ];
+        assert_eq!(release_mismatches(&records), [] as [String; 0]);
+        records[1].jobs[0].release_ms = 5;
+        assert_eq!(release_mismatches(&records).len(), 1);
     }
 
     #[test]

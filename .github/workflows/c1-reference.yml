@@ -7,7 +7,7 @@ on:
         description: Run C1, mixed workloads, interactive probes, or adaptive slots
         type: choice
         default: c1
-        options: [c1, mixed, interactive-batch, interactive-delayed, adaptive-slots, kernel-controls, sched-ext]
+        options: [c1, mixed, interactive-batch, interactive-delayed, interactive-stagger-cargo-first, interactive-stagger-interactive-first, adaptive-slots, kernel-controls, sched-ext]
       mode:
         description: Workload scale
         type: choice

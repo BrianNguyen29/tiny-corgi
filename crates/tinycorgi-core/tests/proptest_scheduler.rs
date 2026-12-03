@@ -111,10 +111,18 @@ proptest! {
     fn prop_scheduler_preserves_budget_locks_and_explicit_workers(
         events in prop::collection::vec(sim_event_strategy(), 1..80),
         interactive_probe in any::<bool>(),
+        micro_stagger in any::<bool>(),
     ) {
         let cfg = if interactive_probe {
-            HostConfig::from_toml_str("[policy.interactive_probe]\nrunner = 'pytest'\nmax_reservation_mb = 2000")
-                .expect("valid interactive probe policy")
+            let mut toml = String::from(
+                "[policy.interactive_probe]\nrunner = 'pytest'\nmax_reservation_mb = 2000\n",
+            );
+            if micro_stagger {
+                toml.push_str(
+                    "[policy.interactive_probe.micro_stagger]\ndelay_ms = 3000\nmin_competing_reservation_mb = 512\n",
+                );
+            }
+            HostConfig::from_toml_str(&toml).expect("valid interactive probe policy")
         } else {
             HostConfig::default()
         };

@@ -132,6 +132,73 @@ mod tests {
     }
 
     #[test]
+    fn replay_reproduces_a_micro_stagger_wait() -> anyhow::Result<()> {
+        let cfg = HostConfig::from_toml_str(
+            "[policy.interactive_probe]\nrunner = 'pytest'\nmax_reservation_mb = 2000\n\n\
+             [policy.interactive_probe.micro_stagger]\ndelay_ms = 3000\n\
+             min_competing_reservation_mb = 512",
+        )?;
+        let mut state = SchedulerState::new(HostPressureSample {
+            mem_total_mb: 16_384,
+            mem_available_mb: 14_000,
+            logical_cores: 8,
+            psi_memory_some_avg10: Some(0.5),
+            psi_memory_full_avg10: Some(0.0),
+            windows_commit_pct: None,
+            mac_pressure_level: None,
+        });
+        let cold = |id: u64, session: &str, runner: &str, priority: Priority| QueuedRequest {
+            request_id: id,
+            session_id: SessionId::try_new(session).expect("valid session"),
+            fingerprint: Fingerprint {
+                repo_id: "fixture".into(),
+                runner: runner.into(),
+                subcommand: "test".into(),
+                normalized_target: "all".into(),
+            },
+            priority,
+            explicit_workers: Some(4),
+            max_workers_cap: 8,
+            memory_model: MemoryModel::from_history_or_prior(runner, &[], None, 8, 2048),
+            locks: vec![],
+            origin: IngressOrigin::CliRun,
+            deadline_sec: 900,
+            enqueued_at: Duration::ZERO,
+            last_wait_reason: None,
+        };
+        state.enqueue(cold(1, "build", "cargo", Priority::Normal));
+        let granted = decide(&mut state, &cfg, Duration::ZERO);
+        ensure!(
+            matches!(granted.as_slice(), [ScheduleDecision::Grant { .. }]),
+            "the competing cold start must be granted before the probe is queued"
+        );
+        state.enqueue(cold(2, "probe", "pytest", Priority::Interactive));
+        let before = state.clone();
+        let now = Duration::from_secs(1);
+        let decisions = decide(&mut state, &cfg, now);
+        ensure!(
+            matches!(decisions.as_slice(), [ScheduleDecision::UpdateWait { reason, .. }]
+                if reason.contains("micro-stagger")),
+            "the recorded step must hold the exception: {decisions:?}"
+        );
+        let header = serde_json::to_string(&TraceRecord::Header(Box::new(TraceHeader {
+            schema_version: SCHEMA_VERSION,
+            config: cfg,
+        })))?;
+        let step = serde_json::to_string(&TraceRecord::Step(Box::new(TraceStep {
+            now,
+            state: before,
+            decisions,
+        })))?;
+        let footer = serde_json::to_string(&TraceRecord::End { steps: 1 })?;
+        let summary = replay(format!("{header}\n{step}\n{footer}\n").as_bytes())?;
+        assert_eq!(summary.steps, 1);
+        assert_eq!(summary.grants, 0);
+        assert_eq!(summary.waits, 1);
+        Ok(())
+    }
+
+    #[test]
     fn replay_checks_recorded_grants_and_complete_file() -> anyhow::Result<()> {
         let cfg = HostConfig::default();
         let now = Duration::from_nanos(1_000_010);

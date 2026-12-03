@@ -785,6 +785,10 @@ enum WaitReason {
         target_id: u64,
     },
     ColdStartProbeBusy,
+    InteractiveProbeStagger {
+        remaining_ms: u64,
+        competing_reservation_mb: u64,
+    },
     WarmupStagger,
     InsufficientHeadroom {
         needed_mb: u64,
@@ -807,6 +811,13 @@ impl WaitReason {
                 format!("draining for heavy request #{target_id}")
             }
             Self::ColdStartProbeBusy => "cold-start warm-up probe slot busy".to_string(),
+            Self::InteractiveProbeStagger {
+                remaining_ms,
+                competing_reservation_mb,
+            } => format!(
+                "interactive probe micro-stagger ({remaining_ms} ms left after a \
+                 {competing_reservation_mb} MB cold-start lease)"
+            ),
             Self::WarmupStagger => "waiting for heavy job warm-up stagger window".to_string(),
             Self::InsufficientHeadroom {
                 needed_mb,
@@ -890,6 +901,10 @@ fn evaluate_candidate(
             let Some(budget_mb) = interactive_probe_budget_mb(state, cfg, req) else {
                 return CandidateOutcome::Wait(WaitReason::ColdStartProbeBusy);
             };
+            // Gate 4b: an opted-in micro-stagger holds the exception, not the normal path.
+            if let Some(reason) = interactive_probe_stagger_wait(state, cfg, req, now) {
+                return CandidateOutcome::Wait(reason);
+            }
             budget_mb
         } else {
             u64::MAX
@@ -983,6 +998,43 @@ fn is_interactive_probe_runner(req: &QueuedRequest, runner: &str) -> bool {
     req.priority == Priority::Interactive && req.fingerprint.runner == runner
 }
 
+/// Reports the remaining micro-stagger window while a recent competing cold-start lease is still
+/// inside it; returns `None` when the host opted out or the window has elapsed.
+fn interactive_probe_stagger_wait(
+    state: &SchedulerState,
+    cfg: &HostConfig,
+    req: &QueuedRequest,
+    now: Duration,
+) -> Option<WaitReason> {
+    let probe = cfg.policy.interactive_probe.as_ref()?;
+    let stagger = probe.micro_stagger.as_ref()?;
+    if state.gate_state != GateState::Open || !is_interactive_probe_runner(req, &probe.runner) {
+        return None;
+    }
+    let window = Duration::from_millis(stagger.delay_ms);
+    let mut earliest: Option<(u64, u64)> = None;
+    for lease in state.running.values() {
+        if !lease.is_cold_start || lease.reservation_mb < stagger.min_competing_reservation_mb {
+            continue;
+        }
+        let elapsed = now.saturating_sub(lease.granted_at);
+        if elapsed >= window {
+            continue;
+        }
+        let remaining_ms =
+            u64::try_from(window.saturating_sub(elapsed).as_millis()).unwrap_or(u64::MAX);
+        if earliest.is_none_or(|(seen, _)| remaining_ms < seen) {
+            earliest = Some((remaining_ms, lease.reservation_mb));
+        }
+    }
+    earliest.map(
+        |(remaining_ms, competing_reservation_mb)| WaitReason::InteractiveProbeStagger {
+            remaining_ms,
+            competing_reservation_mb,
+        },
+    )
+}
+
 fn try_emergency_degraded(
     state: &SchedulerState,
     cfg: &HostConfig,
@@ -1005,9 +1057,15 @@ fn try_emergency_degraded(
             .as_ref()
             .is_some_and(|probe| is_interactive_probe_runner(req, &probe.runner))
         && state.has_active_cold_start_probe(now)
-        && interactive_probe_budget_mb(state, cfg, req).is_none_or(|limit| needed > limit)
     {
-        return None;
+        if interactive_probe_budget_mb(state, cfg, req).is_none_or(|limit| needed > limit) {
+            return None;
+        }
+        // The stagger is part of the exception's own condition, so bounded-wait degradation
+        // cannot shortcut a window that is still running (mirrors the probe budget above).
+        if interactive_probe_stagger_wait(state, cfg, req, now).is_some() {
+            return None;
+        }
     }
     let headroom = state.headroom_with_reserve_mb(cfg, cfg.host.memory_reserve_mb / 2);
     (needed <= headroom).then_some(needed)
@@ -1068,6 +1126,15 @@ mod tests {
             "[policy.interactive_probe]\nrunner = 'pytest'\nmax_reservation_mb = {max_reservation_mb}"
         ))
         .expect("interactive probe host policy")
+    }
+
+    fn micro_stagger_config(delay_ms: u64, min_competing_reservation_mb: u64) -> HostConfig {
+        HostConfig::from_toml_str(&format!(
+            "[policy.interactive_probe]\nrunner = 'pytest'\nmax_reservation_mb = 2000\n\n\
+             [policy.interactive_probe.micro_stagger]\ndelay_ms = {delay_ms}\n\
+             min_competing_reservation_mb = {min_competing_reservation_mb}"
+        ))
+        .expect("micro-stagger host policy")
     }
 
     fn cold_request(id: u64, runner: &str, priority: Priority) -> QueuedRequest {
@@ -1216,6 +1283,200 @@ mod tests {
                 if reason.contains(expected)),
                 "expected {expected}, got {decisions:?}"
             );
+        }
+    }
+
+    #[test]
+    fn micro_stagger_holds_the_interactive_exception_until_its_window_closes() {
+        let cfg = micro_stagger_config(3000, 512);
+        let mut state = SchedulerState::new(base_pressure(14_000));
+        state.enqueue(cold_request(1, "cargo", Priority::Normal));
+        assert!(matches!(
+            decide(&mut state, &cfg, Duration::ZERO)[0],
+            ScheduleDecision::Grant { .. }
+        ));
+        let competing_mb = state
+            .running
+            .values()
+            .next()
+            .expect("cargo lease")
+            .reservation_mb;
+        assert!(
+            competing_mb >= 512,
+            "the cold cargo probe must meet the registered reservation threshold"
+        );
+        state.enqueue(cold_request(2, "pytest", Priority::Interactive));
+
+        for elapsed in [Duration::from_millis(1), Duration::from_millis(2_999)] {
+            let decisions = decide(&mut state, &cfg, elapsed);
+            assert!(
+                matches!(decisions.as_slice(), [ScheduleDecision::UpdateWait { request_id: 2, reason, .. }]
+                    if reason.contains("micro-stagger")),
+                "at {elapsed:?} the exception must still wait: {decisions:?}"
+            );
+        }
+
+        let granted = decide(&mut state, &cfg, Duration::from_millis(3_000));
+        assert!(
+            matches!(
+                granted.as_slice(),
+                [ScheduleDecision::Grant {
+                    request_id: 2,
+                    workers: 4,
+                    ..
+                }]
+            ),
+            "after the window the explicit W must be granted unchanged: {granted:?}"
+        );
+    }
+
+    #[test]
+    fn micro_stagger_needs_a_cold_competitor_above_the_registered_reservation() {
+        let cfg = micro_stagger_config(3000, 2000);
+        // A cold lease below the threshold starts no window.
+        let mut small = SchedulerState::new(base_pressure(14_000));
+        let mut cargo = cold_request(1, "cargo", Priority::Normal);
+        cargo.explicit_workers = Some(1);
+        small.enqueue(cargo);
+        decide(&mut small, &cfg, Duration::ZERO);
+        assert!(
+            small
+                .running
+                .values()
+                .next()
+                .expect("cargo lease")
+                .reservation_mb
+                < 2000,
+            "the fixture competitor must sit below the threshold"
+        );
+        small.enqueue(cold_request(2, "pytest", Priority::Interactive));
+        assert!(matches!(
+            decide(&mut small, &cfg, Duration::from_secs(1))[0],
+            ScheduleDecision::Grant { request_id: 2, .. }
+        ));
+
+        // A warm (history-backed) lease at the same reservation starts no window either.
+        let mut warm = SchedulerState::new(base_pressure(14_000));
+        let mut warm_cargo = cold_request(1, "cargo", Priority::Normal);
+        warm_cargo.memory_model.is_cold_start = false;
+        warm.enqueue(warm_cargo);
+        decide(&mut warm, &cfg, Duration::ZERO);
+        warm.enqueue(cold_request(2, "pytest", Priority::Interactive));
+        assert!(matches!(
+            decide(&mut warm, &cfg, Duration::from_secs(1))[0],
+            ScheduleDecision::Grant { request_id: 2, .. }
+        ));
+    }
+
+    #[test]
+    fn micro_stagger_does_not_override_locks_headroom_or_pressure() {
+        let cfg = micro_stagger_config(1000, 512);
+        let mut state = SchedulerState::new(base_pressure(14_000));
+        let lock = LockKey::try_new("host:database").expect("lock");
+        let mut cargo = cold_request(1, "cargo", Priority::Normal);
+        cargo.locks.push(lock.clone());
+        state.enqueue(cargo);
+        decide(&mut state, &cfg, Duration::ZERO);
+
+        let cases = [
+            (14_000, Some(lock), GateState::Open, "lock"),
+            (6_500, None, GateState::Open, "insufficient headroom"),
+            (14_000, None, GateState::Throttled, "throttled"),
+        ];
+        for (available_mb, lock, gate, expected) in cases {
+            let mut snapshot = state.clone();
+            snapshot.pressure.mem_available_mb = available_mb;
+            snapshot.gate_state = gate;
+            let mut pytest = cold_request(2, "pytest", Priority::Interactive);
+            pytest.locks.extend(lock);
+            snapshot.enqueue(pytest);
+            // The stagger window is already closed at this timestamp, so every gate reports itself.
+            let decisions = decide(&mut snapshot, &cfg, Duration::from_secs(1));
+            assert!(
+                matches!(decisions.as_slice(), [ScheduleDecision::UpdateWait { reason, .. }]
+                    if reason.contains(expected)),
+                "expected {expected}, got {decisions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn emergency_degradation_cannot_shortcut_a_running_micro_stagger() {
+        let mut cfg = micro_stagger_config(5000, 512);
+        cfg.policy.agent_max_queue_wait_sec = 10;
+        let mut state = SchedulerState::new(base_pressure(14_000));
+        // The competing cold-start lease is granted at 6s, so its 5s window is still open at 10s.
+        state.enqueue(cold_request(1, "cargo", Priority::Normal));
+        assert!(matches!(
+            decide(&mut state, &cfg, Duration::from_secs(6))[0],
+            ScheduleDecision::Grant { .. }
+        ));
+        let mut pytest = cold_request(2, "pytest", Priority::Interactive);
+        pytest.explicit_workers = Some(1);
+        pytest.enqueued_at = Duration::ZERO;
+        state.enqueue(pytest.clone());
+        let decisions = decide(&mut state, &cfg, Duration::from_secs(10));
+        assert!(
+            matches!(decisions.as_slice(), [ScheduleDecision::Reject { request_id: 2, reason, .. }]
+                if reason.contains("micro-stagger")),
+            "bounded-wait degradation must not bypass the stagger: {decisions:?}"
+        );
+
+        // Once the window has closed the same emergency conditions degrade normally.
+        let competing_state = state;
+        assert_eq!(
+            try_emergency_degraded(&competing_state, &cfg, &pytest, Duration::from_secs(11)),
+            Some(pytest.memory_model.estimate_mb(1))
+        );
+    }
+
+    #[test]
+    fn micro_stagger_config_serializes_only_when_opted_in() {
+        let cfg = micro_stagger_config(3000, 512);
+        let probe = cfg.policy.interactive_probe.as_ref().expect("probe policy");
+        assert_eq!(
+            probe.micro_stagger,
+            Some(tinycorgi_protocol::config::InteractiveProbeStaggerConfig {
+                delay_ms: 3000,
+                min_competing_reservation_mb: 512,
+            })
+        );
+        let json = serde_json::to_string(&cfg).expect("serialize micro-stagger config");
+        assert_eq!(
+            serde_json::from_str::<HostConfig>(&json).expect("deserialize micro-stagger config"),
+            cfg
+        );
+        let control =
+            serde_json::to_string(&interactive_probe_config(2000)).expect("serialize probe config");
+        assert!(
+            !control.contains("micro_stagger"),
+            "the control policy must serialize exactly as before: {control}"
+        );
+        assert!(!json.contains("micro_stagger\":null"));
+
+        for (toml, expected) in [
+            (
+                "[policy.interactive_probe]\nrunner = 'pytest'\nmax_reservation_mb = 2000\n\n\
+                 [policy.interactive_probe.micro_stagger]\ndelay_ms = 0\n\
+                 min_competing_reservation_mb = 512",
+                "must be >= 1 ms",
+            ),
+            (
+                "[policy.interactive_probe]\nrunner = 'pytest'\nmax_reservation_mb = 2000\n\n\
+                 [policy.interactive_probe.micro_stagger]\ndelay_ms = 3000\n\
+                 min_competing_reservation_mb = 63",
+                "must be >= 64 MB",
+            ),
+            (
+                "[policy]\nagent_max_queue_wait_sec = 5\n\n[policy.interactive_probe]\n\
+                 runner = 'pytest'\nmax_reservation_mb = 2000\n\n\
+                 [policy.interactive_probe.micro_stagger]\ndelay_ms = 5000\n\
+                 min_competing_reservation_mb = 512",
+                "must stay below policy.agent_max_queue_wait_sec",
+            ),
+        ] {
+            let error = HostConfig::from_toml_str(toml).expect_err("invalid stagger policy");
+            assert!(error.to_string().contains(expected), "{error}");
         }
     }
 

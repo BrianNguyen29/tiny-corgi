@@ -114,6 +114,17 @@ impl HostConfig {
         }
         if let Some(probe) = &self.policy.interactive_probe {
             probe.validate()?;
+            if let Some(stagger) = &probe.micro_stagger
+                && stagger.delay_ms >= self.policy.agent_max_queue_wait_sec.saturating_mul(1000)
+            {
+                return Err(ConfigError::Validation {
+                    field: "policy.interactive_probe.micro_stagger.delay_ms",
+                    reason:
+                        "must stay below policy.agent_max_queue_wait_sec so the stagger cannot \
+                             outlive the bounded wait"
+                            .to_string(),
+                });
+            }
         }
         if self.policy.default_deadline_sec < 10 {
             return Err(ConfigError::Validation {
@@ -276,6 +287,9 @@ pub struct InteractiveProbeConfig {
     pub runner: String,
     /// Maximum estimated reservation at the worker count that would be granted.
     pub max_reservation_mb: u64,
+    /// Optional experimental micro-stagger for the exception (`R1`); absent by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub micro_stagger: Option<InteractiveProbeStaggerConfig>,
 }
 
 impl InteractiveProbeConfig {
@@ -294,6 +308,48 @@ impl InteractiveProbeConfig {
         if self.max_reservation_mb < 64 {
             return Err(ConfigError::Validation {
                 field: "policy.interactive_probe.max_reservation_mb",
+                reason: "must be >= 64 MB".into(),
+            });
+        }
+        if let Some(stagger) = &self.micro_stagger {
+            stagger.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Experimental host-only micro-stagger for the interactive probe exception (`R1`).
+///
+/// The exception normally overlaps one interactive cold start with the single cold-start probe
+/// slot as soon as one probe is live. When set, the exception instead waits until `delay_ms` has
+/// elapsed since a competing cold-start lease with at least `min_competing_reservation_mb` of
+/// reservation was granted. The delay is measured on the caller-supplied monotonic clock from the
+/// competing grant: it never delays a job that is not using the exception, it never extends past
+/// its window, and after the window the exception is identical to the un-staggered policy. The
+/// scheduler does not retain the priority of a running lease, so the competing lease is identified
+/// by its cold-start flag and reservation rather than by treating every classified cold start as
+/// heavy. The daemon re-runs `decide` on enqueue, heartbeat, pressure sample and a `<= 250 ms`
+/// tick, so a grant can be released up to one wake after the window closes, never early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InteractiveProbeStaggerConfig {
+    /// Window in milliseconds after a competing cold-start grant before the exception may grant.
+    pub delay_ms: u64,
+    /// Minimum reservation in megabytes for a competing cold-start lease to start the window.
+    pub min_competing_reservation_mb: u64,
+}
+
+impl InteractiveProbeStaggerConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.delay_ms == 0 {
+            return Err(ConfigError::Validation {
+                field: "policy.interactive_probe.micro_stagger.delay_ms",
+                reason: "must be >= 1 ms (omit micro_stagger to disable the stagger)".into(),
+            });
+        }
+        if self.min_competing_reservation_mb < 64 {
+            return Err(ConfigError::Validation {
+                field: "policy.interactive_probe.micro_stagger.min_competing_reservation_mb",
                 reason: "must be >= 64 MB".into(),
             });
         }
