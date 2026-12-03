@@ -6,6 +6,9 @@
 //! `tinycorgi run --no-autostart` against a fresh daemon/database so the admission decision is
 //! the real product path. Every accepted job is verified against its applied sysfs limits and
 //! ancestor chain before the round is considered eligible.
+//!
+//! The slice topology, sysfs readers, and scheduler-trace parsing below are shared with the
+//! `B-MATCH` mixed-workload follow-up (`super::mixed`); their behavior here is unchanged.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -51,7 +54,9 @@ on_daemon_unavailable = "fail"
 "#;
 
 /// `docs/BENCHMARKS_AND_TESTING.md` requires at least 40 successful probe ticks per arm.
-const MIN_PROBE_TICKS: usize = 40;
+pub(super) const MIN_PROBE_TICKS: usize = 40;
+/// Scope units this comparison creates, or that the product creates on its behalf.
+const SCOPE_PREFIXES: [&str; 2] = ["c1-", "tinycorgi-"];
 /// Number of identical workload copies released in every arm.
 const JOB_COUNT: usize = 3;
 /// Distinct sessions keep the three copies independent agents for the daemon arm.
@@ -149,15 +154,15 @@ const ORDERS: [&[AdmissionArm]; 6] = {
 
 /// Canonical shared slice supplied by the operator, with limits read from the live kernel.
 #[derive(Debug, Clone, Serialize)]
-struct SharedSlice {
-    path: PathBuf,
-    name: String,
-    limits: ScopeLimits,
-    ancestors: BTreeMap<PathBuf, ScopeLimits>,
+pub(super) struct SharedSlice {
+    pub(super) path: PathBuf,
+    pub(super) name: String,
+    pub(super) limits: ScopeLimits,
+    pub(super) ancestors: BTreeMap<PathBuf, ScopeLimits>,
 }
 
 impl SharedSlice {
-    fn resolve(raw: &Path) -> anyhow::Result<Self> {
+    pub(super) fn resolve(raw: &Path) -> anyhow::Result<Self> {
         let path = raw
             .canonicalize()
             .with_context(|| format!("resolve shared slice {}", raw.display()))?;
@@ -236,15 +241,15 @@ fn slice_name_from_path(path: &Path) -> anyhow::Result<String> {
 
 /// Applied cgroup limits including CPU weight, read back from sysfs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct ScopeLimits {
-    high: Option<String>,
-    max: Option<String>,
-    swap_max: Option<String>,
-    cpu_weight: Option<String>,
+pub(super) struct ScopeLimits {
+    pub(super) high: Option<String>,
+    pub(super) max: Option<String>,
+    pub(super) swap_max: Option<String>,
+    pub(super) cpu_weight: Option<String>,
 }
 
 impl ScopeLimits {
-    fn read(group: &Path) -> Self {
+    pub(super) fn read(group: &Path) -> Self {
         let read = |file| {
             fs::read_to_string(group.join(file))
                 .ok()
@@ -259,18 +264,18 @@ impl ScopeLimits {
     }
 }
 
-fn parse_limit(value: Option<&str>) -> Option<u64> {
+pub(super) fn parse_limit(value: Option<&str>) -> Option<u64> {
     match value? {
         "max" => Some(u64::MAX),
         bytes => bytes.parse().ok(),
     }
 }
 
-fn bytes(mib: u64) -> String {
+pub(super) fn bytes(mib: u64) -> String {
     mib.saturating_mul(1024 * 1024).to_string()
 }
 
-fn ancestor_limits(scope: &Path) -> BTreeMap<PathBuf, ScopeLimits> {
+pub(super) fn ancestor_limits(scope: &Path) -> BTreeMap<PathBuf, ScopeLimits> {
     scope
         .ancestors()
         .skip(1)
@@ -283,18 +288,18 @@ fn ancestor_limits(scope: &Path) -> BTreeMap<PathBuf, ScopeLimits> {
 
 /// Shared-slice counters sampled around each arm.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-struct SharedCounters {
-    memory_current_mib: Option<u64>,
-    memory_peak_mib: Option<u64>,
-    high_events: Option<u64>,
-    max_events: Option<u64>,
-    oom_kill_events: Option<u64>,
-    pgscan_pages: Option<u64>,
-    pgsteal_pages: Option<u64>,
+pub(super) struct SharedCounters {
+    pub(super) memory_current_mib: Option<u64>,
+    pub(super) memory_peak_mib: Option<u64>,
+    pub(super) high_events: Option<u64>,
+    pub(super) max_events: Option<u64>,
+    pub(super) oom_kill_events: Option<u64>,
+    pub(super) pgscan_pages: Option<u64>,
+    pub(super) pgsteal_pages: Option<u64>,
 }
 
 impl SharedCounters {
-    fn read(group: &Path) -> Self {
+    pub(super) fn read(group: &Path) -> Self {
         let events = fs::read_to_string(group.join("memory.events")).ok();
         let stat = fs::read_to_string(group.join("memory.stat")).ok();
         let read_mib = |name| {
@@ -326,23 +331,33 @@ fn counter(raw: &str, name: &str) -> Option<u64> {
 
 /// Grant the scheduler must derive for an explicit `-j N` cold-start `cargo` job.
 #[derive(Debug, Clone, Serialize)]
-struct PredictedJob {
-    runner: &'static str,
-    workers: u32,
-    reservation_mb: u64,
-    memory_high_mib: u64,
-    memory_max_mib: u64,
-    cpu_weight: u32,
-    memory_swap_max: &'static str,
-    memory_reserve_mb: u64,
-    max_managed_memory_pct: u8,
-    model: MemoryModel,
+pub(super) struct PredictedJob {
+    pub(super) runner: &'static str,
+    pub(super) workers: u32,
+    pub(super) reservation_mb: u64,
+    pub(super) memory_high_mib: u64,
+    pub(super) memory_max_mib: u64,
+    pub(super) cpu_weight: u32,
+    pub(super) memory_swap_max: &'static str,
+    pub(super) memory_reserve_mb: u64,
+    pub(super) max_managed_memory_pct: u8,
+    pub(super) model: MemoryModel,
 }
 
 impl PredictedJob {
     fn derive(cfg: &HostConfig, workers: u32) -> Self {
+        Self::derive_for(cfg, RUNNER, Priority::Normal, workers)
+    }
+
+    /// Predicts the grant for an explicit worker count on `runner` at `priority`.
+    pub(super) fn derive_for(
+        cfg: &HostConfig,
+        runner: &'static str,
+        priority: Priority,
+        workers: u32,
+    ) -> Self {
         let model = MemoryModel::from_history_or_prior(
-            RUNNER,
+            runner,
             &[],
             None,
             cfg.host.default_max_workers,
@@ -352,12 +367,12 @@ impl PredictedJob {
         let memory_high_mib = (reservation_mb.saturating_mul(120) / 100).max(reservation_mb);
         let memory_max_mib = (reservation_mb.saturating_mul(150) / 100).max(memory_high_mib);
         Self {
-            runner: RUNNER,
+            runner,
             workers,
             reservation_mb,
             memory_high_mib,
             memory_max_mib,
-            cpu_weight: Priority::Normal.linux_cpu_weight(),
+            cpu_weight: priority.linux_cpu_weight(),
             memory_swap_max: "max",
             memory_reserve_mb: cfg.host.memory_reserve_mb,
             max_managed_memory_pct: cfg.host.max_managed_memory_pct,
@@ -478,24 +493,24 @@ struct LeaseProbeRecord {
 }
 
 #[derive(Debug, Serialize)]
-struct GrantRecord {
-    lease_id: String,
-    session_id: String,
-    workers: u32,
-    reservation_mb: u64,
-    memory_high_mb: u64,
-    memory_max_mb: u64,
-    cpu_weight: u32,
-    degraded_mode: bool,
+pub(super) struct GrantRecord {
+    pub(super) lease_id: String,
+    pub(super) session_id: String,
+    pub(super) workers: u32,
+    pub(super) reservation_mb: u64,
+    pub(super) memory_high_mb: u64,
+    pub(super) memory_max_mb: u64,
+    pub(super) cpu_weight: u32,
+    pub(super) degraded_mode: bool,
 }
 
 #[derive(Debug, Serialize)]
-struct SchedulerAudit {
-    trace: PathBuf,
-    steps: usize,
-    complete: bool,
-    grants: Vec<GrantRecord>,
-    errors: Vec<String>,
+pub(super) struct SchedulerAudit {
+    pub(super) trace: PathBuf,
+    pub(super) steps: usize,
+    pub(super) complete: bool,
+    pub(super) grants: Vec<GrantRecord>,
+    pub(super) errors: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -929,7 +944,7 @@ async fn run_arm_jobs(
 }
 
 async fn verify_scope_cleanup(slice: &Path, record: &mut ArmRecord) {
-    let remaining = wait_for_scope_cleanup(slice, Duration::from_secs(3)).await;
+    let remaining = wait_for_scope_cleanup(slice, &SCOPE_PREFIXES, Duration::from_secs(3)).await;
     if remaining.is_empty() {
         return;
     }
@@ -945,7 +960,8 @@ async fn verify_scope_cleanup(slice: &Path, record: &mut ArmRecord) {
             stop_unit(unit).await;
         }
     }
-    record.leftover_scopes = wait_for_scope_cleanup(slice, Duration::from_secs(2)).await;
+    record.leftover_scopes =
+        wait_for_scope_cleanup(slice, &SCOPE_PREFIXES, Duration::from_secs(2)).await;
     if !record.leftover_scopes.is_empty() {
         record.errors.push(format!(
             "scopes remain under shared slice: {:?}",
@@ -1310,11 +1326,11 @@ async fn observe_scope(
 }
 
 /// A scope may only be killed when the kernel path is a direct child of the dedicated slice.
-fn is_dedicated_scope(scope: &Path, slice: &Path) -> bool {
+pub(super) fn is_dedicated_scope(scope: &Path, slice: &Path) -> bool {
     scope.parent() == Some(slice)
 }
 
-async fn stop_scope(scope: Option<&Path>, unit: Option<&str>, slice: &Path) {
+pub(super) async fn stop_scope(scope: Option<&Path>, unit: Option<&str>, slice: &Path) {
     if let Some(unit) = unit {
         stop_unit(unit).await;
     }
@@ -1326,7 +1342,7 @@ async fn stop_scope(scope: Option<&Path>, unit: Option<&str>, slice: &Path) {
     }
 }
 
-async fn stop_unit(unit: &str) {
+pub(super) async fn stop_unit(unit: &str) {
     let _ = tokio::time::timeout(
         Duration::from_secs(3),
         Command::new("systemctl")
@@ -1339,7 +1355,7 @@ async fn stop_unit(unit: &str) {
     .await;
 }
 
-async fn read_trace_retry<T: serde::de::DeserializeOwned>(
+pub(super) async fn read_trace_retry<T: serde::de::DeserializeOwned>(
     path: &Path,
     attempts: usize,
 ) -> Option<T> {
@@ -1352,14 +1368,18 @@ async fn read_trace_retry<T: serde::de::DeserializeOwned>(
     None
 }
 
-fn read_trace<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+pub(super) fn read_trace<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
-async fn wait_for_scope_cleanup(slice: &Path, limit: Duration) -> Vec<String> {
+pub(super) async fn wait_for_scope_cleanup(
+    slice: &Path,
+    prefixes: &[&str],
+    limit: Duration,
+) -> Vec<String> {
     let deadline = tokio::time::Instant::now() + limit;
     loop {
-        let leftovers = leftover_scopes(slice);
+        let leftovers = leftover_scopes(slice, prefixes);
         if leftovers.is_empty() || tokio::time::Instant::now() >= deadline {
             return leftovers;
         }
@@ -1367,7 +1387,7 @@ async fn wait_for_scope_cleanup(slice: &Path, limit: Duration) -> Vec<String> {
     }
 }
 
-fn leftover_scopes(slice: &Path) -> Vec<String> {
+pub(super) fn leftover_scopes(slice: &Path, prefixes: &[&str]) -> Vec<String> {
     let Ok(entries) = fs::read_dir(slice) else {
         return Vec::new();
     };
@@ -1375,7 +1395,7 @@ fn leftover_scopes(slice: &Path) -> Vec<String> {
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let ours = name.starts_with("c1-") || name.starts_with("tinycorgi-");
+            let ours = prefixes.iter().any(|prefix| name.starts_with(prefix));
             let scope = Path::new(&name)
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("scope"));
@@ -1386,7 +1406,8 @@ fn leftover_scopes(slice: &Path) -> Vec<String> {
     leftovers
 }
 
-fn audit_scheduler_trace(path: &Path, record: &ArmRecord) -> SchedulerAudit {
+/// Parses the scheduler trace into raw grant records without judging any arm's jobs.
+pub(super) fn read_scheduler_trace(path: &Path) -> SchedulerAudit {
     let mut audit = SchedulerAudit {
         trace: path.to_path_buf(),
         steps: 0,
@@ -1464,6 +1485,11 @@ fn audit_scheduler_trace(path: &Path, record: &ArmRecord) -> SchedulerAudit {
             .errors
             .push("scheduler trace has no valid end marker".into());
     }
+    audit
+}
+
+fn audit_scheduler_trace(path: &Path, record: &ArmRecord) -> SchedulerAudit {
+    let mut audit = read_scheduler_trace(path);
     for job in &record.jobs {
         let Some(lease) = job.lease_id.as_deref() else {
             audit
@@ -1481,9 +1507,15 @@ fn audit_scheduler_trace(path: &Path, record: &ArmRecord) -> SchedulerAudit {
     audit
 }
 
+/// Every ancestor limit of the shared slice plus the slice itself, as read at preflight.
+pub(super) fn scope_topology(slice: &SharedSlice) -> BTreeMap<PathBuf, ScopeLimits> {
+    let mut topology = slice.ancestors.clone();
+    topology.insert(slice.path.clone(), slice.limits.clone());
+    topology
+}
+
 fn verify_arm(ctx: &ArmContext<'_>, record: &mut ArmRecord) {
-    let mut expected_ancestors = ctx.slice.ancestors.clone();
-    expected_ancestors.insert(ctx.slice.path.clone(), ctx.slice.limits.clone());
+    let expected_ancestors = scope_topology(ctx.slice);
     let expected_high = bytes(ctx.predicted.memory_high_mib);
     let expected_max = bytes(ctx.predicted.memory_max_mib);
     let expected_weight = ctx.predicted.cpu_weight.to_string();

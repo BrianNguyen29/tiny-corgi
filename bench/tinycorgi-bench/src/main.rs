@@ -91,6 +91,9 @@ enum Commands {
     /// Compare preset one-slot, preset concurrent, and daemon admission on a shared cgroup slice.
     #[cfg(target_os = "linux")]
     CompareAdmission(experiment::admission::CompareAdmissionArgs),
+    /// Compare preset one/two-slot, preset concurrent, and daemon admission over real mixed jobs.
+    #[cfg(target_os = "linux")]
+    CompareMixedAdmission(experiment::mixed::CompareMixedAdmissionArgs),
     /// Compare a finite Linux `MemoryHigh` with an unlimited threshold under the same hard and swap caps.
     #[cfg(target_os = "linux")]
     CompareMemoryHigh(experiment::memory_high::CompareMemoryHighArgs),
@@ -363,6 +366,8 @@ async fn main() -> ExitCode {
         Commands::ComparePresets(args) => experiment::presets::run(&args).await,
         #[cfg(target_os = "linux")]
         Commands::CompareAdmission(args) => Box::pin(experiment::admission::run(&args)).await,
+        #[cfg(target_os = "linux")]
+        Commands::CompareMixedAdmission(args) => Box::pin(experiment::mixed::run(&args)).await,
         #[cfg(target_os = "linux")]
         Commands::CompareMemoryHigh(args) => experiment::memory_high::run(&args).await,
         Commands::LeaseProbe => return run_lease_probe(),

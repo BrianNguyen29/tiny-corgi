@@ -1,0 +1,144 @@
+name: Mixed workload admission comparison
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        type: string
+        default: reference
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Validation mode
+        type: choice
+        default: reference
+        options: [smoke, reference]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    env:
+      TINYCORGI_SLICE: tinycorgi_mixed_reference.slice
+      BENCH_MODE: ${{ inputs.mode }}
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      RUST_FIXTURE_REV: 0621a9a44376a784dd927e312c533f65b91d2b19
+      PYTHON_FIXTURE_REV: 096c8d42545d3b68ea21a4f890fb2b2d8979c0bd
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - name: Prepare the VM and verify the shared cgroup
+        shell: bash
+        run: |
+          systemd-detect-virt --vm
+          test "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs
+          test "$(nproc)" -ge 4
+          awk '/MemTotal:/ { seen = 1; if ($2 < 14 * 1024 * 1024) exit 1 } END { if (!seen) exit 1 }' /proc/meminfo
+          if ! awk '/SwapTotal:/ { exit !($2 >= 2048 * 1024) }' /proc/meminfo; then
+              swap_file="$RUNNER_TEMP/mixed.swap"
+              (umask 077; fallocate -l 3G "$swap_file")
+              sudo mkswap "$swap_file"
+              sudo swapon "$swap_file"
+          fi
+          sudo loginctl enable-linger "$(id -un)"
+          sudo systemctl start "user@$(id -u).service"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          unit_dir="$XDG_RUNTIME_DIR/systemd/user"
+          mkdir -p "$unit_dir"
+          printf '[Slice]\nMemoryHigh=infinity\nMemoryMax=9600M\nMemorySwapMax=2048M\n' > "$unit_dir/$TINYCORGI_SLICE"
+          systemctl --user daemon-reload
+          systemctl --user start "$TINYCORGI_SLICE"
+          scope="/sys/fs/cgroup$(systemctl --user show --property=ControlGroup --value "$TINYCORGI_SLICE")"
+          test "$(<"$scope/memory.high")" = max
+          test "$(<"$scope/memory.max")" = 10066329600
+          test "$(<"$scope/memory.swap.max")" = 2147483648
+          {
+              echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR"
+              echo "DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS"
+              echo "SHARED_SLICE=$scope"
+          } >> "$GITHUB_ENV"
+      - name: Prepare pinned public workloads and build the harness
+        shell: bash
+        run: |
+          base="$RUNNER_TEMP/mixed-fixtures"
+          mkdir -p "$base"
+          checkout_fixture() {
+              local repo=$1 revision=$2 destination=$3
+              git init -q "$destination"
+              git -C "$destination" fetch -q --depth=1 "$repo" "$revision"
+              git -C "$destination" checkout -q --detach FETCH_HEAD
+              test "$(git -C "$destination" rev-parse HEAD)" = "$revision"
+          }
+          checkout_fixture https://github.com/BrianNguyen29/tiny-corgi.git "$RUST_FIXTURE_REV" "$base/rust"
+          checkout_fixture https://github.com/pallets/itsdangerous.git "$PYTHON_FIXTURE_REV" "$base/itsdangerous"
+          rustup toolchain install 1.100.0 --profile minimal
+          cargo +1.100.0 fetch --locked --manifest-path "$base/rust/Cargo.toml"
+          cargo +1.100.0 build --release --locked -p tinycorgi -p tinycorgi-bench
+          python3 -m venv "$base/venv"
+          "$base/venv/bin/pip" install --disable-pip-version-check \
+              pytest==9.2.0 pytest-xdist==3.8.0 execnet==2.1.2 \
+              freezegun==1.5.5 python-dateutil==2.9.0.post0 six==1.17.0 \
+              iniconfig==2.3.1 packaging==26.4 pluggy==1.7.0 pygments==2.21.0
+          {
+              uname -r
+              nproc
+              awk '/^(MemTotal|SwapTotal):/' /proc/meminfo
+              rustc +1.100.0 -Vv
+              "$base/venv/bin/python" --version
+              "$base/venv/bin/pip" freeze
+              git -C "$base/rust" rev-parse HEAD
+              sha256sum "$base/rust/Cargo.lock"
+              git -C "$base/itsdangerous" rev-parse HEAD
+          } >"$RUNNER_TEMP/mixed-provenance.log"
+      - name: Measure the four matched arms
+        shell: bash
+        run: |
+          base="$RUNNER_TEMP/mixed-fixtures"
+          python3 - "$base" "$(command -v cargo)" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          base, cargo = Path(sys.argv[1]), sys.argv[2]
+          jobs = [
+              dict(label="cli_tests_build", runner="cargo", cwd="rust", argv=[
+                  cargo, "test", "--offline", "--locked", "--no-run",
+                  "-p", "tinycorgi", "--target-dir", "${scratch}/cli",
+              ]),
+              dict(label="core_tests_build", runner="cargo", cwd="rust", argv=[
+                  cargo, "test", "--offline", "--locked", "--no-run",
+                  "-p", "tinycorgi-core", "--target-dir", "${scratch}/core",
+              ]),
+              dict(label="pytest_interactive", runner="pytest", priority="interactive",
+                   cwd="itsdangerous", argv=[str(base / "venv/bin/pytest"), "-q", "-p",
+                       "xdist.plugin", "-p", "no:cacheprovider", "-o", "pythonpath=src"]),
+          ]
+          case = dict(label="tinycorgi-cold-and-itsdangerous", jobs=jobs)
+          (base / "case.json").write_text(json.dumps(case, indent=2))
+          PY
+          rounds=4
+          if [[ "$BENCH_MODE" == smoke ]]; then rounds=1; fi
+          ./target/release/tinycorgi-bench compare-mixed-admission \
+              --shared-slice "$SHARED_SLICE" --case "$base/case.json" --out "$RUNNER_TEMP/mixed" \
+              --scratch-dir "$base/scratch" \
+              --mode "$BENCH_MODE" --repeat "$rounds" --workers 4 --probe-interval-ms 400 \
+              --timeout-secs 360 --settle-secs 120 --p95-ratio-limit 1.05 --makespan-ratio-limit 0.90
+      - name: Stop the shared slice
+        if: always() && env.SHARED_SLICE != ''
+        run: systemctl --user stop "$TINYCORGI_SLICE"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: mixed-admission-${{ inputs.mode }}
+          path: |
+            ${{ runner.temp }}/mixed/
+            ${{ runner.temp }}/mixed-fixtures/case.json
+            ${{ runner.temp }}/mixed-provenance.log
+          if-no-files-found: warn
+          retention-days: 7

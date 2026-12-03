@@ -26,6 +26,7 @@ use crate::{
 
 pub(crate) mod admission;
 pub(crate) mod memory_high;
+pub(crate) mod mixed;
 pub(crate) mod presets;
 mod probe;
 mod scenario;
