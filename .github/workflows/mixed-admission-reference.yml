@@ -10,8 +10,8 @@ on:
         type: string
         default: mixed
       stagger_ms:
-        type: number
-        default: 3000
+        type: string
+        default: '3000'
   workflow_dispatch:
     inputs:
       mode:
@@ -26,8 +26,8 @@ on:
         options: [mixed, interactive-batch, interactive-delayed, interactive-stagger-cargo-first, interactive-stagger-interactive-first]
       stagger_ms:
         description: Delay in milliseconds for the micro-stagger treatment
-        type: number
-        default: 3000
+        type: string
+        default: '3000'
 
 permissions:
   contents: read

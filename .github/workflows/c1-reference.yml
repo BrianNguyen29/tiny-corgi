@@ -15,8 +15,8 @@ on:
         options: [smoke, reference]
       stagger_ms:
         description: Delay in milliseconds for the micro-stagger treatment
-        type: number
-        default: 3000
+        type: string
+        default: '3000'
       round:
         description: Reference order to repeat (0 runs all six)
         type: number
