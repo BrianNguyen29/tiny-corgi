@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+# Compare matched peer I/O weights on an already delegated Linux systemd user manager.
+set -euo pipefail
+umask 077
+cli=$(realpath -- "${1:?path to tinycorgi}")
+mkdir -- "${2:?new output/work directory on the test device}"
+cd -- "$2"
+work=$PWD
+"$cli" doctor --json > host.json
+controller=$(python3 - <<'PY'
+import json
+info = json.load(open('host.json'))['cgroup']
+controls = info.get('latency_controls') or {}
+if controls.get('io_weight_exposed') and controls.get('io_stat_readable'):
+    print(controls.get('workspace_block_device') or '')
+PY
+)
+if [[ -z "$controller" ]]; then
+    printf '%s\n' '{"status":"INCOMPLETE","reason":"missing delegated io.weight, readable io.stat or workspace block device"}' > report.json
+    exit 0
+fi
+suffix=$(basename "$(mktemp -d "$work/units.XXXXXX")" | tr '.' '_')
+slice="tinycorgi_io_${suffix}.slice"
+probe="${slice%.slice}_probe.scope"
+load="${slice%.slice}_load.scope"
+unit_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/systemd/user"
+mkdir -p -- "$unit_dir"
+slice_file="$unit_dir/$slice"
+(set -o noclobber; printf '[Slice]\nIOAccounting=yes\n' > "$slice_file")
+cleanup() {
+    systemctl --user stop "$probe" "$load" "$slice" >/dev/null 2>&1 || true
+    rm -f -- "$slice_file"
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Each writer uses a private file and an identical fixed count of writes/fsyncs in every arm.
+python_tool="$work/io_fixture.py"
+cat > "$python_tool" <<'PY'
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+role = sys.argv[1]
+if role == 'sample':
+    parent, device, probe, load = sys.argv[2:]
+    while True:
+        scopes = {}
+        for scope in (probe, load):
+            try:
+                root = Path(parent) / scope
+                stat = next((line for line in (root / 'io.stat').read_text().splitlines()
+                             if line.split()[0] == device), None)
+                scopes[scope] = dict(stat=stat, weight=(root / 'io.weight').read_text().strip())
+            except FileNotFoundError:
+                scopes[scope] = None
+        print(json.dumps(dict(ns=time.monotonic_ns(), scopes=scopes)), flush=True)
+        if (Path.cwd() / 'done').exists():
+            break
+        time.sleep(0.1)
+    sys.exit(0)
+
+barrier = Path.cwd() / 'release'
+(Path.cwd() / ('ready-' + role)).touch()
+start = time.monotonic()
+while not barrier.exists():
+    if time.monotonic() - start > 10:
+        sys.exit('peer failed to become ready')
+    time.sleep(0.01)
+count, block = (160, 4096) if role == 'probe' else (160, 1024**2)
+payload = bytes(block)
+started = time.monotonic_ns()
+latencies = []
+with open(role + '.data', 'wb', buffering=0) as f:
+    for _ in range(count):
+        before = time.monotonic_ns()
+        if f.write(payload) != len(payload):
+            sys.exit('short write')
+        os.fsync(f.fileno())
+        latencies.append(time.monotonic_ns() - before)
+finished = time.monotonic_ns()
+print(json.dumps(dict(started_ns=started, finished_ns=finished, latencies_ns=latencies)))
+# Keep counters readable long enough for the parent to capture the final device row.
+time.sleep(0.4)
+PY
+
+systemctl --user daemon-reload
+systemctl --user start "$slice"
+parent="/sys/fs/cgroup$(systemctl --user show --property=ControlGroup --value "$slice")"
+if [[ ! -r "$parent/io.stat" || ! -r "$parent/io.weight" ]]; then
+    printf '%s\n' '{"status":"INCOMPLETE","reason":"I/O controller unavailable at the dedicated slice"}' > report.json
+    exit 0
+fi
+for pair in 1 2 3 4; do
+    order=(100 1000)
+    if (( pair % 2 == 0 )); then order=(1000 100); fi
+    for weight in "${order[@]}"; do
+        arm="$work/pair-$pair-$weight"
+        mkdir "$arm"
+        (
+            cd "$arm"
+            timeout 45 python3 -u "$python_tool" sample "$parent" "$controller" "$probe" "$load" > io-stat.jsonl &
+            sampler_pid=$!
+            timeout 35 systemd-run --user --scope --quiet --unit="$probe" --slice="$slice" -p "IOWeight=$weight" python3 "$python_tool" probe > probe.json 2> probe.stderr &
+            probe_pid=$!
+            timeout 35 systemd-run --user --scope --quiet --unit="$load" --slice="$slice" -p IOWeight=100 python3 "$python_tool" load > load.json 2> load.stderr &
+            load_pid=$!
+            for (( attempt=0; attempt<100; attempt++ )); do
+                [[ -f ready-probe && -f ready-load ]] && break
+                sleep 0.05
+            done
+            if [[ -f ready-probe && -f ready-load ]]; then touch release; fi
+            probe_status=0
+            load_status=0
+            wait "$probe_pid" || probe_status=$?
+            wait "$load_pid" || load_status=$?
+            touch done
+            wait "$sampler_pid"
+            printf '%s %s\n' "$probe_status" "$load_status" > statuses
+            systemctl --user stop "$probe" "$load" >/dev/null 2>&1 || true
+            rm -f -- probe.data load.data
+        )
+    done
+done
+python3 - "$controller" "$probe" "$load" <<'PY'
+import json, math, sys
+from pathlib import Path
+
+device, probe_scope, load_scope = sys.argv[1:]
+arms = {}
+for path in sorted(Path.cwd().glob('pair-*')):
+    pair, weight = map(int, path.name.split('-')[1:])
+    data = dict(pair=pair, probe_weight=weight, eligible=False)
+    arms[(pair, weight)] = data
+    try:
+        if (path / 'statuses').read_text().split() != ['0', '0']:
+            raise ValueError('peer workload failed')
+        probe = json.loads((path / 'probe.json').read_text())
+        load = json.loads((path / 'load.json').read_text())
+        lo = max(probe['started_ns'], load['started_ns'])
+        hi = min(probe['finished_ns'], load['finished_ns'])
+        if lo >= hi:
+            raise ValueError('no simultaneous peer activity')
+        stat = [json.loads(line)['scopes'] for line in (path / 'io-stat.jsonl').read_text().splitlines()]
+        for role, expected in ((probe_scope, weight), (load_scope, 100)):
+            rows = [sample[role] for sample in stat if sample[role] and sample[role]['stat']]
+            if not rows or not any(int(dict(field.split('=') for field in row['stat'].split()[1:]).get('wbytes', 0)) > 0 for row in rows):
+                raise ValueError('no peer writes recorded for workspace device')
+            if not any(row['weight'] == f'default {expected}' for row in rows):
+                raise ValueError('requested weight not verified')
+        latencies = sorted(probe['latencies_ns'])
+        if len(latencies) != 160:
+            raise ValueError('incomplete write/fsync samples')
+        data.update(eligible=True, p95_ns=latencies[math.ceil(0.95 * (len(latencies) - 1))],
+                    overlap_ns=hi - lo, makespan_ns=max(probe['finished_ns'], load['finished_ns'])
+                    - min(probe['started_ns'], load['started_ns']))
+    except (OSError, ValueError, KeyError) as error:
+        data['reason'] = str(error)
+pairs = []
+for pair in range(1, 5):
+    base = arms.get((pair, 100))
+    treatment = arms.get((pair, 1000))
+    if base and treatment and base['eligible'] and treatment['eligible']:
+        pairs.append(dict(pair=pair, p95=treatment['p95_ns'] / base['p95_ns'],
+                          makespan=treatment['makespan_ns'] / base['makespan_ns']))
+report = dict(status='MEASURED' if len(pairs) == 4 else 'INCOMPLETE', workspace_device=device,
+              arms=list(arms.values()), pairs=pairs)
+Path('report.json').write_text(json.dumps(report, indent=2) + '\n')
+PY

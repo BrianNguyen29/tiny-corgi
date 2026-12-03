@@ -26,7 +26,7 @@ for group in ('a', 'b'):
         (leaf / 'src/lib.rs').write_text('pub fn leaf() {}\n')
         (leaf / 'Cargo.toml').write_text(f'[package]\nname="{name}"\nversion="0.0.0"\nedition="2024"\n')
         dependencies.append(f'{name} = {{ path = "{name}" }}')
-    (repo / 'Cargo.toml').write_text(f'[package]\nname="root_{group}"\nversion="0.0.0"\nedition="2024"\n[dependencies]\n' + '\n'.join(dependencies) + '\n')
+    (repo / 'Cargo.toml').write_text(f'[workspace]\n[package]\nname="root_{group}"\nversion="0.0.0"\nedition="2024"\n[dependencies]\n' + '\n'.join(dependencies) + '\n')
 PY
 printf '%s\n' '#!/usr/bin/env python3' 'import os, subprocess, sys, time' 'cmd = sys.argv[1:]' 'name = cmd[cmd.index("--crate-name") + 1] if "--crate-name" in cmd else ""' 'if name.startswith("leaf_"):' '    with open(os.environ["TC_JOBSERVER_EVENTS"], "a") as out: print(time.monotonic_ns(), "start", name, file=out)' '    time.sleep(0.35)' '    try:' '        sys.exit(subprocess.call(cmd, close_fds=False))' '    finally:' '        with open(os.environ["TC_JOBSERVER_EVENTS"], "a") as out: print(time.monotonic_ns(), "end", name, file=out)' 'os.execv(cmd[0], cmd)' >"$RUSTC_WRAPPER"
 chmod +x "$RUSTC_WRAPPER"

@@ -158,18 +158,23 @@ fn profiles(report: &Report, high_mib: u64) -> (Vec<[Profile; 2]>, usize) {
 
 fn aggregate_peak([first, second]: &[Profile; 2], offset_ms: u64) -> u64 {
     // Each profile is piecewise constant between samples and at release/exit boundaries.
-    [0, offset_ms, first.duration_ms, offset_ms + second.duration_ms]
-        .into_iter()
-        .chain(first.samples.iter().map(|sample| sample.0))
-        .chain(second.samples.iter().map(|sample| offset_ms + sample.0))
-        .map(|t| {
-            first.charge_at(t).saturating_add(
-                t.checked_sub(offset_ms)
-                    .map_or(0, |since_start| second.charge_at(since_start)),
-            )
-        })
-        .max()
-        .unwrap_or(0)
+    [
+        0,
+        offset_ms,
+        first.duration_ms,
+        offset_ms + second.duration_ms,
+    ]
+    .into_iter()
+    .chain(first.samples.iter().map(|sample| sample.0))
+    .chain(second.samples.iter().map(|sample| offset_ms + sample.0))
+    .map(|t| {
+        first.charge_at(t).saturating_add(
+            t.checked_sub(offset_ms)
+                .map_or(0, |since_start| second.charge_at(since_start)),
+        )
+    })
+    .max()
+    .unwrap_or(0)
 }
 
 #[derive(Debug, Serialize)]
