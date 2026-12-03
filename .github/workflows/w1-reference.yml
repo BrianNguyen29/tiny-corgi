@@ -7,9 +7,13 @@ on:
         description: Workloads to measure
         type: choice
         default: single
-        options: [single, concurrent-linker, three-way-linker]
+        options: [single, concurrent-linker, three-way-linker, offset-linker, real-cargo-linker]
       treatment_high_mib:
         description: Concurrent treatment MemoryHigh in MiB (0 means unlimited)
+        type: number
+        default: 0
+      second_job_offset_ms:
+        description: Second job delay selected from held-out phase profiling (offset-linker only)
         type: number
         default: 0
 
@@ -52,6 +56,7 @@ jobs:
           COMPARISON: ${{ inputs.comparison }}
           CASE: ${{ matrix.case }}
           TREATMENT_HIGH_MIB: ${{ inputs.treatment_high_mib }}
+          SECOND_JOB_OFFSET_MS: ${{ inputs.second_job_offset_ms }}
           TINYCORGI_SLICE: tinycorgi_w1_reference.slice
         shell: bash
         run: |
@@ -76,20 +81,43 @@ jobs:
               extra=(--shared-slice "$scope")
           fi
           rounds=4
-          if [[ "$COMPARISON" == three-way-linker ]]; then
-              rounds=6
-              if [[ "$TREATMENT_HIGH_MIB" == 0 ]]; then TREATMENT_HIGH_MIB=3900; fi
-              extra+=(--three-way-block)
+          control_high=3532
+          workload=(--w1-fixture "$fixture" --workers 4)
+          command=()
+          case "$COMPARISON" in
+              three-way-linker|real-cargo-linker)
+                  rounds=6
+                  if [[ "$TREATMENT_HIGH_MIB" == 0 ]]; then TREATMENT_HIGH_MIB=3900; fi
+                  extra+=(--three-way-block) ;;
+              offset-linker)
+                  test "$TREATMENT_HIGH_MIB" = 0
+                  control_high=3900
+                  extra+=(--compare-offset-ms "$SECOND_JOB_OFFSET_MS") ;;
+          esac
+          if [[ "$COMPARISON" == real-cargo-linker ]]; then
+              cargo +1.100.0 fetch --locked
+              export RUSTUP_TOOLCHAIN=1.100.0 CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0
+              export W1_CARGO_TARGETS="$RUNNER_TEMP/w1-cargo-targets"
+              mkdir -p "$W1_CARGO_TARGETS"
+              wrapper="$RUNNER_TEMP/w1-real-cargo.sh"
+              cat > "$wrapper" <<'BASH'
+          set -euo pipefail
+          target=$(mktemp -d "$W1_CARGO_TARGETS/job.XXXXXX")
+          trap 'rm -rf -- "$target"' EXIT
+          cargo test --offline --locked --no-run -p tinycorgi --target-dir "$target" -j 4
+          BASH
+              workload=()
+              command=(-- /bin/bash "$wrapper")
           fi
           if [[ "$TREATMENT_HIGH_MIB" != 0 ]]; then
               test -n "${shared_max:-}"
               extra+=(--treatment-high-mib "$TREATMENT_HIGH_MIB")
           fi
           ./target/release/tinycorgi-bench compare-memory-high \
-              --label "w1-$CASE-$GITHUB_SHA" --w1-fixture "$fixture" --workers 4 \
-              --memory-high-mib 3532 --memory-max-mib 4416 --memory-swap-max-mib 1024 \
+              --label "w1-$COMPARISON-$CASE-$GITHUB_SHA" "${workload[@]}" \
+              --memory-high-mib "$control_high" --memory-max-mib 4416 --memory-swap-max-mib 1024 \
               --timeout-secs 600 --settle-secs 90 --repeat "$rounds" \
-              --json-out "$RUNNER_TEMP/w1-$CASE.json" "${extra[@]}"
+              --json-out "$RUNNER_TEMP/w1-$CASE.json" "${extra[@]}" "${command[@]}"
       - name: Stop the shared slice
         if: ${{ always() && inputs.comparison != 'single' }}
         run: systemctl --user stop tinycorgi_w1_reference.slice

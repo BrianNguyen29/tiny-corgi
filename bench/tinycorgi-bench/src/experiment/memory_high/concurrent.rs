@@ -18,7 +18,9 @@ use super::{
     CompareMemoryHighArgs, FIXTURE_ENV, JobMeasurement, ancestor_allows_limits, measure_job,
     parse_limit, psi_delta,
 };
-use crate::experiment::probe::{GitIoProbeEnv, ProbeTickRecord, summarize_probe_ticks};
+use crate::experiment::probe::{
+    GitIoProbeEnv, GitIoProbeSummary, ProbeTickRecord, summarize_probe_ticks,
+};
 use crate::experiment::telemetry::{
     PreRunPressure, ScopeMemoryLimits, WorkerCgroupStats, sample_scope, wait_for_clean_settle,
 };
@@ -293,8 +295,8 @@ pub(super) async fn run(
         report["shared_slice_smoke"] = serde_json::json!(true);
     }
     if let Some(offset) = args.compare_offset_ms {
-        let comparisons = if args.shared_slice_smoke {
-            Vec::new()
+        let (comparisons, excluded) = if args.shared_slice_smoke {
+            (Vec::new(), Vec::new())
         } else {
             offset_comparisons(&arms)
         };
@@ -302,6 +304,7 @@ pub(super) async fn run(
             serde_json::json!(complete && comparisons.len() == args.repeat.get());
         report["compare_offset_ms"] = serde_json::json!(offset);
         report["offset_comparisons"] = serde_json::json!(comparisons);
+        report["offset_exclusions"] = serde_json::json!(excluded);
     }
     serde_json::to_writer_pretty(output, &report)?;
     if let Some(error) = error {
@@ -869,38 +872,106 @@ fn block_comparison(round: usize, arms: &[&ConcurrentArm]) -> Result<BlockCompar
     }
 }
 
-fn offset_comparisons(arms: &[ConcurrentArm]) -> Vec<serde_json::Value> {
-    arms.as_chunks::<2>().0.iter().filter_map(|pair| {
-        let simultaneous = pair.iter().find(|arm| arm.second_job_offset_ms == Some(0))?;
-        let delayed = pair.iter().find(|arm| arm.second_job_offset_ms.is_some_and(|offset| offset > 0))?;
-        if simultaneous.round != delayed.round || simultaneous.configured_high_mib != delayed.configured_high_mib {
-            return None;
+fn offset_comparisons(arms: &[ConcurrentArm]) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    let mut comparisons = Vec::new();
+    let mut excluded = Vec::new();
+    for (round, arms) in rounds_by_index(arms) {
+        match offset_comparison(round, &arms) {
+            Ok(measurement) => comparisons.push(measurement),
+            Err(error) => excluded.push(serde_json::json!({"round": round, "reason": error})),
         }
-        let (base, treatment) = (simultaneous.measurement.as_ref()?, delayed.measurement.as_ref()?);
-        if !base.eligible() || !treatment.eligible() {
-            return None;
-        }
-        let (base_ms, treatment_ms) = (base.successful_makespan_ms?, treatment.successful_makespan_ms?);
-        let window_ms = base_ms.min(treatment_ms);
-        let in_window = |arm: &ConcurrentMeasurement| {
-            let end = arm.probe_ticks.partition_point(|tick| tick.finished_ms.is_some_and(|ms| ms <= window_ms));
-            summarize_probe_ticks(&arm.probe_ticks[..end])
-        };
-        let (base_probe, treatment_probe) = (in_window(base), in_window(treatment));
-        if base_probe.samples.min(treatment_probe.samples) < MIN_PROBE_SAMPLES || base_probe.p95_ms <= 0.0 {
-            return None;
-        }
-        let base_psi = base.shared_psi_full_delta_us?;
-        Some(serde_json::json!({
-            "round": simultaneous.round,
-            "common_window_ms": window_ms,
-            "probe_samples": [base_probe.samples, treatment_probe.samples],
-            "p95_ratio": treatment_probe.p95_ms / base_probe.p95_ms,
-            "makespan_ratio": ratio_u64(treatment_ms, base_ms),
-            "parent_psi_full_total_ratio": (base_psi > 0).then(|| ratio_u64(treatment.shared_psi_full_delta_us.unwrap_or(0), base_psi)),
-            "parent_local_max_events": [base.shared_local_max_events_delta, treatment.shared_local_max_events_delta],
-        }))
-    }).collect()
+    }
+    (comparisons, excluded)
+}
+
+fn offset_comparison(
+    round: usize,
+    arms: &[&ConcurrentArm],
+) -> Result<serde_json::Value, &'static str> {
+    let base_arm = arms
+        .iter()
+        .find(|arm| arm.second_job_offset_ms == Some(0))
+        .ok_or("missing simultaneous arm")?;
+    let treatment_arm = arms
+        .iter()
+        .find(|arm| arm.second_job_offset_ms.is_some_and(|offset| offset > 0))
+        .ok_or("missing delayed arm")?;
+    if base_arm.configured_high_mib != treatment_arm.configured_high_mib {
+        return Err("MemoryHigh differs within the round");
+    }
+    let base = base_arm
+        .measurement
+        .as_ref()
+        .ok_or("no simultaneous measurement")?;
+    let treatment = treatment_arm
+        .measurement
+        .as_ref()
+        .ok_or("no delayed measurement")?;
+    if !base.eligible() || !treatment.eligible() {
+        return Err("incomplete telemetry, overlap or successful exits");
+    }
+    let base_ms = base
+        .successful_makespan_ms
+        .filter(|&ms| ms > 0)
+        .ok_or("missing or zero simultaneous makespan")?;
+    let treatment_ms = treatment
+        .successful_makespan_ms
+        .ok_or("missing delayed makespan")?;
+    let window_ms = base
+        .overlap_ms
+        .zip(treatment.overlap_ms)
+        .map(|(a, b)| a.min(b))
+        .ok_or("unconfirmed overlap")?;
+    let start = |arm: &ConcurrentMeasurement| {
+        arm.jobs
+            .iter()
+            .flatten()
+            .map(|job| job.started_ms)
+            .max()
+            .ok_or("unconfirmed job start")
+    };
+    let (base_start, treatment_start) = (start(base)?, start(treatment)?);
+    let base_probe = overlap_probe_summary(&base.probe_ticks, base_start, window_ms);
+    let treatment_probe = overlap_probe_summary(&treatment.probe_ticks, treatment_start, window_ms);
+    if base_probe.samples.min(treatment_probe.samples) < MIN_PROBE_SAMPLES
+        || base_probe.p95_ms <= 0.0
+    {
+        return Err("too few samples in the matched two-job window or nonpositive p95");
+    }
+    let base_psi = base
+        .shared_psi_full_delta_us
+        .ok_or("missing simultaneous parent PSI")?;
+    let treatment_psi = treatment
+        .shared_psi_full_delta_us
+        .ok_or("missing delayed parent PSI")?;
+    Ok(serde_json::json!({
+        "round": round,
+        "common_window_ms": window_ms,
+        "probe_window_starts_ms": [base_start, treatment_start],
+        "probe_samples": [base_probe.samples, treatment_probe.samples],
+        "p95_ratio": treatment_probe.p95_ms / base_probe.p95_ms,
+        "makespan_ratio": ratio_u64(treatment_ms, base_ms),
+        "parent_psi_full_total_ratio": (base_psi > 0).then(|| ratio_u64(treatment_psi, base_psi)),
+        "parent_local_max_events": [base.shared_local_max_events_delta, treatment.shared_local_max_events_delta],
+    }))
+}
+
+fn overlap_probe_summary(
+    ticks: &[ProbeTickRecord],
+    start: u64,
+    window_ms: u64,
+) -> GitIoProbeSummary {
+    let in_window = ticks
+        .iter()
+        .filter(|tick| {
+            tick.finished_ms.is_some_and(|end| {
+                let elapsed = end.saturating_sub(start);
+                end >= start && elapsed <= window_ms && elapsed as f64 >= tick.total_ms.ceil()
+            })
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    summarize_probe_ticks(&in_window)
 }
 
 fn arm_sample(measurement: &ConcurrentMeasurement) -> Result<ArmSample, &'static str> {
@@ -1192,6 +1263,28 @@ mod tests {
                 serde_json::Value::String(arm.label().into())
             );
         }
+    }
+
+    #[test]
+    fn overlap_window_excludes_single_job_prefix_tail_and_boundary_crossers() {
+        let tick = |end, duration| ProbeTickRecord {
+            total_ms: duration,
+            git_ms: duration,
+            io_ms: 0.0,
+            scheduling_ms: 0.0,
+            finished_ms: Some(end),
+            ok: true,
+        };
+        let ticks = [
+            tick(900, 100.0),
+            tick(1005, 75.0),
+            tick(1200, 10.0),
+            tick(1500, 20.0),
+            tick(1501, 100.0),
+        ];
+        let result = overlap_probe_summary(&ticks, 1000, 500);
+        assert_eq!(result.samples, 2);
+        assert!((result.p95_ms - 20.0).abs() < f64::EPSILON);
     }
 
     #[test]
