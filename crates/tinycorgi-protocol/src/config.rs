@@ -112,6 +112,9 @@ impl HostConfig {
                 reason: "must be >= 5 seconds".to_string(),
             });
         }
+        if let Some(probe) = &self.policy.interactive_probe {
+            probe.validate()?;
+        }
         if self.policy.default_deadline_sec < 10 {
             return Err(ConfigError::Validation {
                 field: "policy.default_deadline_sec",
@@ -230,6 +233,9 @@ pub struct PolicyConfig {
     pub stagger_sec: u64,
     /// Maximum wait seconds before a heavy head-of-line job triggers drain mode.
     pub max_wait_heavy_sec: u64,
+    /// Optional bounded exception to the cold-start probe gate for one interactive runner.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interactive_probe: Option<InteractiveProbeConfig>,
     /// Default lease runtime ceiling in seconds.
     pub default_deadline_sec: u64,
     /// Graceful termination window before forceful kill (`cgroup.kill` / `TerminateJobObject`).
@@ -251,6 +257,7 @@ impl Default for PolicyConfig {
             agent_max_queue_wait_sec: 60,
             stagger_sec: 5,
             max_wait_heavy_sec: 45,
+            interactive_probe: None,
             default_deadline_sec: 900,
             kill_grace_sec: 10,
             retry_on: Vec::new(),
@@ -258,6 +265,39 @@ impl Default for PolicyConfig {
             max_log_bytes_per_job: 2 * 1024 * 1024,
             log_retention_days: 7,
         }
+    }
+}
+
+/// Host opt-in for overlapping one interactive cold-start probe with another runner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InteractiveProbeConfig {
+    /// Exact fingerprint runner name that may use the exception.
+    pub runner: String,
+    /// Maximum estimated reservation at the worker count that would be granted.
+    pub max_reservation_mb: u64,
+}
+
+impl InteractiveProbeConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.runner.is_empty()
+            || !self
+                .runner
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        {
+            return Err(ConfigError::Validation {
+                field: "policy.interactive_probe.runner",
+                reason: "must be a lowercase runner identifier".into(),
+            });
+        }
+        if self.max_reservation_mb < 64 {
+            return Err(ConfigError::Validation {
+                field: "policy.interactive_probe.max_reservation_mb",
+                reason: "must be >= 64 MB".into(),
+            });
+        }
+        Ok(())
     }
 }
 

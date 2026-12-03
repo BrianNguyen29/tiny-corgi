@@ -56,6 +56,8 @@ pub enum StdioPolicy {
     /// Inherit the parent process's standard input/output/error descriptors.
     #[default]
     Inherit,
+    /// Pipe stderr for diagnostics while inheriting stdin and stdout.
+    CaptureStderr,
     /// Pipe stdout and stderr for streaming and bounded diagnostic tail capture (`stdin` = null).
     Piped,
 }
@@ -212,7 +214,7 @@ impl ContainedChild {
         self.child.stdout.take()
     }
 
-    /// Takes ownership of the child's piped stderr stream, if [`StdioPolicy::Piped`] was used.
+    /// Takes ownership of the child's stderr stream when it was piped.
     pub fn take_stderr(&mut self) -> Option<ChildStderr> {
         self.child.stderr.take()
     }

@@ -140,6 +140,12 @@ pub(crate) fn build_std_command(cmd: &PreparedCommand) -> std::process::Command 
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit());
         }
+        StdioPolicy::CaptureStderr => {
+            std_cmd
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::piped());
+        }
         StdioPolicy::Piped => {
             std_cmd
                 .stdin(Stdio::null())

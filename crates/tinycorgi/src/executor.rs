@@ -13,23 +13,28 @@ use tinycorgi_core::adapters::{
     AdapterCapabilities, InspectedCommand, RunnerKind, inspect_command,
     probe_pytest_xdist_available, shape_command,
 };
+use tinycorgi_core::config_loader::{RepoHintsLoad, load_repo_hints, select_clamped_profile};
 use tinycorgi_core::fingerprint::{build_fingerprint, resolve_git_tree_hash, resolve_repo_id};
 use tinycorgi_core::ipc::{
     IpcError, LocalIpcStream, connect_local_verified, read_frame, send_and_recv, write_frame,
 };
+use tinycorgi_core::locks::normalize_lock_keys;
 use tinycorgi_core::platform::{
     ContainedChild, ContainmentSpec, ContainmentStats, ExitStatusSummary, PlatformBackend,
     PreparedCommand, StatsReader, StdioPolicy, current_backend, process_start_time,
 };
 use tinycorgi_core::scheduler::ratchet_reservation_mb;
 use tinycorgi_protocol::{
-    ClientMsg, ContainmentHandle, DaemonMsg, Fingerprint, HostConfig, IngressOrigin, LeaseId,
-    LockKey, Priority, ReannouncedLease, SessionId, UnavailablePolicy,
+    ClampedProfileHints, ClientMsg, ContainmentHandle, DaemonMsg, Fingerprint, HostConfig,
+    IngressOrigin, LeaseId, LockKey, Priority, ReannouncedLease, SessionId, UnavailablePolicy,
 };
 use tokio::process::Command;
 use tokio::time::timeout;
 
 use crate::config::{load_host_config, resolve_socket_path};
+
+mod diagnostic_capture;
+use diagnostic_capture::DiagnosticCapture;
 
 const AUTOSTART_DEADLINE: Duration = Duration::from_secs(2);
 const AUTOSTART_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -48,8 +53,8 @@ pub struct ExecutionRequest {
     pub raw_args: Vec<String>,
     /// Working directory for execution and fingerprinting.
     pub cwd: PathBuf,
-    /// Scheduling priority class.
-    pub priority: Priority,
+    /// Scheduling priority class; `None` leaves room for a host-clamped repo hint.
+    pub priority: Option<Priority>,
     /// Exclusive lock key strings (`host:...`, `repo:...`, `worktree:...`).
     pub locks: Vec<String>,
     /// Disable automatic `tinycorgi daemon` startup if socket is absent.
@@ -62,13 +67,16 @@ pub struct ExecutionRequest {
     pub max_workers: Option<u32>,
     /// Ingress path tag reported to the daemon (`cli_run` or `direct_shim`).
     pub origin: IngressOrigin,
+    /// Recursion level for a Unix PATH shim invocation.
+    #[cfg(unix)]
+    pub shim_depth: Option<u8>,
 }
 
 /// Executes a command under daemon scheduling and containment, failing open on outage.
 pub async fn execute_managed_command(req: ExecutionRequest) -> anyhow::Result<i32> {
     // INV-07: Nested command already running inside a parent tinycorgi lease passes straight through.
-    if std::env::var_os("TINYCORGI_LEASE").is_some_and(|v| !v.is_empty()) {
-        return run_unmanaged(&req.program, &req.raw_args, &req.cwd).await;
+    if std::env::var("TINYCORGI_LEASE").is_ok_and(|id| LeaseId::try_new(id).is_ok()) {
+        return run_unmanaged(&req).await;
     }
 
     let cfg = load_host_config(req.config.as_deref())?;
@@ -79,7 +87,7 @@ pub async fn execute_managed_command(req: ExecutionRequest) -> anyhow::Result<i3
     let Some(stream) =
         connect_or_autostart(&socket_path, allow_autostart, req.config.as_deref()).await
     else {
-        return handle_daemon_unavailable(&cfg, &req.program, &req.raw_args, &req.cwd).await;
+        return handle_daemon_unavailable(&cfg, &req).await;
     };
 
     run_managed(stream, &cfg, &req, &socket_path, allow_autostart).await
@@ -101,6 +109,7 @@ struct ReannounceContext {
     locks: Vec<LockKey>,
     handle: ContainmentHandle,
     started_at_unix_s: i64,
+    deadline_sec: u64,
     socket_path: PathBuf,
     config_path: Option<PathBuf>,
     allow_autostart: bool,
@@ -117,6 +126,7 @@ impl ReannounceContext {
             locks: self.locks.clone(),
             handle: self.handle.clone(),
             started_at_unix_s: self.started_at_unix_s,
+            deadline_sec: Some(self.deadline_sec),
         }
     }
 }
@@ -128,6 +138,7 @@ struct GrantedLease {
     memory_high_mb: Option<u64>,
     memory_max_mb: Option<u64>,
     cpu_weight: u32,
+    deadline_sec: u64,
 }
 
 enum LeaseNegotiation {
@@ -146,9 +157,7 @@ enum NegotiationError {
 
 async fn handle_daemon_unavailable(
     cfg: &HostConfig,
-    program: &Path,
-    raw_args: &[String],
-    cwd: &Path,
+    req: &ExecutionRequest,
 ) -> anyhow::Result<i32> {
     match cfg.policy.on_daemon_unavailable {
         UnavailablePolicy::Run => {
@@ -156,7 +165,7 @@ async fn handle_daemon_unavailable(
                 "[tinycorgi] warning: daemon unavailable within {}s; executing unmanaged fail-open",
                 AUTOSTART_DEADLINE.as_secs()
             );
-            run_unmanaged(program, raw_args, cwd).await
+            run_unmanaged(req).await
         }
         UnavailablePolicy::Fail => {
             eprintln!("[tinycorgi] error: daemon unavailable and policy is fail-closed");
@@ -169,15 +178,43 @@ async fn build_lease_meta(
     cfg: &HostConfig,
     req: &ExecutionRequest,
     inspected: &InspectedCommand,
+    backend: &dyn PlatformBackend,
 ) -> anyhow::Result<PreparedLeaseMeta> {
     let cwd_owned = req.cwd.clone();
-    let (repo_id, git_tree_hash) = tokio::task::spawn_blocking(move || {
+    let (repo_id, git_tree_hash, hints) = tokio::task::spawn_blocking(move || {
         (
             resolve_repo_id(&cwd_owned),
             resolve_git_tree_hash(&cwd_owned),
+            load_repo_hints(&cwd_owned),
         )
     })
     .await?;
+
+    if let RepoHintsLoad::Invalid { path, error } = &hints {
+        eprintln!(
+            "[tinycorgi] warning: ignoring untrusted repo hints {} ({error})",
+            path.display()
+        );
+    }
+    // Hints are applied only when the host budget is known, so their clamping is always enforced.
+    let hint_profile = match &hints {
+        RepoHintsLoad::Loaded { .. } => {
+            backend
+                .sample_host_pressure()
+                .await
+                .ok()
+                .and_then(|sample| {
+                    select_clamped_profile(
+                        cfg,
+                        &hints,
+                        inspected.runner.as_str(),
+                        &req.raw_args,
+                        sample.mem_total_mb,
+                    )
+                })
+        }
+        RepoHintsLoad::NotFound | RepoHintsLoad::Invalid { .. } => None,
+    };
 
     let fingerprint = build_fingerprint(
         &repo_id,
@@ -185,11 +222,12 @@ async fn build_lease_meta(
         &inspected.subcommand,
         &req.raw_args,
     );
-    let locks = parse_locks(&req.locks)?;
-    let max_workers_cap = req
-        .max_workers
-        .unwrap_or(cfg.host.default_max_workers)
-        .clamp(1, cfg.host.default_max_workers);
+    let admission = effective_admission(cfg, req.priority, req.max_workers, hint_profile.as_ref());
+    let locks = normalize_lock_keys(
+        &merge_locks(parse_locks(&req.locks)?, hint_profile.as_ref()),
+        &repo_id,
+        &req.cwd,
+    );
     let raw_session = std::env::var("TINYCORGI_SESSION_ID")
         .ok()
         .filter(|s| !s.is_empty())
@@ -206,10 +244,11 @@ async fn build_lease_meta(
         worktree_path: req.cwd.to_string_lossy().into_owned(),
         git_tree_hash,
         raw_command,
-        priority: req.priority,
+        priority: admission.priority,
         explicit_workers: inspected.explicit_workers,
-        max_workers_cap,
-        memory_mb_hint: None,
+        max_workers_cap: admission.max_workers_cap,
+        memory_mb_hint: admission.memory_mb_hint,
+        deadline_sec: hint_profile.as_ref().map(|hints| hints.deadline_sec),
         locks: locks.clone(),
         origin: req.origin,
         client_pid: std::process::id(),
@@ -222,6 +261,46 @@ async fn build_lease_meta(
         locks,
         request_msg,
     })
+}
+
+/// Admission inputs for one lease request after host-clamped repo hints are applied.
+struct EffectiveAdmission {
+    priority: Priority,
+    max_workers_cap: u32,
+    memory_mb_hint: Option<u64>,
+}
+
+/// Resolves priority and worker cap with explicit CLI flags winning over repo hints (`INV-05`).
+fn effective_admission(
+    cfg: &HostConfig,
+    explicit_priority: Option<Priority>,
+    explicit_max_workers: Option<u32>,
+    hints: Option<&ClampedProfileHints>,
+) -> EffectiveAdmission {
+    EffectiveAdmission {
+        priority: explicit_priority
+            .or_else(|| hints.map(|hints| hints.priority))
+            .unwrap_or(Priority::Normal),
+        max_workers_cap: explicit_max_workers
+            .unwrap_or_else(|| {
+                hints.map_or(cfg.host.default_max_workers, |hints| hints.max_workers)
+            })
+            .clamp(1, cfg.host.default_max_workers),
+        memory_mb_hint: hints.and_then(|hints| hints.memory_mb_hint),
+    }
+}
+
+/// Unions explicit `--lock` flags with repo hint locks without duplicating a resource.
+fn merge_locks(explicit: Vec<LockKey>, hints: Option<&ClampedProfileHints>) -> Vec<LockKey> {
+    let mut merged = explicit;
+    if let Some(hints) = hints {
+        for lock in &hints.locks {
+            if !merged.contains(lock) {
+                merged.push(lock.clone());
+            }
+        }
+    }
+    merged
 }
 
 /// Opt-in per-job benchmark trace (`TINYCORGI_BENCH_JOB_TRACE`).
@@ -349,7 +428,7 @@ async fn run_managed(
     let mut trace = JobTrace::from_env();
     let backend = current_backend();
     let inspected = inspect_command(&req.program, &req.raw_args);
-    let lease_meta = build_lease_meta(cfg, req, &inspected).await?;
+    let lease_meta = build_lease_meta(cfg, req, &inspected, backend.as_ref()).await?;
 
     let caps = probe_adapter_capabilities(&req.program, &inspected).await;
     if let Some(trace) = trace.as_mut() {
@@ -376,7 +455,7 @@ async fn run_managed(
             // Unleased fail-open: no trace file is written so consumers see missing telemetry.
             drop(stream);
             tracing::debug!(%err, "daemon did not acknowledge the lease request");
-            return handle_daemon_unavailable(cfg, &req.program, &req.raw_args, &req.cwd).await;
+            return handle_daemon_unavailable(cfg, req).await;
         }
         Err(NegotiationError::QueueDisconnected(err)) => {
             eprintln!("[tinycorgi] lease queue disconnected: {err:#}; retry the command");
@@ -386,11 +465,13 @@ async fn run_managed(
             return Ok(75);
         }
     };
-    let (prepared, spec) = build_prepared_and_spec(req, &inspected, &granted, caps);
+    let (mut prepared, spec) = build_prepared_and_spec(req, &inspected, &granted, caps);
+    prepared.stdio = diagnostic_capture::stdio(cfg);
 
     let started = Instant::now();
     let started_unix_s = unix_timestamp_secs();
     let mut child = backend.spawn_contained(prepared, spec).await?;
+    let capture = DiagnosticCapture::start(&mut child, cfg.policy.max_log_bytes_per_job);
     if let Some(trace) = trace.as_mut() {
         trace.mark_workload_started();
     }
@@ -414,6 +495,7 @@ async fn run_managed(
         locks: lease_meta.locks,
         handle,
         started_at_unix_s: started_unix_s,
+        deadline_sec: granted.deadline_sec,
         socket_path: socket_path.to_path_buf(),
         config_path: req.config.clone(),
         allow_autostart,
@@ -430,17 +512,17 @@ async fn run_managed(
     .await?;
 
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let _ = timeout(DAEMON_RESPONSE_TIMEOUT, async {
-        if active_stream.is_none() {
-            active_stream = try_reconnect_and_reannounce(&reannounce_ctx)
-                .await
-                .ok()
-                .flatten();
-        }
-        if let Some(ref mut live) = active_stream {
-            report_completion(live, &granted.lease_id, duration_ms, &summary, &stats).await;
-        }
-    })
+    let _ = timeout(
+        DAEMON_RESPONSE_TIMEOUT,
+        report_completion(
+            active_stream,
+            &reannounce_ctx,
+            duration_ms,
+            &summary,
+            &stats,
+            capture.finish().await,
+        ),
+    )
     .await;
 
     let exit_code = exit_code_from_summary(&summary);
@@ -463,11 +545,20 @@ fn build_prepared_and_spec(
         granted.lease_id.as_str(),
         caps,
     );
+    let env_overrides = shaped.env_overrides;
+    #[cfg(unix)]
+    let env_overrides = {
+        let mut env_overrides = env_overrides;
+        if let Some(depth) = req.shim_depth {
+            env_overrides.insert(crate::cmd::shim::DEPTH_ENV.into(), depth.to_string());
+        }
+        env_overrides
+    };
     let prepared = PreparedCommand {
         program: req.program.clone(),
         args: shaped.args,
         cwd: req.cwd.clone(),
-        env_overrides: shaped.env_overrides,
+        env_overrides,
         stdio: StdioPolicy::Inherit,
     };
     let spec = ContainmentSpec {
@@ -517,6 +608,7 @@ async fn wait_for_lease_grant(
                 memory_high_mb,
                 memory_max_mb,
                 cpu_weight,
+                deadline_sec,
                 ..
             } => {
                 if let Some(trace) = trace.as_mut() {
@@ -529,6 +621,7 @@ async fn wait_for_lease_grant(
                     memory_high_mb,
                     memory_max_mb,
                     cpu_weight,
+                    deadline_sec,
                 }));
             }
             DaemonMsg::Rejected {
@@ -685,14 +778,22 @@ async fn try_reconnect_and_reannounce(
 }
 
 async fn report_completion(
-    stream: &mut LocalIpcStream,
-    lease_id: &LeaseId,
+    stream: Option<LocalIpcStream>,
+    ctx: &ReannounceContext,
     duration_ms: u64,
     summary: &ExitStatusSummary,
     stats: &ContainmentStats,
+    stderr_tail: String,
 ) {
+    let mut stream = match stream {
+        Some(stream) => stream,
+        None => match try_reconnect_and_reannounce(ctx).await {
+            Ok(Some(stream)) => stream,
+            _ => return,
+        },
+    };
     let report = ClientMsg::Report {
-        lease_id: lease_id.clone(),
+        lease_id: ctx.lease_id.clone(),
         duration_ms,
         exit_code: summary.exit_code,
         signal: summary.signal_name.clone(),
@@ -701,18 +802,20 @@ async fn report_completion(
         cgroup_memory_high_events: stats.cgroup_memory_high_events,
         win32_job_memory_limit_hit: stats.win32_job_memory_limit_hit,
         matched_log_patterns: Vec::new(),
-        stderr_tail: String::new(),
+        stderr_tail,
     };
 
-    if write_frame(stream, &report).await.is_err() {
+    if write_frame(&mut stream, &report).await.is_err() {
         return;
     }
-    if let Ok(DaemonMsg::DiagnosisResult { diagnosis }) = read_frame::<_, DaemonMsg>(stream).await
+    if let Ok(DaemonMsg::DiagnosisResult { diagnosis }) =
+        read_frame::<_, DaemonMsg>(&mut stream).await
         && diagnosis.classification.should_emit_stderr_diagnosis()
     {
         eprintln!(
-            "[tinycorgi] outcome={} action={}",
+            "[tinycorgi] outcome={} job={} action={}",
             diagnosis.classification.as_str(),
+            diagnosis.job_id,
             diagnosis.recommended_action.message
         );
     }
@@ -801,10 +904,19 @@ fn spawn_detached_daemon(socket_path: &Path, config_path: Option<&Path>) -> anyh
     Ok(())
 }
 
-async fn run_unmanaged(program: &Path, raw_args: &[String], cwd: &Path) -> anyhow::Result<i32> {
-    let status = Command::new(program)
-        .args(raw_args)
-        .current_dir(cwd)
+async fn run_unmanaged(req: &ExecutionRequest) -> anyhow::Result<i32> {
+    #[cfg(unix)]
+    if let Some(depth) = req.shim_depth {
+        return Ok(crate::cmd::shim::exec_runner(
+            &req.program,
+            &req.raw_args,
+            &req.cwd,
+            depth,
+        ));
+    }
+    let status = Command::new(&req.program)
+        .args(&req.raw_args)
+        .current_dir(&req.cwd)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -814,7 +926,10 @@ async fn run_unmanaged(program: &Path, raw_args: &[String], cwd: &Path) -> anyho
     match status {
         Ok(st) => Ok(exit_code_from_std_status(st)),
         Err(err) => {
-            eprintln!("[tinycorgi] failed to execute {}: {err}", program.display());
+            eprintln!(
+                "[tinycorgi] failed to execute {}: {err}",
+                req.program.display()
+            );
             Ok(127)
         }
     }
@@ -899,6 +1014,75 @@ mod tests {
 
     fn test_trace() -> JobTrace {
         JobTrace::at_path(PathBuf::from("unused-bench-job-trace.json"))
+    }
+
+    fn hint_profile() -> ClampedProfileHints {
+        ClampedProfileHints {
+            priority: Priority::Background,
+            memory_mb_hint: Some(4096),
+            max_workers: 4,
+            deadline_sec: 60,
+            locks: vec![LockKey::try_new("repo:build").expect("lock")],
+        }
+    }
+
+    #[test]
+    fn explicit_flags_win_over_repo_hint_admission() {
+        let cfg = HostConfig::default();
+        let hints = hint_profile();
+        let admission =
+            effective_admission(&cfg, Some(Priority::Interactive), Some(2), Some(&hints));
+        assert_eq!(admission.priority, Priority::Interactive);
+        assert_eq!(admission.max_workers_cap, 2);
+        assert_eq!(
+            admission.memory_mb_hint,
+            Some(4096),
+            "memory hints are a reservation input, not a CLI override target"
+        );
+    }
+
+    #[test]
+    fn repo_hint_applies_when_flags_are_absent() {
+        let cfg = HostConfig::default();
+        let hints = hint_profile();
+        let admission = effective_admission(&cfg, None, None, Some(&hints));
+        assert_eq!(admission.priority, Priority::Background);
+        assert_eq!(admission.max_workers_cap, 4);
+        assert_eq!(admission.memory_mb_hint, Some(4096));
+    }
+
+    #[test]
+    fn admission_defaults_without_flags_or_hints() {
+        let cfg = HostConfig::default();
+        let admission = effective_admission(&cfg, None, None, None);
+        assert_eq!(admission.priority, Priority::Normal);
+        assert_eq!(admission.max_workers_cap, cfg.host.default_max_workers);
+        assert_eq!(admission.memory_mb_hint, None);
+    }
+
+    #[test]
+    fn explicit_worker_cap_stays_inside_host_policy() {
+        let cfg = HostConfig::default();
+        assert_eq!(
+            effective_admission(&cfg, None, Some(u32::MAX), None).max_workers_cap,
+            cfg.host.default_max_workers
+        );
+        assert_eq!(
+            effective_admission(&cfg, None, Some(0), None).max_workers_cap,
+            1
+        );
+    }
+
+    #[test]
+    fn hint_locks_are_unioned_with_explicit_locks() {
+        let hints = hint_profile();
+        let explicit = vec![
+            LockKey::try_new("repo:build").expect("lock"),
+            LockKey::try_new("host:port:5432").expect("lock"),
+        ];
+        let merged = merge_locks(explicit, Some(&hints));
+        assert_eq!(merged.len(), 2, "duplicate resource requests collapse");
+        assert_eq!(merged[1].as_str(), "host:port:5432");
     }
 
     #[test]

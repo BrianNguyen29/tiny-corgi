@@ -4,12 +4,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 publish = false
 description = "Synthetic contention workload generator and interactive probe for tinycorgi M0 benchmarks"
 
 [dependencies]
-tinycorgi-protocol = { version = "0.1.0", path = "../../crates/tinycorgi-protocol" }
-tinycorgi-core = { version = "0.1.0", path = "../../crates/tinycorgi-core" }
+tinycorgi-protocol.workspace = true
+tinycorgi-core.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true

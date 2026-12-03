@@ -85,6 +85,9 @@ pub struct ReannouncedLease {
     pub handle: ContainmentHandle,
     /// Unix timestamp in seconds when the lease started running.
     pub started_at_unix_s: i64,
+    /// Runtime limit originally granted by the daemon, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_sec: Option<u64>,
 }
 
 /// Messages sent from client executors/CLI/MCP to `tinycorgi daemon`.
@@ -111,6 +114,9 @@ pub enum ClientMsg {
         max_workers_cap: u32,
         /// Clamped memory hint in megabytes, if configured.
         memory_mb_hint: Option<u64>,
+        /// Requested runtime limit. The daemon clamps it to host policy.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline_sec: Option<u64>,
         /// Exclusive lock keys required by this workload.
         locks: Vec<LockKey>,
         /// Caller ingress path.

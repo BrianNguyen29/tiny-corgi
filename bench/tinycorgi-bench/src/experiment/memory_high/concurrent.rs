@@ -1,5 +1,6 @@
 //! Two identical workloads under a preconfigured common memory ceiling.
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::path::Path;
 use std::sync::Arc;
@@ -17,13 +18,102 @@ use super::{
     CompareMemoryHighArgs, FIXTURE_ENV, JobMeasurement, ancestor_allows_limits, measure_job,
     parse_limit, psi_delta,
 };
-use crate::experiment::probe::{GitIoProbeEnv, ProbeTickRecord};
+use crate::experiment::probe::{GitIoProbeEnv, ProbeTickRecord, summarize_probe_ticks};
 use crate::experiment::telemetry::{
     PreRunPressure, ScopeMemoryLimits, WorkerCgroupStats, sample_scope, wait_for_clean_settle,
 };
 
 const MIN_PROBE_SAMPLES: usize = 20;
 const MIB: u64 = 1024 * 1024;
+
+/// The three `MemoryHigh` arms of the opt-in R2.1 block comparison.
+#[derive(Debug, Clone, Copy, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum BlockArm {
+    Control,
+    Treatment,
+    Max,
+}
+
+impl BlockArm {
+    /// Every arm, in the order the block report lists them.
+    const ALL: [Self; 3] = [Self::Control, Self::Treatment, Self::Max];
+
+    /// Configured `memory.high` in MiB; `None` leaves the scope at `max`.
+    fn high_mib(self, args: &CompareMemoryHighArgs) -> Option<u64> {
+        match self {
+            Self::Control => Some(args.memory_high_mib.get()),
+            Self::Treatment => args.treatment_high_mib.map(std::num::NonZeroU64::get),
+            Self::Max => None,
+        }
+    }
+
+    /// Report slug for this arm.
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Control => "control",
+            Self::Treatment => "treatment",
+            Self::Max => "max",
+        }
+    }
+}
+
+/// Six balanced orders: every arm occupies every position twice and precedes each other arm twice,
+/// so a reference block needs a multiple of six rounds.
+pub(super) const BLOCK_ORDERS: [[BlockArm; 3]; 6] = {
+    use BlockArm::{Control as C, Max as M, Treatment as T};
+    [
+        [C, T, M],
+        [T, M, C],
+        [M, C, T],
+        [T, C, M],
+        [C, M, T],
+        [M, T, C],
+    ]
+};
+
+/// One arm position of a round, resolved to the `memory.high` it configures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlannedArm {
+    /// Serialized arm label; absent outside the block so the pair report keeps its shape.
+    label: Option<BlockArm>,
+    high_mib: Option<u64>,
+    offset_ms: Option<u64>,
+}
+
+/// Orders one round's arms: the six balanced block permutations, or the alternating A/B pair.
+/// Rounds are numbered from one.
+fn plan_round(args: &CompareMemoryHighArgs, round: usize) -> Vec<PlannedArm> {
+    if args.three_way_block {
+        return BLOCK_ORDERS[(round - 1) % BLOCK_ORDERS.len()]
+            .into_iter()
+            .map(|arm| PlannedArm {
+                label: Some(arm),
+                high_mib: arm.high_mib(args),
+                offset_ms: None,
+            })
+            .collect();
+    }
+    let control = PlannedArm {
+        label: None,
+        high_mib: Some(args.memory_high_mib.get()),
+        offset_ms: args.compare_offset_ms.map(|_| 0),
+    };
+    let contrast = PlannedArm {
+        label: None,
+        high_mib: if args.compare_offset_ms.is_some() {
+            control.high_mib
+        } else {
+            args.treatment_high_mib.map(std::num::NonZeroU64::get)
+        },
+        offset_ms: args.compare_offset_ms.map(std::num::NonZeroU64::get),
+    };
+    if round % 2 == 1 {
+        vec![control, contrast]
+    } else {
+        vec![contrast, control]
+    }
+}
 
 #[derive(Default)]
 struct Measurements {
@@ -36,6 +126,11 @@ struct Measurements {
 struct ConcurrentArm {
     round: usize,
     position: usize,
+    /// Block arm label; absent in the two-arm comparison so the pair report keeps its schema.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arm: Option<BlockArm>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    second_job_offset_ms: Option<u64>,
     configured_high_mib: Option<u64>,
     pre_run: PreRunPressure,
     error: Option<String>,
@@ -60,8 +155,53 @@ struct ConcurrentMeasurement {
     shared_pgsteal_pages_delta: Option<u64>,
     shared_psi_full_delta_us: Option<u64>,
     host_psi_full_delta_us: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    phase_trace: Option<PhaseTrace>,
     probe_ticks: Vec<ProbeTickRecord>,
     probe_error: Option<String>,
+}
+
+const PHASE_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
+const MAX_PHASE_SAMPLES: usize = 10_000;
+
+#[derive(Debug, Default, Serialize)]
+struct PhaseTrace {
+    samples: Vec<PhaseSample>,
+    truncated: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct PhaseSample {
+    elapsed_ms: u64,
+    shared: Option<PhaseScope>,
+    jobs: [Option<PhaseScope>; 2],
+}
+
+#[derive(Debug, Serialize)]
+struct PhaseScope {
+    current_mib: Option<u64>,
+    peak_mib: Option<u64>,
+    swap_mib: Option<u64>,
+    high_events: Option<u64>,
+    local_max_events: Option<u64>,
+    oom_kill_events: Option<u64>,
+    memory_psi_full_total_us: Option<u64>,
+    pgsteal_pages: Option<u64>,
+}
+
+impl From<&WorkerCgroupStats> for PhaseScope {
+    fn from(stats: &WorkerCgroupStats) -> Self {
+        Self {
+            current_mib: stats.observation.peak_sampled_current_mib,
+            peak_mib: stats.peak_mb,
+            swap_mib: stats.observation.peak_sampled_swap_mib,
+            high_events: stats.high_events,
+            local_max_events: stats.observation.local_max_events,
+            oom_kill_events: stats.oom_kill_events,
+            memory_psi_full_total_us: stats.observation.psi_full_total_us,
+            pgsteal_pages: stats.observation.pgsteal_pages,
+        }
+    }
 }
 
 impl ConcurrentMeasurement {
@@ -89,39 +229,7 @@ pub(super) async fn run(
     slice: &Path,
 ) -> anyhow::Result<()> {
     let slice = slice.canonicalize().context("resolve shared cgroup path")?;
-    ensure!(
-        slice.starts_with("/sys/fs/cgroup"),
-        "expected a cgroup v2 slice path"
-    );
-    let name = slice
-        .file_name()
-        .and_then(|name| name.to_str())
-        .context("slice name")?;
-    ensure!(
-        name.starts_with("tinycorgi_") && slice.extension().is_some_and(|ext| ext == "slice"),
-        "expected a dedicated tinycorgi slice"
-    );
-    ensure!(
-        std::env::var("TINYCORGI_SLICE").as_deref() == Ok(name),
-        "TINYCORGI_SLICE must match the shared slice name"
-    );
-    let limits = ScopeMemoryLimits::read(&slice);
-    let hard = args.memory_max_mib.get() * MIB;
-    let swap = args.memory_swap_max_mib * MIB;
-    ensure!(
-        limits.high.as_deref() == Some("max")
-            && limits
-                .max
-                .as_deref()
-                .and_then(|max| max.parse::<u64>().ok())
-                .is_some_and(|cap| cap >= hard)
-            && limits
-                .swap_max
-                .as_deref()
-                .and_then(|max| max.parse::<u64>().ok())
-                .is_some_and(|cap| cap >= swap),
-        "shared slice requires finite hard and swap caps at least as large as one job, with memory.high=max"
-    );
+    let limits = validate_slice(args, &slice)?;
     let host = backend.sample_host_pressure().await?;
     let output = OpenOptions::new()
         .write(true)
@@ -139,44 +247,99 @@ pub(super) async fn run(
             ..Measurements::default()
         },
     };
-    let (pairs, remainder) = arms.as_chunks::<2>();
-    let complete = error.is_none()
-        && !interrupted
-        && remainder.is_empty()
-        && pairs.len() == args.repeat.get()
-        && arms.iter().all(|arm| {
-            arm.measurement
-                .as_ref()
-                .is_some_and(ConcurrentMeasurement::eligible)
-        });
-    serde_json::to_writer_pretty(
-        output,
-        &serde_json::json!({
-            "schema_version": 1,
-            "label": args.label,
-            "program": cmd.program,
-            "args": cmd.args,
-            "fixture_parameters": cmd.env_overrides.get(FIXTURE_ENV).and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok()),
-            "workers": args.workers,
-            "cpu_weight": 50,
-            "host_memory_mib": host.mem_total_mb,
-            "host_logical_cores": host.logical_cores,
-            "shared_slice": slice,
-            "shared_limits": limits,
-            "configured_memory_max_mib": args.memory_max_mib,
-            "configured_memory_swap_max_mib": args.memory_swap_max_mib,
-            "requested_pairs": args.repeat,
-            "min_probe_samples": MIN_PROBE_SAMPLES,
-            "interrupted": interrupted,
-            "error": error,
-            "comparison_complete": complete,
-            "arms": arms,
-        }),
-    )?;
+    let block = args.three_way_block.then(|| block_report(args, &arms));
+    let complete = !args.shared_slice_smoke
+        && if let Some(block) = &block {
+            error.is_none() && !interrupted && block.coverage.complete(args.repeat.get())
+        } else {
+            let (pairs, remainder) = arms.as_chunks::<2>();
+            error.is_none()
+                && !interrupted
+                && remainder.is_empty()
+                && pairs.len() == args.repeat.get()
+                && arms.iter().all(|arm| {
+                    arm.measurement
+                        .as_ref()
+                        .is_some_and(ConcurrentMeasurement::eligible)
+                })
+        };
+    let mut report = serde_json::json!({
+        "schema_version": 1,
+        "label": args.label,
+        "program": cmd.program,
+        "args": cmd.args,
+        "fixture_parameters": cmd.env_overrides.get(FIXTURE_ENV).and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok()),
+        "workers": args.workers,
+        "cpu_weight": 50,
+        "host_memory_mib": host.mem_total_mb,
+        "host_logical_cores": host.logical_cores,
+        "shared_slice": slice,
+        "shared_limits": limits,
+        "control_memory_high_mib": args.memory_high_mib,
+        "treatment_memory_high_mib": args.treatment_high_mib,
+        "configured_memory_max_mib": args.memory_max_mib,
+        "configured_memory_swap_max_mib": args.memory_swap_max_mib,
+        "requested_pairs": args.repeat,
+        "min_probe_samples": MIN_PROBE_SAMPLES,
+        "interrupted": interrupted,
+        "error": error,
+        "comparison_complete": complete,
+        "arms": arms,
+    });
+    if let Some(block) = &block {
+        report["three_way_block"] = serde_json::to_value(block)?;
+    }
+    if args.shared_slice_smoke {
+        report["shared_slice_smoke"] = serde_json::json!(true);
+    }
+    if let Some(offset) = args.compare_offset_ms {
+        let comparisons = if args.shared_slice_smoke {
+            Vec::new()
+        } else {
+            offset_comparisons(&arms)
+        };
+        report["comparison_complete"] =
+            serde_json::json!(complete && comparisons.len() == args.repeat.get());
+        report["compare_offset_ms"] = serde_json::json!(offset);
+        report["offset_comparisons"] = serde_json::json!(comparisons);
+    }
+    serde_json::to_writer_pretty(output, &report)?;
     if let Some(error) = error {
         anyhow::bail!(error);
     }
     Ok(())
+}
+
+fn validate_slice(args: &CompareMemoryHighArgs, slice: &Path) -> anyhow::Result<ScopeMemoryLimits> {
+    ensure!(
+        slice.starts_with("/sys/fs/cgroup"),
+        "expected a cgroup v2 slice path"
+    );
+    let name = slice
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("slice name")?;
+    ensure!(
+        name.starts_with("tinycorgi_") && slice.extension().is_some_and(|ext| ext == "slice"),
+        "expected a dedicated tinycorgi slice"
+    );
+    ensure!(
+        std::env::var("TINYCORGI_SLICE").as_deref() == Ok(name),
+        "TINYCORGI_SLICE must match the shared slice name"
+    );
+    let limits = ScopeMemoryLimits::read(slice);
+    let cap_at_least = |limit: Option<&str>, minimum| {
+        limit
+            .and_then(|value| value.parse::<u64>().ok())
+            .is_some_and(|cap| cap >= minimum)
+    };
+    ensure!(
+        limits.high.as_deref() == Some("max")
+            && cap_at_least(limits.max.as_deref(), args.memory_max_mib.get() * MIB)
+            && cap_at_least(limits.swap_max.as_deref(), args.memory_swap_max_mib * MIB),
+        "shared slice requires finite hard and swap caps at least as large as one job, with memory.high=max"
+    );
+    Ok(limits)
 }
 
 async fn measure_rounds(
@@ -191,31 +354,29 @@ async fn measure_rounds(
     let mut terminate = signal(SignalKind::terminate())?;
     let mut measurements = Measurements::default();
     'rounds: for round in 1..=args.repeat.get() {
-        let finite = Some(args.memory_high_mib.get());
-        let order = if round % 2 == 1 {
-            [finite, None]
-        } else {
-            [None, finite]
-        };
-        for (index, high) in order.into_iter().enumerate() {
+        for (index, planned) in plan_round(args, round).into_iter().enumerate() {
+            let high = planned.high_mib;
             let pre_run = tokio::select! {
                 result = wait_for_clean_settle(backend, Duration::from_secs(args.settle_secs.get()), true) => result,
                 _ = interrupt.recv() => { measurements.interrupted = true; break 'rounds; }
                 _ = terminate.recv() => { measurements.interrupted = true; break 'rounds; }
             };
             eprintln!(
-                "[W1 concurrent] round {round} high={high:?} settled={}",
+                "[W1 concurrent] round {round} arm={} high={high:?} settled={}",
+                planned.label.map_or("-", BlockArm::label),
                 pre_run.settled_cleanly
             );
             let mut arm = ConcurrentArm {
                 round,
                 position: index + 1,
+                arm: planned.label,
+                second_job_offset_ms: planned.offset_ms,
                 configured_high_mib: high,
                 pre_run,
                 error: None,
                 measurement: None,
             };
-            if arm.pre_run.settled_cleanly {
+            if arm.pre_run.settled_cleanly || args.shared_slice_smoke {
                 let specs = [0, 1].map(|job| {
                     Ok::<_, anyhow::Error>(ContainmentSpec {
                         lease_id: LeaseId::try_new(format!(
@@ -235,7 +396,11 @@ async fn measure_rounds(
                 let result = async {
                     measure_arm(
                         backend, cmd, [first?, second?], &probe, (slice, limits),
-                        Duration::from_secs(args.timeout_secs.get()),
+                        ArmTiming {
+                            limit: Duration::from_secs(args.timeout_secs.get()),
+                            offset: Duration::from_millis(planned.offset_ms.unwrap_or(0)),
+                            record_phases: args.three_way_block || planned.offset_ms.is_some(),
+                        },
                         async { tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} } },
                     ).await
                 }.await;
@@ -271,13 +436,19 @@ async fn measure_rounds(
     Ok(measurements)
 }
 
+struct ArmTiming {
+    limit: Duration,
+    offset: Duration,
+    record_phases: bool,
+}
+
 async fn measure_arm(
     backend: &dyn PlatformBackend,
     cmd: &PreparedCommand,
     specs: [ContainmentSpec; 2],
     probe: &Arc<GitIoProbeEnv>,
     shared: (&Path, &ScopeMemoryLimits),
-    limit: Duration,
+    timing: ArmTiming,
     cancel: impl Future<Output = ()>,
 ) -> anyhow::Result<ConcurrentMeasurement> {
     let (slice, limits) = shared;
@@ -305,9 +476,18 @@ async fn measure_arm(
     };
     let host_before = fs::read_to_string("/proc/pressure/memory").ok();
     let stop = Arc::new(AtomicBool::new(false));
-    let probe_task = probe.spawn_probe(Duration::from_secs(1), Arc::clone(&stop));
-    let (results, mut samples, interrupted) =
-        run_jobs(backend, cmd, specs, slice, limit, cancel).await;
+    let release = Instant::now();
+    let probe_task = probe.spawn_probe_from(
+        Duration::from_secs(1),
+        Arc::clone(&stop),
+        timing.record_phases.then_some(release),
+    );
+    let ConcurrentJobs {
+        results,
+        mut samples,
+        interrupted,
+        phase_trace,
+    } = run_jobs(backend, cmd, specs, slice, timing, release, cancel).await;
     stop.store(true, Ordering::Relaxed);
     let host_after = fs::read_to_string("/proc/pressure/memory").ok();
     let parent_after = sample_scope(slice).unwrap_or_default();
@@ -351,9 +531,17 @@ async fn measure_arm(
             parent_after.observation.psi_full_total_us,
         ),
         host_psi_full_delta_us: psi_delta(host_before.as_deref(), host_after.as_deref(), "full"),
+        phase_trace,
         probe_ticks,
         probe_error,
     })
+}
+
+struct ConcurrentJobs {
+    results: [anyhow::Result<JobMeasurement>; 2],
+    samples: WorkerCgroupStats,
+    interrupted: bool,
+    phase_trace: Option<PhaseTrace>,
 }
 
 async fn run_jobs(
@@ -361,16 +549,19 @@ async fn run_jobs(
     cmd: &PreparedCommand,
     [first, second]: [ContainmentSpec; 2],
     slice: &Path,
-    limit: Duration,
+    timing: ArmTiming,
+    release: Instant,
     cancel: impl Future<Output = ()>,
-) -> ([anyhow::Result<JobMeasurement>; 2], WorkerCgroupStats, bool) {
+) -> ConcurrentJobs {
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let wait_cancel = |mut rx: watch::Receiver<bool>| async move {
         let _ = rx.wait_for(|cancelled| *cancelled).await;
     };
-    let release = Instant::now();
     let mut samples = WorkerCgroupStats::default();
-    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut phase_trace = timing.record_phases.then(PhaseTrace::default);
+    let phase_paths = [&first, &second]
+        .map(|spec| slice.join(format!("tinycorgi-{}.scope", spec.lease_id.as_str())));
+    let mut tick = tokio::time::interval(PHASE_SAMPLE_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let batch = async {
         tokio::join!(
@@ -378,18 +569,31 @@ async fn run_jobs(
                 backend,
                 cmd.clone(),
                 first,
-                limit,
+                timing.limit,
                 release,
                 wait_cancel(cancel_rx.clone())
             ),
-            measure_job(
-                backend,
-                cmd.clone(),
-                second,
-                limit,
-                release,
-                wait_cancel(cancel_rx)
-            ),
+            async {
+                if !timing.offset.is_zero() {
+                    tokio::select! {
+                        () = wait_cancel(cancel_rx.clone()) => anyhow::bail!("second job cancelled before its release"),
+                        () = tokio::time::sleep_until(tokio::time::Instant::from_std(release) + timing.offset) => {},
+                    }
+                    ensure!(
+                        !*cancel_rx.borrow(),
+                        "second job cancelled before its release"
+                    );
+                }
+                measure_job(
+                    backend,
+                    cmd.clone(),
+                    second,
+                    timing.limit,
+                    release,
+                    wait_cancel(cancel_rx),
+                )
+                .await
+            },
         )
     };
     tokio::pin!(batch, cancel);
@@ -401,10 +605,31 @@ async fn run_jobs(
                 interrupted = true;
                 let _ = cancel_tx.send(true);
             }
-            _ = tick.tick() => if let Some(sample) = sample_scope(slice) { samples.merge(&sample); },
+            _ = tick.tick() => {
+                let sample = sample_scope(slice);
+                if let Some(trace) = &mut phase_trace {
+                    if trace.samples.len() < MAX_PHASE_SAMPLES {
+                        trace.samples.push(PhaseSample {
+                            elapsed_ms: super::millis(release.elapsed()),
+                            shared: sample.as_ref().map(PhaseScope::from),
+                            jobs: phase_paths.each_ref().map(|path| sample_scope(path).as_ref().map(PhaseScope::from)),
+                        });
+                    } else {
+                        trace.truncated = true;
+                    }
+                }
+                if let Some(sample) = sample {
+                    samples.merge(&sample);
+                }
+            },
         }
     };
-    ([first, second], samples, interrupted)
+    ConcurrentJobs {
+        results: [first, second],
+        samples,
+        interrupted,
+        phase_trace,
+    }
 }
 
 fn confirm_jobs(
@@ -450,5 +675,652 @@ fn confirm_jobs(
             )
         }
         _ => (false, None, None),
+    }
+}
+
+/// Raw order and coverage evidence for the three-arm block, kept apart from its paired ratios.
+#[derive(Debug, Serialize)]
+struct BlockReport {
+    orders: [[BlockArm; 3]; 6],
+    requested_rounds: usize,
+    coverage: BlockCoverage,
+    comparisons: Vec<BlockComparison>,
+}
+
+/// Which block rounds ran, which produced complete telemetry, and which entered a ratio.
+#[derive(Debug, Serialize)]
+struct BlockCoverage {
+    attempted_rounds: Vec<usize>,
+    covered_rounds: Vec<usize>,
+    eligible_rounds: Vec<usize>,
+    all_orders_measured: bool,
+    excluded_rounds: Vec<BlockExclusion>,
+}
+
+impl BlockCoverage {
+    /// Every requested round ran all three arms with complete telemetry across all six orders.
+    fn complete(&self, requested_rounds: usize) -> bool {
+        self.attempted_rounds.len() == requested_rounds
+            && self.eligible_rounds.len() == requested_rounds
+            && self.all_orders_measured
+    }
+}
+
+/// A round kept in `arms` but excluded from the ratios, with the reason why.
+#[derive(Debug, Serialize)]
+struct BlockExclusion {
+    round: usize,
+    order: Vec<&'static str>,
+    reasons: Vec<String>,
+}
+
+/// One round's paired ratios against the finite control arm.
+#[derive(Debug, Serialize)]
+struct BlockComparison {
+    round: usize,
+    order: Vec<&'static str>,
+    order_position: BTreeMap<&'static str, usize>,
+    probe_samples: BTreeMap<&'static str, usize>,
+    control_probe_p95_ms: f64,
+    treatment_probe_p95_ms: f64,
+    max_probe_p95_ms: f64,
+    treatment_p95_ratio: f64,
+    max_p95_ratio: f64,
+    control_makespan_ms: u64,
+    treatment_makespan_ms: u64,
+    max_makespan_ms: u64,
+    treatment_makespan_ratio: f64,
+    max_makespan_ratio: f64,
+}
+
+/// One arm's Git/I/O probe p95 and successful makespan inside a block round.
+#[derive(Debug, Clone, Copy)]
+struct ArmSample {
+    probes: usize,
+    p95_ms: f64,
+    makespan_ms: u64,
+}
+
+fn block_report(args: &CompareMemoryHighArgs, arms: &[ConcurrentArm]) -> BlockReport {
+    let mut coverage = BlockCoverage {
+        attempted_rounds: Vec::new(),
+        covered_rounds: Vec::new(),
+        eligible_rounds: Vec::new(),
+        all_orders_measured: false,
+        excluded_rounds: Vec::new(),
+    };
+    let mut comparisons = Vec::new();
+    for (round, round_arms) in rounds_by_index(arms) {
+        coverage.attempted_rounds.push(round);
+        if round_arms.len() == BlockArm::ALL.len()
+            && round_arms.iter().all(|arm| arm.measurement.is_some())
+        {
+            coverage.covered_rounds.push(round);
+        }
+        let comparison = if args.shared_slice_smoke {
+            Err(vec!["smoke arms are not scored".into()])
+        } else {
+            block_comparison(round, &round_arms)
+        };
+        match comparison {
+            Ok(comparison) => {
+                coverage.eligible_rounds.push(round);
+                comparisons.push(comparison);
+            }
+            Err(reasons) => coverage.excluded_rounds.push(BlockExclusion {
+                round,
+                order: BLOCK_ORDERS[(round - 1) % BLOCK_ORDERS.len()]
+                    .map(BlockArm::label)
+                    .to_vec(),
+                reasons,
+            }),
+        }
+    }
+    coverage.all_orders_measured = (0..BLOCK_ORDERS.len()).all(|order| {
+        coverage
+            .covered_rounds
+            .iter()
+            .any(|round| (round - 1) % BLOCK_ORDERS.len() == order)
+    });
+    BlockReport {
+        orders: BLOCK_ORDERS,
+        requested_rounds: args.repeat.get(),
+        coverage,
+        comparisons,
+    }
+}
+
+fn rounds_by_index(arms: &[ConcurrentArm]) -> BTreeMap<usize, Vec<&ConcurrentArm>> {
+    let mut rounds: BTreeMap<usize, Vec<&ConcurrentArm>> = BTreeMap::new();
+    for arm in arms {
+        rounds.entry(arm.round).or_default().push(arm);
+    }
+    rounds
+}
+
+/// Pairs one round's three arms, or lists why the round cannot enter a ratio.
+fn block_comparison(round: usize, arms: &[&ConcurrentArm]) -> Result<BlockComparison, Vec<String>> {
+    let mut reasons = Vec::new();
+    let mut samples = Vec::new();
+    let mut order = Vec::new();
+    let mut order_position = BTreeMap::new();
+    for arm in arms {
+        let Some(label) = arm.arm else {
+            reasons.push(format!("position {} has no block arm", arm.position));
+            continue;
+        };
+        order.push(label.label());
+        order_position.insert(label.label(), arm.position);
+        match &arm.measurement {
+            Some(measurement) => match arm_sample(measurement) {
+                Err(reason) => reasons.push(format!("{}: {reason}", label.label())),
+                Ok(_) if !measurement.eligible() => reasons.push(format!(
+                    "{}: incomplete shared-slice telemetry",
+                    label.label()
+                )),
+                Ok(sample) => samples.push((label, sample)),
+            },
+            None => reasons.push(match &arm.error {
+                Some(error) => format!("{}: {error}", label.label()),
+                None => format!("{}: no measurement", label.label()),
+            }),
+        }
+    }
+    for arm in BlockArm::ALL {
+        if !order.contains(&arm.label()) {
+            reasons.push(format!("{}: arm not recorded", arm.label()));
+        }
+    }
+    let find = |arm: BlockArm| {
+        samples
+            .iter()
+            .find(|(label, _)| *label == arm)
+            .map(|(_, sample)| *sample)
+    };
+    match (
+        find(BlockArm::Control),
+        find(BlockArm::Treatment),
+        find(BlockArm::Max),
+    ) {
+        (Some(control), Some(treatment), Some(max)) if reasons.is_empty() => Ok(BlockComparison {
+            round,
+            order,
+            order_position,
+            probe_samples: [
+                (BlockArm::Control, control.probes),
+                (BlockArm::Treatment, treatment.probes),
+                (BlockArm::Max, max.probes),
+            ]
+            .into_iter()
+            .map(|(arm, probes)| (arm.label(), probes))
+            .collect(),
+            control_probe_p95_ms: control.p95_ms,
+            treatment_probe_p95_ms: treatment.p95_ms,
+            max_probe_p95_ms: max.p95_ms,
+            treatment_p95_ratio: treatment.p95_ms / control.p95_ms,
+            max_p95_ratio: max.p95_ms / control.p95_ms,
+            control_makespan_ms: control.makespan_ms,
+            treatment_makespan_ms: treatment.makespan_ms,
+            max_makespan_ms: max.makespan_ms,
+            treatment_makespan_ratio: ratio_u64(treatment.makespan_ms, control.makespan_ms),
+            max_makespan_ratio: ratio_u64(max.makespan_ms, control.makespan_ms),
+        }),
+        _ => Err(reasons),
+    }
+}
+
+fn offset_comparisons(arms: &[ConcurrentArm]) -> Vec<serde_json::Value> {
+    arms.as_chunks::<2>().0.iter().filter_map(|pair| {
+        let simultaneous = pair.iter().find(|arm| arm.second_job_offset_ms == Some(0))?;
+        let delayed = pair.iter().find(|arm| arm.second_job_offset_ms.is_some_and(|offset| offset > 0))?;
+        if simultaneous.round != delayed.round || simultaneous.configured_high_mib != delayed.configured_high_mib {
+            return None;
+        }
+        let (base, treatment) = (simultaneous.measurement.as_ref()?, delayed.measurement.as_ref()?);
+        if !base.eligible() || !treatment.eligible() {
+            return None;
+        }
+        let (base_ms, treatment_ms) = (base.successful_makespan_ms?, treatment.successful_makespan_ms?);
+        let window_ms = base_ms.min(treatment_ms);
+        let in_window = |arm: &ConcurrentMeasurement| {
+            let end = arm.probe_ticks.partition_point(|tick| tick.finished_ms.is_some_and(|ms| ms <= window_ms));
+            summarize_probe_ticks(&arm.probe_ticks[..end])
+        };
+        let (base_probe, treatment_probe) = (in_window(base), in_window(treatment));
+        if base_probe.samples.min(treatment_probe.samples) < MIN_PROBE_SAMPLES || base_probe.p95_ms <= 0.0 {
+            return None;
+        }
+        let base_psi = base.shared_psi_full_delta_us?;
+        Some(serde_json::json!({
+            "round": simultaneous.round,
+            "common_window_ms": window_ms,
+            "probe_samples": [base_probe.samples, treatment_probe.samples],
+            "p95_ratio": treatment_probe.p95_ms / base_probe.p95_ms,
+            "makespan_ratio": ratio_u64(treatment_ms, base_ms),
+            "parent_psi_full_total_ratio": (base_psi > 0).then(|| ratio_u64(treatment.shared_psi_full_delta_us.unwrap_or(0), base_psi)),
+            "parent_local_max_events": [base.shared_local_max_events_delta, treatment.shared_local_max_events_delta],
+        }))
+    }).collect()
+}
+
+fn arm_sample(measurement: &ConcurrentMeasurement) -> Result<ArmSample, &'static str> {
+    let makespan_ms = measurement
+        .successful_makespan_ms
+        .ok_or("both copies did not exit 0")?;
+    let summary = summarize_probe_ticks(&measurement.probe_ticks);
+    if summary.samples < MIN_PROBE_SAMPLES {
+        return Err("fewer successful probe samples than the minimum");
+    }
+    if summary.p95_ms <= 0.0 {
+        return Err("probe p95 is not positive");
+    }
+    if makespan_ms == 0 {
+        return Err("successful makespan is zero");
+    }
+    Ok(ArmSample {
+        probes: summary.samples,
+        p95_ms: summary.p95_ms,
+        makespan_ms,
+    })
+}
+
+fn ratio_u64(part: u64, whole: u64) -> f64 {
+    part as f64 / whole as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use std::collections::BTreeSet;
+
+    fn cli(extra: &[&str], shared_slice: bool) -> Result<crate::Cli, clap::Error> {
+        let mut argv: Vec<String> = [
+            "tinycorgi-bench",
+            "compare-memory-high",
+            "--label",
+            "linker",
+            "--memory-high-mib",
+            "3532",
+            "--memory-max-mib",
+            "4416",
+            "--memory-swap-max-mib",
+            "1024",
+            "--json-out",
+            "unused.json",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        if shared_slice {
+            argv.push("--shared-slice".into());
+            argv.push("/sys/fs/cgroup/tinycorgi_r2.slice".into());
+        }
+        argv.extend(extra.iter().map(|value| (*value).to_owned()));
+        argv.push("--".into());
+        argv.push("/bin/true".into());
+        crate::Cli::try_parse_from(argv)
+    }
+
+    fn args(extra: &[&str]) -> CompareMemoryHighArgs {
+        let cli = cli(extra, true).expect("parse the MemoryHigh comparison CLI");
+        let crate::Commands::CompareMemoryHigh(args) = cli.command else {
+            panic!("expected the MemoryHigh comparison command")
+        };
+        args
+    }
+
+    fn block_args() -> CompareMemoryHighArgs {
+        args(&[
+            "--three-way-block",
+            "--treatment-high-mib",
+            "3900",
+            "--repeat",
+            "6",
+        ])
+    }
+
+    fn tick(total_ms: f64) -> ProbeTickRecord {
+        ProbeTickRecord {
+            total_ms,
+            git_ms: total_ms,
+            io_ms: 0.0,
+            scheduling_ms: 0.0,
+            finished_ms: Some(0),
+            ok: true,
+        }
+    }
+
+    fn measurement_with(p95_ms: f64, makespan_ms: u64, samples: usize) -> ConcurrentMeasurement {
+        ConcurrentMeasurement {
+            jobs: [None, None],
+            errors: [None, None],
+            ancestor_limits_confirmed: true,
+            overlap_ms: Some(1),
+            successful_makespan_ms: Some(makespan_ms),
+            interrupted: false,
+            shared_peak_sampled_current_mib: Some(1),
+            shared_peak_sampled_swap_mib: Some(0),
+            shared_oom_kill_delta: Some(0),
+            shared_max_events_delta: Some(0),
+            shared_local_max_events_delta: Some(0),
+            shared_local_oom_events_delta: Some(0),
+            shared_pgsteal_pages_delta: Some(0),
+            shared_psi_full_delta_us: Some(0),
+            host_psi_full_delta_us: Some(0),
+            phase_trace: None,
+            probe_ticks: vec![tick(p95_ms); samples],
+            probe_error: None,
+        }
+    }
+
+    fn measurement(p95_ms: f64, makespan_ms: u64) -> ConcurrentMeasurement {
+        measurement_with(p95_ms, makespan_ms, MIN_PROBE_SAMPLES)
+    }
+
+    fn measured(round: usize, position: usize, planned: PlannedArm) -> ConcurrentArm {
+        let label = planned.label.expect("block arms carry a label");
+        let (p95_ms, makespan_ms) = match label {
+            BlockArm::Control => (100.0, 1000),
+            BlockArm::Treatment => (50.0, 800),
+            BlockArm::Max => (25.0, 400),
+        };
+        ConcurrentArm {
+            round,
+            position,
+            arm: Some(label),
+            second_job_offset_ms: planned.offset_ms,
+            configured_high_mib: planned.high_mib,
+            pre_run: PreRunPressure {
+                settled_cleanly: true,
+                ..PreRunPressure::default()
+            },
+            error: None,
+            measurement: Some(measurement(p95_ms, makespan_ms)),
+        }
+    }
+
+    #[test]
+    fn three_way_block_requires_a_shared_slice_and_a_finite_treatment() {
+        let flag = [
+            "--three-way-block",
+            "--treatment-high-mib",
+            "3900",
+            "--repeat",
+            "6",
+        ];
+        assert!(cli(&flag, false).is_err(), "a block needs the shared slice");
+        assert!(
+            cli(&["--three-way-block", "--repeat", "6"], true).is_err(),
+            "a block needs a finite treatment threshold"
+        );
+        assert!(cli(&flag, true).is_ok());
+    }
+
+    #[test]
+    fn block_reference_requires_a_multiple_of_six_rounds() {
+        let unbalanced = args(&[
+            "--three-way-block",
+            "--treatment-high-mib",
+            "3900",
+            "--repeat",
+            "4",
+        ]);
+        let error = super::super::validate(&unbalanced).expect_err("reject an unbalanced block");
+        assert!(
+            error.to_string().contains("multiple of six"),
+            "unexpected error: {error}"
+        );
+        super::super::validate(&block_args()).expect("accept six balanced rounds");
+        super::super::validate(&args(&[])).expect("keep the two-arm comparison valid");
+    }
+
+    #[test]
+    fn finite_treatment_must_stay_between_control_and_max() {
+        let error = super::super::validate(&args(&["--treatment-high-mib", "4416"]))
+            .expect_err("reject a treatment at MemoryMax");
+        assert!(
+            error.to_string().contains("below MemoryMax"),
+            "unexpected error: {error}"
+        );
+        super::super::validate(&args(&["--treatment-high-mib", "3900"]))
+            .expect("accept the finite treatment");
+    }
+
+    #[test]
+    fn pair_mode_keeps_the_alternating_order_without_block_labels() {
+        let pair = args(&[]);
+        assert!(!pair.three_way_block);
+        let first = plan_round(&pair, 1);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].high_mib, Some(3532));
+        assert_eq!(first[0].label, None);
+        assert_eq!(
+            first[1].high_mib, None,
+            "an unset treatment stays unlimited"
+        );
+        assert_eq!(first[1].label, None);
+        let second = plan_round(&pair, 2);
+        assert_eq!(second[0].high_mib, None);
+        assert_eq!(second[0].label, None);
+        assert_eq!(second[1].high_mib, Some(3532));
+
+        let finite = plan_round(&args(&["--treatment-high-mib", "3900"]), 1);
+        assert_eq!(finite[1].high_mib, Some(3900));
+        assert_eq!(finite[1].label, None);
+    }
+
+    #[test]
+    fn block_mode_cycles_the_six_balanced_orders() {
+        let args = block_args();
+        let rounds: Vec<Vec<Option<u64>>> = (1..=BLOCK_ORDERS.len())
+            .map(|round| {
+                plan_round(&args, round)
+                    .into_iter()
+                    .map(|planned| planned.high_mib)
+                    .collect()
+            })
+            .collect();
+        let expected: Vec<Vec<Option<u64>>> = BLOCK_ORDERS
+            .iter()
+            .map(|order| order.iter().map(|arm| arm.high_mib(&args)).collect())
+            .collect();
+        assert_eq!(rounds, expected);
+        assert_eq!(rounds[0], [Some(3532), Some(3900), None]);
+        assert_eq!(
+            plan_round(&args, 1)
+                .into_iter()
+                .map(|planned| planned.label)
+                .collect::<Vec<_>>(),
+            [
+                Some(BlockArm::Control),
+                Some(BlockArm::Treatment),
+                Some(BlockArm::Max)
+            ]
+        );
+        assert_eq!(
+            plan_round(&args, BLOCK_ORDERS.len() + 1),
+            plan_round(&args, 1),
+            "the orders repeat after one balanced cycle"
+        );
+    }
+
+    #[test]
+    fn block_orders_balance_positions_and_successors() {
+        let distinct = BLOCK_ORDERS
+            .iter()
+            .map(|order| order.map(BlockArm::label).to_vec())
+            .collect::<BTreeSet<Vec<&'static str>>>();
+        assert_eq!(distinct.len(), BLOCK_ORDERS.len());
+        for position in 0..BlockArm::ALL.len() {
+            for arm in BlockArm::ALL {
+                assert_eq!(
+                    BLOCK_ORDERS
+                        .iter()
+                        .filter(|order| order[position] == arm)
+                        .count(),
+                    2,
+                    "position {position} arm {}",
+                    arm.label()
+                );
+            }
+        }
+        for first in BlockArm::ALL {
+            for second in BlockArm::ALL {
+                if first == second {
+                    continue;
+                }
+                let pair = [first.label(), second.label()];
+                let successors = BLOCK_ORDERS
+                    .iter()
+                    .filter(|order| {
+                        order
+                            .windows(2)
+                            .any(|window| [window[0].label(), window[1].label()] == pair)
+                    })
+                    .count();
+                assert_eq!(successors, 2, "successor pair {pair:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn block_arm_labels_match_their_serialized_names() {
+        for arm in BlockArm::ALL {
+            assert_eq!(
+                serde_json::to_value(arm).expect("serialize a block arm"),
+                serde_json::Value::String(arm.label().into())
+            );
+        }
+    }
+
+    #[test]
+    fn arm_labels_appear_only_in_block_reports() {
+        let pair_arm = ConcurrentArm {
+            round: 1,
+            position: 1,
+            arm: None,
+            second_job_offset_ms: None,
+            configured_high_mib: Some(3532),
+            pre_run: PreRunPressure::default(),
+            error: None,
+            measurement: None,
+        };
+        let record = serde_json::to_value(&pair_arm).expect("serialize a pair arm");
+        assert!(
+            record.get("arm").is_none(),
+            "the pair report keeps its schema: {record}"
+        );
+        assert_eq!(record["configured_high_mib"], 3532);
+
+        let block_arm = measured(
+            1,
+            1,
+            PlannedArm {
+                label: Some(BlockArm::Max),
+                high_mib: None,
+                offset_ms: None,
+            },
+        );
+        let record = serde_json::to_value(&block_arm).expect("serialize a block arm");
+        assert_eq!(record["arm"], "max");
+        assert_eq!(record["configured_high_mib"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn block_report_keeps_order_and_coverage_apart_from_paired_ratios() {
+        let args = block_args();
+        let arms = (1..=BLOCK_ORDERS.len())
+            .flat_map(|round| {
+                plan_round(&args, round)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, planned)| measured(round, index + 1, planned))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let report = block_report(&args, &arms);
+        assert_eq!(report.comparisons.len(), BLOCK_ORDERS.len());
+        assert!(report.coverage.excluded_rounds.is_empty());
+        assert!(report.coverage.all_orders_measured);
+        assert!(report.coverage.complete(args.repeat.get()));
+        for comparison in &report.comparisons {
+            assert_eq!(comparison.order.len(), BlockArm::ALL.len());
+            assert_eq!(comparison.order_position.len(), BlockArm::ALL.len());
+            assert!((comparison.treatment_p95_ratio - 0.5).abs() < 1e-9);
+            assert!((comparison.max_p95_ratio - 0.25).abs() < 1e-9);
+            assert!((comparison.treatment_makespan_ratio - 0.8).abs() < 1e-9);
+            assert!((comparison.max_makespan_ratio - 0.4).abs() < 1e-9);
+            assert_eq!(comparison.control_makespan_ms, 1000);
+            assert_eq!(comparison.max_makespan_ms, 400);
+            assert_eq!(
+                comparison.probe_samples[BlockArm::Control.label()],
+                MIN_PROBE_SAMPLES
+            );
+        }
+    }
+
+    #[test]
+    fn block_report_excludes_incomplete_rounds_from_paired_ratios() {
+        let args = block_args();
+        let mut arms = Vec::new();
+        for round in 1..=2 {
+            for (index, planned) in plan_round(&args, round).into_iter().enumerate() {
+                let mut arm = measured(round, index + 1, planned);
+                match (round, arm.arm) {
+                    (1, Some(BlockArm::Treatment)) => {
+                        arm.measurement = Some(measurement_with(50.0, 800, MIN_PROBE_SAMPLES - 1));
+                    }
+                    (2, Some(BlockArm::Max)) => {
+                        arm.measurement = None;
+                        arm.error = Some("probe harness stopped".into());
+                    }
+                    _ => {}
+                }
+                arms.push(arm);
+            }
+        }
+        // A stopped run can leave the block short of its last arm.
+        for (index, planned) in plan_round(&args, 3).into_iter().take(2).enumerate() {
+            arms.push(measured(3, index + 1, planned));
+        }
+        let report = block_report(&args, &arms);
+        assert!(
+            report.comparisons.is_empty(),
+            "no ratio from incomplete rounds"
+        );
+        assert_eq!(report.coverage.attempted_rounds, [1, 2, 3]);
+        assert_eq!(
+            report.coverage.covered_rounds,
+            [1],
+            "a truncated block is not a covered round"
+        );
+        assert_eq!(report.coverage.eligible_rounds, Vec::<usize>::new());
+        assert!(!report.coverage.all_orders_measured);
+        assert!(!report.coverage.complete(3));
+        let reasons = report
+            .coverage
+            .excluded_rounds
+            .iter()
+            .flat_map(|excluded| excluded.reasons.iter().map(String::as_str))
+            .collect::<Vec<_>>();
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason.starts_with("treatment: fewer successful probe samples")),
+            "reasons: {reasons:?}"
+        );
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason == &"max: probe harness stopped"),
+            "reasons: {reasons:?}"
+        );
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason.ends_with(": arm not recorded")),
+            "reasons: {reasons:?}"
+        );
     }
 }

@@ -6,6 +6,9 @@ on:
       mode:
         type: string
         default: reference
+      comparison:
+        type: string
+        default: mixed
   workflow_dispatch:
     inputs:
       mode:
@@ -13,6 +16,11 @@ on:
         type: choice
         default: reference
         options: [smoke, reference]
+      comparison:
+        description: Matched workloads and interactive release schedule
+        type: choice
+        default: mixed
+        options: [mixed, interactive-batch, interactive-delayed]
 
 permissions:
   contents: read
@@ -25,6 +33,7 @@ jobs:
     env:
       TINYCORGI_SLICE: tinycorgi_mixed_reference.slice
       BENCH_MODE: ${{ inputs.mode }}
+      BENCH_COMPARISON: ${{ inputs.comparison }}
       PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
       RUSTUP_TOOLCHAIN: '1.100.0'
       CARGO_INCREMENTAL: '0'
@@ -125,18 +134,25 @@ jobs:
           PY
           rounds=4
           if [[ "$BENCH_MODE" == smoke ]]; then rounds=1; fi
+          criteria=(--p95-ratio-limit 1.05 --makespan-ratio-limit 0.90)
+          case "$BENCH_COMPARISON" in
+              mixed) ;;
+              interactive-batch) criteria=(--interactive-admission) ;;
+              interactive-delayed) criteria=(--interactive-admission --interactive-release-delay-ms 3000) ;;
+              *) exit 64 ;;
+          esac
           ./target/release/tinycorgi-bench compare-mixed-admission \
               --shared-slice "$SHARED_SLICE" --case "$base/case.json" --out "$RUNNER_TEMP/mixed" \
               --scratch-dir "$base/scratch" \
               --mode "$BENCH_MODE" --repeat "$rounds" --workers 4 --probe-interval-ms 400 \
-              --timeout-secs 360 --settle-secs 120 --p95-ratio-limit 1.05 --makespan-ratio-limit 0.90
+              --timeout-secs 360 --settle-secs 120 "${criteria[@]}"
       - name: Stop the shared slice
         if: always() && env.SHARED_SLICE != ''
         run: systemctl --user stop "$TINYCORGI_SLICE"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: mixed-admission-${{ inputs.mode }}
+          name: ${{ inputs.comparison == 'mixed' && 'mixed-admission' || inputs.comparison }}-${{ inputs.mode }}
           path: |
             ${{ runner.temp }}/mixed/
             ${{ runner.temp }}/mixed-fixtures/case.json

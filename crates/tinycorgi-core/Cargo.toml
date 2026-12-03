@@ -4,11 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Resource-aware scheduling engine, runner adapters, diagnostics, and OS containment backends"
 
 [dependencies]
-tinycorgi-protocol = { version = "0.1.0", path = "../tinycorgi-protocol" }
-anyhow.workspace = true
+tinycorgi-protocol.workspace = true
 async-trait.workspace = true
 regex.workspace = true
 rusqlite.workspace = true

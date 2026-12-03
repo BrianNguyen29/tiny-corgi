@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Local-first resource-aware execution control plane CLI, daemon, shim, and MCP server"
 
 [[bin]]
@@ -11,8 +12,8 @@ name = "tinycorgi"
 path = "src/main.rs"
 
 [dependencies]
-tinycorgi-protocol = { version = "0.1.0", path = "../tinycorgi-protocol" }
-tinycorgi-core = { version = "0.1.0", path = "../tinycorgi-core" }
+tinycorgi-protocol.workspace = true
+tinycorgi-core.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 serde_json.workspace = true

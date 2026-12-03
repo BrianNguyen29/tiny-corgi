@@ -33,14 +33,27 @@ enum Commands {
     Doctor(cmd::doctor::DoctorArgs),
     /// Prints recommended runner settings and host-wide command slots.
     Preset(cmd::preset::PresetArgs),
+    /// Prints the stored diagnosis for a finished job.
+    Explain(cmd::explain::ExplainArgs),
+    /// Installs opt-in PATH links for supported direct runners.
+    #[cfg(unix)]
+    Shim(cmd::shim::ShimArgs),
 }
 
 fn main() {
+    #[cfg(unix)]
+    if let Some((runner, args)) = cmd::shim::invocation() {
+        let code = cmd::shim::dispatch(&runner, args).unwrap_or_else(|error| {
+            eprintln!("[tinycorgi] shim {runner}: {error:#}");
+            1
+        });
+        std::process::exit(code);
+    }
+    init_tracing();
     std::process::exit(run_cli());
 }
 
-#[tokio::main]
-async fn run_cli() -> i32 {
+fn init_tracing() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -48,7 +61,10 @@ async fn run_cli() -> i32 {
         )
         .with_writer(std::io::stderr)
         .init();
+}
 
+#[tokio::main]
+async fn run_cli() -> i32 {
     let cli = Cli::parse();
     if cli.check {
         println!(
@@ -65,6 +81,9 @@ async fn run_cli() -> i32 {
         Some(Commands::Cancel(args)) => ("cancel", cmd::cancel::execute(args).await),
         Some(Commands::Doctor(args)) => ("doctor", cmd::doctor::execute(args).await),
         Some(Commands::Preset(args)) => ("preset", cmd::preset::execute(args).await.map(|()| 0)),
+        Some(Commands::Explain(args)) => ("explain", cmd::explain::execute(args)),
+        #[cfg(unix)]
+        Some(Commands::Shim(args)) => ("shim", cmd::shim::execute(args)),
         None => {
             println!(
                 "tinycorgi {} (protocol v{}); run `tinycorgi --help` for usage",

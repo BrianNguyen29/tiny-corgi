@@ -301,8 +301,59 @@ pub(super) struct CgroupV2Report {
     pub psi_cpu: bool,
     /// Whether `/proc/pressure/io` is readable.
     pub psi_io: bool,
+    /// Read-only inventory of optional kernel latency controls.
+    pub latency_controls: LinuxLatencyControls,
     /// Tightest finite limits along the current process hierarchy.
     pub limits: CgroupLimits,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct LinuxLatencyControls {
+    pub io_weight_exposed: bool,
+    pub io_latency_exposed: bool,
+    pub io_stat_readable: bool,
+    pub workspace_block_device: Option<String>,
+    pub workspace_io_cost_enabled: Option<bool>,
+    pub sched_ext_state: Option<String>,
+    pub sched_ext_ops: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+fn probe_latency_controls(mount_root: &Path, controller_dir: &Path) -> LinuxLatencyControls {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let workspace_block_device = std::fs::metadata(".").ok().and_then(|metadata| {
+        let device = metadata.dev();
+        let id = format!("{}:{}", libc::major(device), libc::minor(device));
+        Path::new("/sys/dev/block").join(&id).exists().then_some(id)
+    });
+    let workspace_io_cost_enabled = workspace_block_device.as_deref().and_then(|device| {
+        let qos = read_trimmed(&mount_root.join("io.cost.qos"))?;
+        io_cost_enabled(&qos, device)
+    });
+    let sched_ext = Path::new("/sys/kernel/sched_ext");
+    LinuxLatencyControls {
+        io_weight_exposed: controller_dir.join("io.weight").exists(),
+        io_latency_exposed: controller_dir.join("io.latency").exists(),
+        io_stat_readable: std::fs::read_to_string(controller_dir.join("io.stat")).is_ok(),
+        workspace_block_device,
+        workspace_io_cost_enabled,
+        sched_ext_state: read_trimmed(&sched_ext.join("state")),
+        sched_ext_ops: read_trimmed(&sched_ext.join("root/ops")).filter(|ops| !ops.is_empty()),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn io_cost_enabled(qos: &str, device: &str) -> Option<bool> {
+    let mut fields = qos
+        .lines()
+        .map(str::split_whitespace)
+        .find_map(|mut fields| (fields.next() == Some(device)).then_some(fields))?;
+    fields.find_map(|field| match field {
+        "enable=0" => Some(false),
+        "enable=1" => Some(true),
+        _ => None,
+    })
 }
 
 /// Controller names `tinycorgi` cannot enforce containment without.
@@ -359,6 +410,7 @@ pub(super) fn probe_cgroup_v2() -> CgroupV2Report {
         psi_memory: psi_readable("memory"),
         psi_cpu: psi_readable("cpu"),
         psi_io: psi_readable("io"),
+        latency_controls: probe_latency_controls(mount_root, controller_dir),
         limits,
         available_controllers,
         enabled_controllers,
@@ -368,6 +420,15 @@ pub(super) fn probe_cgroup_v2() -> CgroupV2Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qos_is_reported_only_for_the_workspace_block_device() {
+        let qos = "8:1 enable=0 ctrl=auto\n8:10 enable=1 ctrl=user";
+        assert_eq!(io_cost_enabled(qos, "8:1"), Some(false));
+        assert_eq!(io_cost_enabled(qos, "8:10"), Some(true));
+        assert_eq!(io_cost_enabled(qos, "8:100"), None);
+        assert_eq!(io_cost_enabled("8:1 ctrl=auto", "8:1"), None);
+    }
 
     #[test]
     fn wsl_windows_mount_detects_c_and_d_drives_only() {

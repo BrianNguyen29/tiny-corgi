@@ -117,6 +117,12 @@ pub(crate) struct CompareMixedAdmissionArgs {
     /// Pre-registered bound for the median paired `daemon/one_slot` makespan ratio.
     #[arg(long)]
     makespan_ratio_limit: Option<f64>,
+    /// Compare baseline and interactive-probe daemons against priority-first one/two-slot presets.
+    #[arg(long)]
+    interactive_admission: bool,
+    /// Time after batch release to submit the interactive pytest job (default: simultaneous).
+    #[arg(long, requires = "interactive_admission", default_value = "0")]
+    interactive_release_delay_ms: u64,
     /// Optional explicit path to `tinycorgi` binary (defaults to sibling `tinycorgi`).
     #[arg(long)]
     tinycorgi_bin: Option<PathBuf>,
@@ -129,6 +135,7 @@ enum MixedArm {
     PresetTwoSlot,
     PresetOneSlot,
     ManagedDaemon,
+    ManagedInteractiveProbe,
 }
 
 impl MixedArm {
@@ -138,12 +145,15 @@ impl MixedArm {
             Self::PresetTwoSlot => "preset -j N scopes in the shared slice, two command slots",
             Self::PresetOneSlot => "preset -j N scopes in the shared slice, one command slot",
             Self::ManagedDaemon => "tinycorgi run against a fresh fail-closed daemon",
+            Self::ManagedInteractiveProbe => {
+                "fail-closed daemon with one bounded interactive probe"
+            }
         }
     }
 
     const fn max_concurrent(self, jobs: usize) -> usize {
         match self {
-            Self::PresetConcurrent | Self::ManagedDaemon => jobs,
+            Self::PresetConcurrent | Self::ManagedDaemon | Self::ManagedInteractiveProbe => jobs,
             Self::PresetTwoSlot => {
                 if jobs < 2 {
                     jobs
@@ -156,7 +166,7 @@ impl MixedArm {
     }
 
     const fn managed(self) -> bool {
-        matches!(self, Self::ManagedDaemon)
+        matches!(self, Self::ManagedDaemon | Self::ManagedInteractiveProbe)
     }
 
     const fn slug(self) -> &'static str {
@@ -165,6 +175,7 @@ impl MixedArm {
             Self::PresetTwoSlot => "preset-two-slot",
             Self::PresetOneSlot => "preset-one-slot",
             Self::ManagedDaemon => "managed-daemon",
+            Self::ManagedInteractiveProbe => "managed-interactive-probe",
         }
     }
 }
@@ -177,6 +188,38 @@ const ORDERS: [&[MixedArm]; ARM_COUNT] = {
     };
     [&[C, T, S, D], &[T, D, C, S], &[D, S, T, C], &[S, C, D, T]]
 };
+
+const INTERACTIVE_ORDERS: [&[MixedArm]; ARM_COUNT] = {
+    use MixedArm::{
+        ManagedDaemon as D, ManagedInteractiveProbe as I, PresetOneSlot as S, PresetTwoSlot as T,
+    };
+    [&[I, T, S, D], &[T, D, I, S], &[D, S, T, I], &[S, I, D, T]]
+};
+const INTERACTIVE_PROBE_TOML: &str =
+    "\n[policy.interactive_probe]\nrunner = 'pytest'\nmax_reservation_mb = 2000\n";
+const INTERACTIVE_COMPLETION_LIMIT_MS: u64 = 5000;
+
+impl CompareMixedAdmissionArgs {
+    fn ratio_limits(&self) -> (Option<f64>, Option<f64>) {
+        if self.interactive_admission {
+            let limit = |value: Option<f64>| Some(value.unwrap_or(1.05).min(1.05));
+            (
+                limit(self.p95_ratio_limit),
+                limit(self.makespan_ratio_limit),
+            )
+        } else {
+            (self.p95_ratio_limit, self.makespan_ratio_limit)
+        }
+    }
+
+    fn orders(&self) -> &'static [&'static [MixedArm]; ARM_COUNT] {
+        if self.interactive_admission {
+            &INTERACTIVE_ORDERS
+        } else {
+            &ORDERS
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -444,6 +487,7 @@ fn resolve_program(program: &str) -> anyhow::Result<PathBuf> {
 
 /// One job invocation shared by every arm.
 struct JobInvocation {
+    release_ms: u64,
     label: String,
     session: String,
     runner: RunnerKind,
@@ -647,6 +691,9 @@ async fn prepare(args: &CompareMixedAdmissionArgs) -> anyhow::Result<Prepared> {
         args.workers.get(),
         args.scratch_dir.as_deref(),
     )?;
+    if args.interactive_admission {
+        validate_interactive_case(args, &plan)?;
+    }
     for job in &plan.jobs {
         ensure!(
             parse_limit(slice.limits.max.as_deref()).is_some_and(
@@ -670,6 +717,11 @@ async fn prepare(args: &CompareMixedAdmissionArgs) -> anyhow::Result<Prepared> {
         .with_context(|| format!("create new report directory {}", args.out.display()))?;
     let config_path = args.out.join("host_config.toml");
     fs::write(&config_path, C1_HOST_CONFIG_TOML)?;
+    if args.interactive_admission {
+        let config = format!("{C1_HOST_CONFIG_TOML}{INTERACTIVE_PROBE_TOML}");
+        HostConfig::from_toml_str(&config).context("parse interactive probe host config")?;
+        fs::write(args.out.join("host_config_interactive.toml"), config)?;
+    }
     let tmp = tempfile::Builder::new()
         .prefix("tinycorgi_mixed_")
         .tempdir()
@@ -699,6 +751,29 @@ async fn prepare(args: &CompareMixedAdmissionArgs) -> anyhow::Result<Prepared> {
         self_exe,
         probe,
     })
+}
+
+fn validate_interactive_case(
+    args: &CompareMixedAdmissionArgs,
+    plan: &CasePlan,
+) -> anyhow::Result<()> {
+    let mut interactive = plan
+        .jobs
+        .iter()
+        .filter(|job| job.priority == Priority::Interactive);
+    ensure!(
+        interactive
+            .next()
+            .is_some_and(|job| job.runner.as_str() == "pytest")
+            && interactive.next().is_none(),
+        "interactive admission requires exactly one interactive job, using pytest"
+    );
+    ensure!(
+        Duration::from_millis(args.interactive_release_delay_ms)
+            < Duration::from_secs(args.timeout_secs.get()),
+        "interactive release delay must be shorter than the command timeout"
+    );
+    Ok(())
 }
 
 fn print_preflight(slice: &SharedSlice, host: &HostPressureSample, plan: &CasePlan) {
@@ -774,7 +849,8 @@ async fn measure_rounds(
     let mut records = Vec::new();
     let mut errors = Vec::new();
     'rounds: for round in rounds {
-        let order = ORDERS[round % ORDERS.len()];
+        let orders = ctx.args.orders();
+        let order = orders[round % orders.len()];
         for (index, &arm) in order.iter().enumerate() {
             if *cancelled.borrow() {
                 break 'rounds;
@@ -856,14 +932,22 @@ async fn run_managed_arm(
     tmp: &Path,
     cancelled: &watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    let files = daemon_files(tmp, ctx.out, record.round);
+    let treatment = record.arm == MixedArm::ManagedInteractiveProbe;
+    let files = daemon_files(tmp, ctx.out, record.round, treatment);
     fs::create_dir_all(&files.dir)?;
+    let config;
+    let config_path = if treatment {
+        config = ctx.out.join("host_config_interactive.toml");
+        &config
+    } else {
+        ctx.config_path
+    };
     let no_wrappers = BTreeMap::new();
     let harness = BenchHarness {
         tinycorgi_exe: ctx.tinycorgi_exe,
         wrappers: &no_wrappers,
         sock_path: &files.socket,
-        config_path: ctx.config_path,
+        config_path,
         db_path: &files.db,
         lease_log_path: &files.lease_log,
         linux_slice: ctx.slice.name.clone(),
@@ -884,13 +968,14 @@ async fn run_managed_arm(
     Ok(())
 }
 
-fn daemon_files(tmp: &Path, out: &Path, round: usize) -> DaemonFiles {
-    let dir = tmp.join(format!("daemon_r{round}"));
+fn daemon_files(tmp: &Path, out: &Path, round: usize, treatment: bool) -> DaemonFiles {
+    let suffix = if treatment { "_interactive" } else { "" };
+    let dir = tmp.join(format!("daemon_r{round}{suffix}"));
     DaemonFiles {
         socket: dir.join("sock"),
         db: dir.join("history.sqlite"),
-        lease_log: out.join(format!("leases_r{round}.log")),
-        trace: out.join(format!("scheduler_r{round}.jsonl")),
+        lease_log: out.join(format!("leases_r{round}{suffix}.log")),
+        trace: out.join(format!("scheduler_r{round}{suffix}.jsonl")),
         dir,
     }
 }
@@ -981,6 +1066,11 @@ fn pending_commands(
             index + 1
         );
         let invocation = JobInvocation {
+            release_ms: if job.priority == Priority::Interactive {
+                ctx.args.interactive_release_delay_ms
+            } else {
+                0
+            },
             label: job.label.clone(),
             session: job.session.clone(),
             runner: job.runner,
@@ -994,6 +1084,15 @@ fn pending_commands(
         };
         let command = build_command(ctx, record.arm, &invocation, harness)?;
         pending.push_back((invocation, command));
+    }
+    if ctx.args.interactive_admission && !record.arm.managed() {
+        pending
+            .make_contiguous()
+            .sort_by_key(|(job, _)| match job.priority {
+                Priority::Interactive => 0,
+                Priority::Normal => 1,
+                Priority::Background => 2,
+            });
     }
     Ok(pending)
 }
@@ -1016,24 +1115,36 @@ async fn drain_command_slots(
     let mut index = 0usize;
     loop {
         while !pending.is_empty() && active.len() < max_concurrent {
-            let Some((invocation, command)) = pending.pop_front() else {
+            let now_ms = elapsed_ms(start);
+            let Some(position) = pending
+                .iter()
+                .position(|(job, _)| job.release_ms <= now_ms || *cancelled.borrow())
+            else {
                 break;
+            };
+            let (invocation, command) = pending.remove(position).expect("ready pending job");
+            let remaining = if ctx.args.interactive_admission {
+                limit.saturating_sub(Duration::from_millis(
+                    now_ms.saturating_sub(invocation.release_ms),
+                ))
+            } else {
+                limit
             };
             let cancelled = cancelled.clone();
             active.spawn(async move {
                 (
                     index,
-                    execute_job(invocation, command, start, limit, &cancelled).await,
+                    execute_job(invocation, command, start, remaining, &cancelled).await,
                 )
             });
             index += 1;
         }
-        if active.is_empty() {
+        if active.is_empty() && pending.is_empty() {
             break;
         }
         tokio::select! {
             _ = tick.tick() => sample_slice_scopes(&ctx.slice.path, scopes),
-            joined = active.join_next() => {
+            joined = active.join_next(), if !active.is_empty() => {
                 match joined {
                     Some(Ok((position, job))) => completed.push((position, job)),
                     Some(Err(error)) => task_errors.push(error.to_string()),
@@ -1212,10 +1323,16 @@ async fn execute_job(
     limit: Duration,
     cancelled: &watch::Receiver<bool>,
 ) -> MixedJobRecord {
-    let mut record = new_job_record(&invocation, 0);
+    let mut record = new_job_record(&invocation, invocation.release_ms);
     if *cancelled.borrow() {
         record.termination = "interrupted";
         record.error = Some("comparison interrupted before launch".into());
+        return record;
+    }
+    if limit.is_zero() {
+        record.termination = "timeout";
+        record.error = Some("command timed out while waiting for a slot".into());
+        record.finished_ms = elapsed_ms(arm_start);
         return record;
     }
     let mut child = match command.spawn() {
@@ -1547,17 +1664,25 @@ struct RoundComparison {
 }
 
 fn paired_comparisons(records: &[MixedArmRecord]) -> Vec<RoundComparison> {
+    paired_comparisons_of(records, MixedArm::PresetOneSlot, MixedArm::ManagedDaemon)
+}
+
+fn paired_comparisons_of(
+    records: &[MixedArmRecord],
+    baseline: MixedArm,
+    treatment: MixedArm,
+) -> Vec<RoundComparison> {
     let mut comparisons = Vec::new();
     for round in records.as_chunks::<ARM_COUNT>().0 {
         let Some(one_slot) = round
             .iter()
-            .find(|record| record.arm == MixedArm::PresetOneSlot && record.eligible())
+            .find(|record| record.arm == baseline && record.eligible())
         else {
             continue;
         };
         let Some(managed) = round
             .iter()
-            .find(|record| record.arm == MixedArm::ManagedDaemon && record.eligible())
+            .find(|record| record.arm == treatment && record.eligible())
         else {
             continue;
         };
@@ -1800,7 +1925,7 @@ fn grant_criterion(records: &[MixedArmRecord]) -> CriterionOutcome {
         "every daemon grant reproduces the caps the preset arms applied, without degradation";
     let managed: Vec<&MixedArmRecord> = records
         .iter()
-        .filter(|record| record.arm == MixedArm::ManagedDaemon)
+        .filter(|record| record.arm.managed())
         .collect();
     if managed.is_empty() {
         return CriterionOutcome {
@@ -1930,15 +2055,12 @@ fn reference_contract_ok(
     slice: &SharedSlice,
     plan: &CasePlan,
 ) -> bool {
+    let (p95_limit, makespan_limit) = args.ratio_limits();
     args.mode == ExperimentMode::Reference
         && args.workers.get() == REFERENCE_WORKERS
         && args.probe_interval_ms.get() == REFERENCE_PROBE_INTERVAL_MS
-        && args
-            .p95_ratio_limit
-            .is_some_and(|limit| limit.is_finite() && limit > 0.0)
-        && args
-            .makespan_ratio_limit
-            .is_some_and(|limit| limit.is_finite() && limit > 0.0)
+        && p95_limit.is_some_and(|limit| limit.is_finite() && limit > 0.0)
+        && makespan_limit.is_some_and(|limit| limit.is_finite() && limit > 0.0)
         && host.mem_total_mb >= REFERENCE_MIN_HOST_MIB
         && host.logical_cores >= REFERENCE_MIN_CORES
         // This follow-up measures admission only: the shared slice keeps `MemoryHigh=max` and the
@@ -1979,13 +2101,22 @@ fn comparison_report(
     // measured makespan become `eligible_rounds` and feed the paired ratios.
     let eligible_rounds = matching_rounds(records, MixedArmRecord::eligible);
     let covered_rounds = matching_rounds(records, MixedArmRecord::information_gathered);
-    let all_orders_measured = (0..ORDERS.len()).all(|order| {
+    let orders = ctx.args.orders();
+    let all_orders_measured = (0..orders.len()).all(|order| {
         covered_rounds
             .iter()
-            .any(|round| (round - 1) % ORDERS.len() == order)
+            .any(|round| (round - 1) % orders.len() == order)
     });
-    let attempted_rounds = matching_rounds(records, MixedArmRecord::information_gathered);
-    let comparisons = paired_comparisons(records);
+    let attempted_rounds = &covered_rounds;
+    let comparisons = if ctx.args.interactive_admission {
+        paired_comparisons_of(
+            records,
+            MixedArm::ManagedDaemon,
+            MixedArm::ManagedInteractiveProbe,
+        )
+    } else {
+        paired_comparisons(records)
+    };
     let paired: std::collections::BTreeSet<usize> = comparisons
         .iter()
         .map(|comparison| comparison.round)
@@ -1996,60 +2127,38 @@ fn comparison_report(
         .filter(|round| !paired.contains(round))
         .collect::<Vec<_>>();
     let reference_contract_met = reference_contract_ok(ctx.args, host, ctx.slice, ctx.plan);
-    let criteria = evaluate_criteria(
-        records,
-        &comparisons,
-        attempted_rounds.len(),
-        reference_contract_met,
-        ctx.args,
-    );
+    let criteria = if ctx.args.interactive_admission {
+        interactive_criteria(
+            records,
+            &comparisons,
+            covered_rounds.len(),
+            reference_contract_met && all_orders_measured,
+            ctx.args.ratio_limits(),
+        )
+    } else {
+        evaluate_criteria(
+            records,
+            &comparisons,
+            attempted_rounds.len(),
+            reference_contract_met,
+            ctx.args,
+        )
+    };
     let criteria_passed = criteria
         .iter()
         .all(|criterion| criterion.status == GateStatus::Pass);
-    let managed_pool_pct = ctx
-        .plan
-        .jobs
-        .first()
-        .map_or(0, |job| job.expected.max_managed_memory_pct);
-    let pool_mib = host
-        .mem_total_mb
-        .saturating_mul(u64::from(managed_pool_pct))
-        / 100;
-    serde_json::json!({
+    let mut report = serde_json::json!({
         "schema_version": 1,
         "experiment": "c1b_mixed_admission",
-        "host": {
-            "memory_total_mib": host.mem_total_mb,
-            "memory_available_mib": host.mem_available_mb,
-            "logical_cores": host.logical_cores,
-            "memory_reserve_mib": ctx.plan.jobs.first().map_or(0, |job| job.expected.memory_reserve_mb),
-            "max_managed_memory_pct": managed_pool_pct,
-            "managed_pool_mib": pool_mib,
-        },
+        "host": host_json(host, ctx.plan),
         "host_config_toml": C1_HOST_CONFIG_TOML,
         "shared_slice": ctx.slice,
-        "case": {
-            "label": ctx.plan.label,
-            "path": ctx.plan.path,
-            "scratch_root": ctx.plan.scratch_root,
-            "argv_template": ctx.plan.jobs.iter().map(|job| serde_json::json!({
-                "label": job.label,
-                "argv": job.argv_template,
-            })).collect::<Vec<_>>(),
-            "jobs": ctx.plan.jobs.iter().map(|job| serde_json::json!({
-                "label": job.label,
-                "runner": job.runner.as_str(),
-                "priority": job.priority,
-                "cwd": job.cwd,
-                "argv": job.argv_template,
-                "expected_grant": job.expected,
-            })).collect::<Vec<_>>(),
-        },
+        "case": case_json(ctx.plan),
         "mode": ctx.args.mode,
         "workers": ctx.args.workers,
-        "orders": ORDERS,
+        "orders": orders,
         "first_round": ctx.args.first_round,
-        "requested_rounds": ctx.args.repeat.map_or(ORDERS.len(), NonZeroUsize::get),
+        "requested_rounds": ctx.args.repeat.map_or(orders.len(), NonZeroUsize::get),
         "probe_interval_ms": ctx.args.probe_interval_ms,
         "min_probe_ticks": MIN_PROBE_TICKS,
         "common_window_policy": "min(one_slot_makespan, daemon_makespan) per paired round; include probes that completed inside the common window",
@@ -2073,7 +2182,162 @@ fn comparison_report(
         "comparison_complete": reference_contract_met && all_orders_measured && errors.is_empty() && !interrupted,
         "criteria_passed": criteria_passed,
         "arms": records,
+    });
+    if ctx.args.interactive_admission {
+        annotate_interactive_report(&mut report, ctx.args, records, &comparisons);
+    }
+    report
+}
+
+fn host_json(host: &HostPressureSample, plan: &CasePlan) -> serde_json::Value {
+    let pool_pct = plan
+        .jobs
+        .first()
+        .map_or(0, |job| job.expected.max_managed_memory_pct);
+    serde_json::json!({
+        "memory_total_mib": host.mem_total_mb,
+        "memory_available_mib": host.mem_available_mb,
+        "logical_cores": host.logical_cores,
+        "memory_reserve_mib": plan.jobs.first().map_or(0, |job| job.expected.memory_reserve_mb),
+        "max_managed_memory_pct": pool_pct,
+        "managed_pool_mib": host.mem_total_mb.saturating_mul(u64::from(pool_pct)) / 100,
     })
+}
+
+fn case_json(plan: &CasePlan) -> serde_json::Value {
+    serde_json::json!({
+        "label": plan.label,
+        "path": plan.path,
+        "scratch_root": plan.scratch_root,
+        "argv_template": plan.jobs.iter().map(|job| serde_json::json!({
+            "label": job.label,
+            "argv": job.argv_template,
+        })).collect::<Vec<_>>(),
+        "jobs": plan.jobs.iter().map(|job| serde_json::json!({
+            "label": job.label,
+            "runner": job.runner.as_str(),
+            "priority": job.priority,
+            "cwd": job.cwd,
+            "argv": job.argv_template,
+            "expected_grant": job.expected,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn annotate_interactive_report(
+    report: &mut serde_json::Value,
+    args: &CompareMixedAdmissionArgs,
+    records: &[MixedArmRecord],
+    comparisons: &[RoundComparison],
+) {
+    report["experiment"] = serde_json::json!("mixed_interactive_admission");
+    report["interactive_release_delay_ms"] = serde_json::json!(args.interactive_release_delay_ms);
+    report["interactive_host_config_toml"] =
+        serde_json::json!(format!("{C1_HOST_CONFIG_TOML}{INTERACTIVE_PROBE_TOML}"));
+    report["static_dispatch_policy"] =
+        serde_json::json!("priority first among released jobs, FIFO within each priority");
+    let (p95, makespan) = args.ratio_limits();
+    report["registered_ratio_limits"] = serde_json::json!({"probe_p95": p95, "makespan": makespan, "interactive_completion_ms": INTERACTIVE_COMPLETION_LIMIT_MS});
+    report["common_window_policy"] = serde_json::json!(
+        "include completed probes up to the earlier successful makespan of the two arms"
+    );
+    let pairs = |rows: &[RoundComparison]| {
+        rows.iter().map(|pair| serde_json::json!({
+        "round": pair.round, "order_position": pair.order_position, "common_window_ms": pair.common_window_ms,
+        "probe_p95_ratio": pair.probe_p95_ratio, "makespan_ratio": pair.makespan_ratio,
+        "baseline_ticks": pair.one_slot_window_probe_ticks, "treatment_ticks": pair.managed_window_probe_ticks,
+    })).collect::<Vec<_>>()
+    };
+    report["comparisons"] = serde_json::json!(pairs(comparisons));
+    report["treatment_vs_priority_one_slot"] = serde_json::json!(pairs(&paired_comparisons_of(
+        records,
+        MixedArm::PresetOneSlot,
+        MixedArm::ManagedInteractiveProbe
+    )));
+    report["treatment_vs_priority_two_slots"] = serde_json::json!(pairs(&paired_comparisons_of(
+        records,
+        MixedArm::PresetTwoSlot,
+        MixedArm::ManagedInteractiveProbe
+    )));
+    report["interactive_jobs"] = serde_json::json!(records.iter().flat_map(|arm| arm.jobs.iter()
+        .filter(|job| job.priority == Priority::Interactive)
+        .map(|job| serde_json::json!({"round": arm.round, "arm": arm.arm, "label": job.label, "submit_to_exit_ms": interactive_completion_ms(job)})))
+        .collect::<Vec<_>>());
+}
+
+fn interactive_completion_ms(job: &MixedJobRecord) -> Option<u64> {
+    job.success
+        .then(|| job.finished_ms.saturating_sub(job.release_ms))
+}
+
+fn interactive_criteria(
+    records: &[MixedArmRecord],
+    comparisons: &[RoundComparison],
+    rounds: usize,
+    reference: bool,
+    limits: (Option<f64>, Option<f64>),
+) -> Vec<CriterionOutcome> {
+    let mut completion_ms = Vec::new();
+    let mut failed = false;
+    for arm in records
+        .iter()
+        .filter(|arm| arm.arm == MixedArm::ManagedInteractiveProbe)
+    {
+        failed |= arm.job_failures > 0;
+        completion_ms.extend(
+            arm.jobs
+                .iter()
+                .filter(|job| job.priority == Priority::Interactive)
+                .filter_map(interactive_completion_ms),
+        );
+    }
+    let completion_status = if !reference || rounds == 0 {
+        GateStatus::Incomplete
+    } else if failed
+        || completion_ms
+            .iter()
+            .any(|ms| *ms > INTERACTIVE_COMPLETION_LIMIT_MS)
+    {
+        GateStatus::Fail
+    } else if completion_ms.len() != rounds {
+        GateStatus::Incomplete
+    } else {
+        GateStatus::Pass
+    };
+    let median = |metric: fn(&RoundComparison) -> f64| {
+        median_f64(&comparisons.iter().map(metric).collect::<Vec<_>>())
+    };
+    vec![
+        probe_tick_criterion(records),
+        cap_criterion(records),
+        grant_criterion(records),
+        CriterionOutcome {
+            id: "interactive_completion",
+            requirement: "all treatment jobs succeed and each interactive job finishes within 5000 ms of release",
+            measurement: format!("submit-to-exit ms: {completion_ms:?}; job failure: {failed}"),
+            status: completion_status,
+        },
+        ratio_criterion(
+            "interactive_probe_p95",
+            "paired treatment / current daemon common-window p95",
+            median(|pair| pair.probe_p95_ratio),
+            limits.0,
+            comparisons.len(),
+            rounds,
+            reference,
+            |ratio| format!("{ratio:.3}"),
+        ),
+        ratio_criterion(
+            "interactive_makespan",
+            "paired treatment / current daemon makespan",
+            median(|pair| pair.makespan_ratio),
+            limits.1,
+            comparisons.len(),
+            rounds,
+            reference,
+            |ratio| format!("{ratio:.3}"),
+        ),
+    ]
 }
 
 fn print_summary(report: &serde_json::Value, path: &Path) {
@@ -2116,7 +2380,7 @@ fn print_summary(report: &serde_json::Value, path: &Path) {
     }
     for comparison in report["comparisons"].as_array().into_iter().flatten() {
         println!(
-            "  round {}: window={}ms p95 daemon/slot={:.3}, makespan daemon/slot={:.3}",
+            "  round {}: window={}ms paired p95={:.3}, paired makespan={:.3}",
             comparison["round"],
             comparison["common_window_ms"],
             comparison["probe_p95_ratio"].as_f64().unwrap_or_default(),
@@ -2349,6 +2613,8 @@ mod tests {
             mode: ExperimentMode::Reference,
             p95_ratio_limit: Some(0.90),
             makespan_ratio_limit: Some(1.10),
+            interactive_admission: false,
+            interactive_release_delay_ms: 0,
             tinycorgi_bin: None,
         }
     }

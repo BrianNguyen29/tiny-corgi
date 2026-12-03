@@ -1134,18 +1134,18 @@ fn path_directories_from(raw: &std::ffi::OsStr) -> Vec<PathBuf> {
         .collect()
 }
 
-fn path_directories() -> Vec<PathBuf> {
+pub(super) fn path_directories() -> Vec<PathBuf> {
     std::env::var_os("PATH").map_or_else(Vec::new, |raw| path_directories_from(&raw))
 }
 
-fn default_shim_dir() -> Option<PathBuf> {
+pub(super) fn default_shim_dir() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")
         .filter(|value| !value.is_empty())
         .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))?;
     Some(PathBuf::from(home).join(".tinycorgi").join(SHIM_DIR_NAME))
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(super) fn is_executable_file(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };
@@ -1355,6 +1355,15 @@ fn cgroup_json(cgroup: &CgroupV2Report) -> Value {
             "memory": cgroup.psi_memory,
             "cpu": cgroup.psi_cpu,
             "io": cgroup.psi_io,
+        },
+        "latency_controls": {
+            "io_weight_exposed": cgroup.latency_controls.io_weight_exposed,
+            "io_latency_exposed": cgroup.latency_controls.io_latency_exposed,
+            "io_stat_readable": cgroup.latency_controls.io_stat_readable,
+            "workspace_block_device": cgroup.latency_controls.workspace_block_device,
+            "workspace_io_cost_enabled": cgroup.latency_controls.workspace_io_cost_enabled,
+            "sched_ext_state": cgroup.latency_controls.sched_ext_state,
+            "sched_ext_ops": cgroup.latency_controls.sched_ext_ops,
         },
         "effective_limits": limits_json(&cgroup.limits),
     })
@@ -1627,6 +1636,17 @@ fn cgroup_line(cgroup: &CgroupV2Report) -> String {
     if let Some(cores) = cgroup.limits.cpu_quota_cores {
         let _ = write!(line, " | cpu.max {cores:.2} cores");
     }
+    let latency = &cgroup.latency_controls;
+    let _ = write!(
+        line,
+        " | io.weight {} | io.latency {} | sched_ext {}",
+        yes_no(latency.io_weight_exposed),
+        yes_no(latency.io_latency_exposed),
+        latency.sched_ext_state.as_deref().unwrap_or("unavailable")
+    );
+    if let Some(ops) = &latency.sched_ext_ops {
+        let _ = write!(line, " ({ops})");
+    }
     line
 }
 
@@ -1769,6 +1789,7 @@ mod tests {
                 psi_memory: true,
                 psi_cpu: true,
                 psi_io: true,
+                latency_controls: host_probe::LinuxLatencyControls::default(),
                 limits: CgroupLimits {
                     memory_max_mb: Some(8192),
                     memory_current_mb: Some(1024),

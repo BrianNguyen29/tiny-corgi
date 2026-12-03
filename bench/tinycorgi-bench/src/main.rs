@@ -19,7 +19,9 @@ use tokio::process::Command;
 
 #[cfg(target_os = "linux")]
 mod experiment;
+mod phase_shadow;
 mod replay;
+mod reservation_shadow;
 
 const PROBE_INTERVAL: Duration = Duration::from_millis(20);
 const PROBE_SCRATCH_KIB: usize = 1024;
@@ -99,6 +101,10 @@ enum Commands {
     CompareMemoryHigh(experiment::memory_high::CompareMemoryHighArgs),
     /// Replay scheduler decisions from a complete benchmark trace.
     Replay(replay::ReplayArgs),
+    /// Evaluate fixed start offsets against held-out sampled cgroup profiles.
+    PhaseShadow(phase_shadow::PhaseShadowArgs),
+    /// Compare reservation models offline over a documented run chronology (`R5` shadow only).
+    ReservationShadow(reservation_shadow::ReservationShadowArgs),
     /// Internal synthetic CPU+RAM worker invoked via cargo/pytest/vitest wrapper scripts.
     Worker(WorkerArgs),
     /// Internal lease evidence probe: prints the `TINYCORGI_LEASE` this process was granted.
@@ -373,6 +379,8 @@ async fn main() -> ExitCode {
         Commands::LeaseProbe => return run_lease_probe(),
         Commands::Run(args) => run_benchmark_suite(&args).await,
         Commands::Replay(args) => replay::run(&args),
+        Commands::PhaseShadow(args) => phase_shadow::run(&args),
+        Commands::ReservationShadow(args) => reservation_shadow::run(&args),
     };
 
     match res {
@@ -1164,8 +1172,21 @@ pub(crate) async fn start_bench_daemon(
 ) -> anyhow::Result<tokio::process::Child> {
     let mut command = Command::new(harness.tinycorgi_exe);
     command.arg("daemon");
+    let mut stderr = std::process::Stdio::null();
     if let Some(path) = scheduler_trace {
         command.arg("--scheduler-trace").arg(path);
+        let log_path = path.with_extension("daemon.log");
+        let mut log = std::fs::OpenOptions::new();
+        log.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            log.mode(0o600);
+        }
+        stderr = std::process::Stdio::from(
+            log.open(&log_path)
+                .with_context(|| format!("create benchmark daemon log {}", log_path.display()))?,
+        );
     }
     let mut child = command
         .arg("--socket")
@@ -1177,25 +1198,25 @@ pub(crate) async fn start_bench_daemon(
         .env("TINYCORGI_SLICE", &harness.linux_slice)
         .kill_on_drop(true)
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(stderr)
         .spawn()
         .context("spawn tinycorgi daemon for bench")?;
 
+    let mut last_connect_error = None;
     for _ in 0..80 {
         if let Some(status) = child.try_wait()? {
             anyhow::bail!("benchmark daemon exited before its listener was ready: {status}");
         }
-        if tinycorgi_core::ipc::connect_local_verified(harness.sock_path)
-            .await
-            .is_ok()
-        {
-            return Ok(child);
+        match tinycorgi_core::ipc::connect_local_verified(harness.sock_path).await {
+            Ok(_) => return Ok(child),
+            Err(error) => last_connect_error = Some(error),
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     anyhow::bail!(
-        "bench daemon did not become ready at {}",
-        harness.sock_path.display()
+        "bench daemon did not become ready at {}: {}",
+        harness.sock_path.display(),
+        last_connect_error.expect("benchmark attempted to connect")
     )
 }
 

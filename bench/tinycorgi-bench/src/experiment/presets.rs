@@ -32,6 +32,12 @@ pub(crate) struct CompareArgs {
     /// Include -j2 with a shared slot in a four-round counterbalanced comparison.
     #[arg(long)]
     with_static_slot: bool,
+    /// Compare one, two and pressure-adjusted slots, all with the same j2 controls.
+    #[arg(long, conflicts_with = "with_static_slot")]
+    adaptive_slots: bool,
+    /// Exercise commands without requiring clean washout. Measurements remain ineligible.
+    #[arg(long, requires = "adaptive_slots")]
+    adaptive_slots_smoke: bool,
     /// First round number (1-based). Use with `--repeat 1` to repeat a missing order.
     #[arg(long, default_value = "1")]
     first_round: std::num::NonZeroUsize,
@@ -113,6 +119,8 @@ impl Case {
 enum Arm {
     StaticJ2,
     StaticJ2OneSlot,
+    StaticJ2TwoSlots,
+    StaticJ2AdaptiveSlots,
     HostPreset,
     HostPresetOneSlot,
 }
@@ -122,16 +130,22 @@ impl Arm {
         match self {
             Self::StaticJ2 => "fixed j2 worker controls, concurrent commands",
             Self::StaticJ2OneSlot => "fixed j2 worker controls, a shared command slot",
+            Self::StaticJ2TwoSlots => "fixed j2 worker controls, two command slots",
+            Self::StaticJ2AdaptiveSlots => {
+                "fixed j2 worker controls, one or two slots based on pressure"
+            }
             Self::HostPreset => "preset worker controls, concurrent commands",
             Self::HostPresetOneSlot => "preset worker controls, a shared command slot",
         }
     }
-    const fn one_slot(self) -> bool {
-        matches!(self, Self::StaticJ2OneSlot | Self::HostPresetOneSlot)
-    }
-
     const fn static_workers(self) -> bool {
-        matches!(self, Self::StaticJ2 | Self::StaticJ2OneSlot)
+        matches!(
+            self,
+            Self::StaticJ2
+                | Self::StaticJ2OneSlot
+                | Self::StaticJ2TwoSlots
+                | Self::StaticJ2AdaptiveSlots
+        )
     }
 }
 
@@ -155,9 +169,23 @@ const STATIC_SLOT_ORDERS: [&[Arm]; 4] = {
     [&[J, P, T, S], &[P, S, J, T], &[S, T, P, J], &[T, J, S, P]]
 };
 
+const ADAPTIVE_SLOT_ORDERS: [&[Arm]; 6] = {
+    use Arm::{StaticJ2AdaptiveSlots as A, StaticJ2OneSlot as S, StaticJ2TwoSlots as T};
+    [
+        &[S, T, A],
+        &[T, A, S],
+        &[A, S, T],
+        &[S, A, T],
+        &[T, S, A],
+        &[A, T, S],
+    ]
+};
+
 impl CompareArgs {
     fn orders(&self) -> &[&[Arm]] {
-        if self.with_static_slot {
+        if self.adaptive_slots {
+            &ADAPTIVE_SLOT_ORDERS
+        } else if self.with_static_slot {
             &STATIC_SLOT_ORDERS
         } else {
             &ORDERS
@@ -204,6 +232,10 @@ struct ArmRecord {
     peak_psi_memory_full_avg10: Option<f64>,
     pswpin_delta: Option<u64>,
     pswpout_delta: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    slot_changes: Vec<SlotChange>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slot_feedback_samples: Option<SlotFeedbackSamples>,
     jobs: Vec<JobRecord>,
 }
 
@@ -214,7 +246,11 @@ impl ArmRecord {
             position,
             arm,
             arm_description: arm.description(),
-            max_concurrent_commands: if arm.one_slot() { 1 } else { jobs },
+            max_concurrent_commands: match arm {
+                Arm::StaticJ2TwoSlots | Arm::StaticJ2AdaptiveSlots => 2.min(jobs),
+                Arm::StaticJ2OneSlot | Arm::HostPresetOneSlot => 1,
+                _ => jobs,
+            },
             pre_run,
             errors: Vec::new(),
             elapsed_ms: None,
@@ -228,6 +264,9 @@ impl ArmRecord {
             peak_psi_memory_full_avg10: None,
             pswpin_delta: None,
             pswpout_delta: None,
+            slot_changes: Vec::new(),
+            slot_feedback_samples: (arm == Arm::StaticJ2AdaptiveSlots)
+                .then(SlotFeedbackSamples::default),
             jobs: Vec::new(),
         }
     }
@@ -240,6 +279,11 @@ impl ArmRecord {
                 .probe_samples
                 .is_some_and(|samples| samples >= MIN_PROBE_SAMPLES)
             && self.errors.is_empty()
+            && (self.arm != Arm::StaticJ2AdaptiveSlots
+                || self
+                    .slot_feedback_samples
+                    .as_ref()
+                    .is_some_and(|samples| samples.usable > 0))
     }
 }
 
@@ -284,7 +328,10 @@ pub(crate) async fn run(args: &CompareArgs) -> anyhow::Result<()> {
             )
             .await;
             let mut record = ArmRecord::new(round + 1, position + 1, arm, case.jobs.len(), pre_run);
-            if record.pre_run.settled_cleanly
+            if args.adaptive_slots_smoke {
+                record.pre_run.settled_cleanly = false;
+            }
+            if (record.pre_run.settled_cleanly || args.adaptive_slots_smoke)
                 && !*cancelled.borrow()
                 && let Err(error) = run_arm(
                     &mut record,
@@ -338,7 +385,7 @@ fn comparison_report(
             .iter()
             .any(|round| (round - 1) % orders.len() == order)
     });
-    serde_json::json!({
+    let mut report = serde_json::json!({
         "schema_version": 1,
         "eligible_rounds": eligible_rounds,
         "all_orders_measured": balanced,
@@ -353,7 +400,55 @@ fn comparison_report(
         "host_memory_total_mib": host.mem_total_mb,
         "interrupted": interrupted,
         "arms": records,
-    })
+    });
+    if args.adaptive_slots {
+        report["adaptive_slot_policy"] = serde_json::json!({
+            "sample_interval_ms": SLOT_SAMPLE_INTERVAL.as_millis(),
+            "open_io_some_stall_pct": SLOT_OPEN_STALL_PCT,
+            "close_io_some_stall_pct": SLOT_CLOSE_STALL_PCT,
+            "clear_samples_required": SLOT_CLEAR_SAMPLES,
+            "min_available_mb": SLOT_MIN_AVAILABLE_MB,
+            "max_memory_full_avg10_pct": 1.0,
+        });
+        report["adaptive_slots_smoke"] = serde_json::json!(args.adaptive_slots_smoke);
+        report["adaptive_slot_pairs"] = serde_json::json!(adaptive_slot_pairs(records));
+    }
+    report
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn adaptive_slot_pairs(records: &[ArmRecord]) -> Vec<serde_json::Value> {
+    let mut pairs = Vec::new();
+    for round in records
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter(|round| round.iter().all(ArmRecord::eligible))
+    {
+        let find = |arm| round.iter().find(|record| record.arm == arm);
+        let Some(adaptive) = find(Arm::StaticJ2AdaptiveSlots) else {
+            continue;
+        };
+        for baseline in [Arm::StaticJ2OneSlot, Arm::StaticJ2TwoSlots] {
+            let Some(record) = find(baseline) else {
+                continue;
+            };
+            let baseline_p95 = record.probe_p95_ms.expect("eligible baseline has p95");
+            let baseline_makespan = record
+                .successful_makespan_ms
+                .expect("eligible baseline has makespan");
+            if baseline_p95 <= 0.0 || baseline_makespan == 0 {
+                continue;
+            }
+            pairs.push(serde_json::json!({
+                "round": adaptive.round,
+                "baseline": baseline,
+                "full_batch_probe_p95_ratio": adaptive.probe_p95_ms.expect("eligible treatment has p95") / baseline_p95,
+                "makespan_ratio": adaptive.successful_makespan_ms.expect("eligible treatment has makespan") as f64 / baseline_makespan as f64,
+            }));
+        }
+    }
+    pairs
 }
 
 async fn run_arm(
@@ -385,38 +480,15 @@ async fn run_arm(
     );
     let limit = Duration::from_secs(args.timeout_secs.get());
     let start = Instant::now();
-    let arm = record.arm;
-    let mut active = tokio::task::JoinSet::new();
-    for (job, (log, stdout, stderr)) in jobs.iter().cloned().zip(logs) {
-        let result = JobRecord {
-            label: job.label,
-            cwd: job.cwd,
-            argv: if arm.static_workers() {
-                job.j2
-            } else {
-                job.preset
-            },
-            release_ms: 0,
-            start_ms: None,
-            finished_ms: 0,
-            exit_code: None,
-            signal: None,
-            error: None,
-            log,
-        };
-        let run = execute_job(result, stdout, stderr, limit, cancelled.clone(), start);
-        if arm.one_slot() {
-            record.jobs.push(run.await);
-        } else {
-            active.spawn(run);
-        }
-    }
-    while let Some(result) = active.join_next().await {
-        match result {
-            Ok(result) => record.jobs.push(result),
-            Err(error) => record.errors.push(error.to_string()),
-        }
-    }
+    run_pending_jobs(
+        record,
+        jobs.iter().cloned().zip(logs),
+        limit,
+        start,
+        backend,
+        cancelled,
+    )
+    .await;
     record.elapsed_ms = Some(elapsed_ms(start));
     if record.jobs.len() == jobs.len() && record.jobs.iter().all(|job| job.exit_code == Some(0)) {
         record.successful_makespan_ms = record.jobs.iter().map(|job| job.finished_ms).max();
@@ -441,6 +513,173 @@ async fn run_arm(
     record.pswpin_delta = Some(post_swap.pswpin.saturating_sub(record.pre_run.pswpin));
     record.pswpout_delta = Some(post_swap.pswpout.saturating_sub(record.pre_run.pswpout));
     Ok(())
+}
+
+async fn run_pending_jobs(
+    record: &mut ArmRecord,
+    pending: impl Iterator<Item = (Job, (PathBuf, File, File))>,
+    limit: Duration,
+    start: Instant,
+    backend: &dyn tinycorgi_core::platform::PlatformBackend,
+    cancelled: &watch::Receiver<bool>,
+) {
+    let arm = record.arm;
+    let mut active = tokio::task::JoinSet::new();
+    let mut pending = pending.peekable();
+    let mut slots = SlotFeedback::default();
+    let adaptive = arm == Arm::StaticJ2AdaptiveSlots;
+    let mut interval = tokio::time::interval(SLOT_SAMPLE_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut io_sample = (start, adaptive.then(read_io_stall_us).flatten());
+    if adaptive {
+        record.slot_changes.push(SlotChange {
+            elapsed_ms: 0,
+            slots: slots.limit,
+            io_stall_pct: None,
+        });
+    }
+    loop {
+        let concurrency = if adaptive {
+            slots.limit
+        } else {
+            record.max_concurrent_commands
+        };
+        while active.len() < concurrency {
+            let Some((job, (log, stdout, stderr))) = pending.next() else {
+                break;
+            };
+            let result = JobRecord {
+                label: job.label,
+                cwd: job.cwd,
+                argv: if arm.static_workers() {
+                    job.j2
+                } else {
+                    job.preset
+                },
+                release_ms: 0,
+                start_ms: None,
+                finished_ms: 0,
+                exit_code: None,
+                signal: None,
+                error: None,
+                log,
+            };
+            active.spawn(execute_job(
+                result,
+                stdout,
+                stderr,
+                limit,
+                cancelled.clone(),
+                start,
+            ));
+        }
+        if active.is_empty() {
+            break;
+        }
+        tokio::select! {
+            result = active.join_next() => {
+                match result {
+                    Some(Ok(result)) => record.jobs.push(result),
+                    Some(Err(error)) => record.errors.push(error.to_string()),
+                    None => break,
+                }
+            }
+            _ = interval.tick(), if adaptive && pending.peek().is_some() => {
+                let now = Instant::now();
+                let total = read_io_stall_us();
+                let io_stall_pct = stall_pct(io_sample, (now, total));
+                io_sample = (now, total);
+                let host = backend.sample_host_pressure().await.ok();
+                let healthy_memory = host.and_then(|sample| {
+                    sample.psi_memory_full_avg10.map(|full| {
+                        sample.mem_available_mb >= SLOT_MIN_AVAILABLE_MB && full < 1.0
+                    })
+                });
+                if let Some(samples) = &mut record.slot_feedback_samples {
+                    samples.record(io_stall_pct.is_some(), healthy_memory.is_some());
+                }
+                if slots.update(io_stall_pct, healthy_memory.unwrap_or(false)) {
+                    record.slot_changes.push(SlotChange { elapsed_ms: elapsed_ms(start), slots: slots.limit, io_stall_pct });
+                }
+            }
+        }
+    }
+}
+
+const SLOT_SAMPLE_INTERVAL: Duration = Duration::from_millis(200);
+const SLOT_MIN_AVAILABLE_MB: u64 = 2048;
+const SLOT_OPEN_STALL_PCT: f64 = 1.0;
+const SLOT_CLOSE_STALL_PCT: f64 = 5.0;
+const SLOT_CLEAR_SAMPLES: u8 = 4;
+
+#[derive(Debug, Serialize)]
+struct SlotChange {
+    elapsed_ms: u64,
+    slots: usize,
+    io_stall_pct: Option<f64>,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct SlotFeedbackSamples {
+    attempted: usize,
+    valid_io_deltas: usize,
+    valid_memory_samples: usize,
+    usable: usize,
+}
+
+impl SlotFeedbackSamples {
+    fn record(&mut self, io: bool, memory: bool) {
+        self.attempted += 1;
+        self.valid_io_deltas += usize::from(io);
+        self.valid_memory_samples += usize::from(memory);
+        self.usable += usize::from(io && memory);
+    }
+}
+
+struct SlotFeedback {
+    limit: usize,
+    clear_samples: u8,
+}
+
+impl Default for SlotFeedback {
+    fn default() -> Self {
+        Self {
+            limit: 1,
+            clear_samples: 0,
+        }
+    }
+}
+
+impl SlotFeedback {
+    fn update(&mut self, stall_pct: Option<f64>, healthy_memory: bool) -> bool {
+        let previous = self.limit;
+        match stall_pct.filter(|_| healthy_memory) {
+            Some(ratio) if ratio <= SLOT_OPEN_STALL_PCT => {
+                self.clear_samples = self.clear_samples.saturating_add(1);
+                if self.clear_samples >= SLOT_CLEAR_SAMPLES {
+                    self.limit = 2;
+                }
+            }
+            Some(ratio) if ratio < SLOT_CLOSE_STALL_PCT => self.clear_samples = 0,
+            _ => {
+                self.clear_samples = 0;
+                self.limit = 1;
+            }
+        }
+        self.limit != previous
+    }
+}
+
+fn read_io_stall_us() -> Option<u64> {
+    super::telemetry::psi_total(&fs::read_to_string("/proc/pressure/io").ok()?, "some")
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn stall_pct(previous: (Instant, Option<u64>), next: (Instant, Option<u64>)) -> Option<f64> {
+    let interval = next.0.checked_duration_since(previous.0)?.as_secs_f64();
+    let stalled_us = next.1?.checked_sub(previous.1?)?;
+    (interval >= SLOT_SAMPLE_INTERVAL.as_secs_f64() / 2.0)
+        .then(|| 100.0 * stalled_us as f64 / (interval * 1_000_000.0))
 }
 
 async fn execute_job(
@@ -518,6 +757,63 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_arm_requires_feedback_but_can_stay_at_one_slot() {
+        let mut arm = ArmRecord::new(
+            1,
+            1,
+            Arm::StaticJ2AdaptiveSlots,
+            2,
+            PreRunPressure {
+                settled_cleanly: true,
+                ..PreRunPressure::default()
+            },
+        );
+        arm.successful_makespan_ms = Some(3000);
+        arm.probe_p95_ms = Some(2.0);
+        arm.probe_samples = Some(MIN_PROBE_SAMPLES);
+        assert!(!arm.eligible());
+        if let Some(samples) = &mut arm.slot_feedback_samples {
+            samples.record(true, false);
+        }
+        assert!(!arm.eligible());
+        if let Some(samples) = &mut arm.slot_feedback_samples {
+            samples.record(true, true);
+        }
+        assert!(arm.eligible());
+    }
+
+    #[test]
+    fn adaptive_slot_hysteresis_and_missing_signal() {
+        let mut feedback = SlotFeedback::default();
+        for _ in 0..SLOT_CLEAR_SAMPLES - 1 {
+            assert!(!feedback.update(Some(0.5), true));
+        }
+        assert!(feedback.update(Some(1.0), true));
+        assert_eq!(feedback.limit, 2);
+        assert!(!feedback.update(Some(4.9), true));
+        assert!(feedback.update(Some(5.0), true));
+        assert_eq!(feedback.limit, 1);
+        for _ in 0..SLOT_CLEAR_SAMPLES {
+            feedback.update(Some(0.5), true);
+        }
+        assert!(feedback.update(None, true));
+        for _ in 0..SLOT_CLEAR_SAMPLES {
+            feedback.update(Some(0.5), true);
+        }
+        assert!(feedback.update(Some(0.5), false));
+    }
+
+    #[test]
+    fn stall_pct_uses_actual_elapsed_time_and_rejects_bad_deltas() {
+        let start = Instant::now();
+        let end = start + Duration::from_millis(250);
+        assert_eq!(stall_pct((start, Some(100)), (end, Some(2600))), Some(1.0));
+        assert_eq!(stall_pct((start, Some(100)), (end, Some(0))), None);
+        assert_eq!(stall_pct((start, Some(100)), (start, Some(200))), None);
+        assert_eq!(stall_pct((start, None), (end, Some(2600))), None);
+    }
+
+    #[test]
     fn static_slot_orders_balance_positions_and_adjacent_pairs() {
         let mut pairs = BTreeSet::new();
         for order in STATIC_SLOT_ORDERS {
@@ -534,7 +830,7 @@ mod tests {
             assert_eq!(arms.len(), 4);
         }
         assert!(Arm::StaticJ2OneSlot.static_workers());
-        assert!(Arm::StaticJ2OneSlot.one_slot());
+        assert!(Arm::StaticJ2OneSlot.static_workers());
     }
 
     #[test]
@@ -544,6 +840,8 @@ mod tests {
             out: PathBuf::new(),
             repeat: None,
             with_static_slot: false,
+            adaptive_slots: false,
+            adaptive_slots_smoke: false,
             first_round: 1.try_into().expect("nonzero first round"),
             probe_interval_ms: 500.try_into().expect("nonzero interval"),
             settle_secs: 40.try_into().expect("nonzero settle window"),

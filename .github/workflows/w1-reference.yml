@@ -7,7 +7,11 @@ on:
         description: Workloads to measure
         type: choice
         default: single
-        options: [single, concurrent-linker]
+        options: [single, concurrent-linker, three-way-linker]
+      treatment_high_mib:
+        description: Concurrent treatment MemoryHigh in MiB (0 means unlimited)
+        type: number
+        default: 0
 
 permissions:
   contents: read
@@ -17,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: ${{ fromJSON(inputs.comparison == 'concurrent-linker' && '["linker-roomy", "linker-constrained"]' || '["linker", "integration-db"]') }}
+        case: ${{ fromJSON(inputs.comparison != 'single' && '["linker-roomy", "linker-constrained"]' || '["linker", "integration-db"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 125
     steps:
@@ -43,9 +47,11 @@ jobs:
           awk '/^(MemTotal|SwapTotal):/' /proc/meminfo
       - name: Build the harness
         run: cargo +stable build --release --locked -p tinycorgi-bench
-      - name: Measure four paired rounds
+      - name: Measure matched rounds
         env:
+          COMPARISON: ${{ inputs.comparison }}
           CASE: ${{ matrix.case }}
+          TREATMENT_HIGH_MIB: ${{ inputs.treatment_high_mib }}
           TINYCORGI_SLICE: tinycorgi_w1_reference.slice
         shell: bash
         run: |
@@ -69,13 +75,23 @@ jobs:
               test "$(<"$scope/memory.swap.max")" = 2147483648
               extra=(--shared-slice "$scope")
           fi
+          rounds=4
+          if [[ "$COMPARISON" == three-way-linker ]]; then
+              rounds=6
+              if [[ "$TREATMENT_HIGH_MIB" == 0 ]]; then TREATMENT_HIGH_MIB=3900; fi
+              extra+=(--three-way-block)
+          fi
+          if [[ "$TREATMENT_HIGH_MIB" != 0 ]]; then
+              test -n "${shared_max:-}"
+              extra+=(--treatment-high-mib "$TREATMENT_HIGH_MIB")
+          fi
           ./target/release/tinycorgi-bench compare-memory-high \
               --label "w1-$CASE-$GITHUB_SHA" --w1-fixture "$fixture" --workers 4 \
               --memory-high-mib 3532 --memory-max-mib 4416 --memory-swap-max-mib 1024 \
-              --timeout-secs 600 --settle-secs 90 --repeat 4 \
+              --timeout-secs 600 --settle-secs 90 --repeat "$rounds" \
               --json-out "$RUNNER_TEMP/w1-$CASE.json" "${extra[@]}"
       - name: Stop the shared slice
-        if: ${{ always() && inputs.comparison == 'concurrent-linker' }}
+        if: ${{ always() && inputs.comparison != 'single' }}
         run: systemctl --user stop tinycorgi_w1_reference.slice
       - uses: actions/upload-artifact@v4
         if: always()

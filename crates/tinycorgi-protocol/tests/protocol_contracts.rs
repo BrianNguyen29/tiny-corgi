@@ -39,6 +39,7 @@ fn sample_client_messages(
             explicit_workers: None,
             max_workers_cap: 4,
             memory_mb_hint: Some(2048),
+            deadline_sec: Some(600),
             locks: vec![LockKey::try_new("host:port:5432").expect("valid host lock")],
             origin: IngressOrigin::DirectShim,
             client_pid: 4321,
@@ -75,6 +76,7 @@ fn sample_client_messages(
                 locks: vec![LockKey::try_new("repo:migrations").expect("valid repo lock")],
                 handle,
                 started_at_unix_s: 1_763_480_112,
+                deadline_sec: Some(600),
             }],
         },
         ClientMsg::QueryStatus {

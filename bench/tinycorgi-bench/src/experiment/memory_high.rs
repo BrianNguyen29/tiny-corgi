@@ -37,13 +37,24 @@ pub(crate) struct CompareMemoryHighArgs {
     /// Current finite `MemoryHigh`, in MiB.
     #[arg(long)]
     memory_high_mib: NonZeroU64,
+    /// Higher finite treatment threshold for two-job comparisons. Defaults to unlimited.
+    #[arg(long, requires = "shared_slice")]
+    treatment_high_mib: Option<NonZeroU64>,
+    /// Compare control, finite treatment and `max` in one block across the six balanced orders;
+    /// `--repeat` must then be a multiple of six.
+    #[arg(long, requires_all = ["shared_slice", "treatment_high_mib"])]
+    three_way_block: bool,
+    /// Compare simultaneous release against delaying the second job by this many milliseconds.
+    /// Both arms use the same finite `--memory-high-mib` and all other limits.
+    #[arg(long, requires = "shared_slice", conflicts_with_all = ["three_way_block", "treatment_high_mib"])]
+    compare_offset_ms: Option<NonZeroU64>,
     /// Shared hard limit, in MiB.
     #[arg(long)]
     memory_max_mib: NonZeroU64,
     /// Shared swap limit, in MiB. Use 0 to disable scope swap.
     #[arg(long)]
     memory_swap_max_mib: u64,
-    /// Paired rounds (A/B and B/A alternate).
+    /// Paired rounds (A/B and B/A alternate); block rounds need a multiple of six.
     #[arg(long, default_value = "4")]
     repeat: std::num::NonZeroUsize,
     /// Time budget for each workload, in seconds.
@@ -64,6 +75,9 @@ pub(crate) struct CompareMemoryHighArgs {
     /// Run two copies per arm under this preconfigured, finite cgroup v2 slice.
     #[arg(long)]
     shared_slice: Option<PathBuf>,
+    /// Exercise shared-slice setup and cleanup on a busy host without scoring the result.
+    #[arg(long, requires = "shared_slice")]
+    shared_slice_smoke: bool,
     /// Executable and exact argv, passed unchanged to both arms in the current directory.
     #[arg(last = true, required_unless_present = "w1_fixture", num_args = 1..)]
     command: Vec<String>,
@@ -133,14 +147,7 @@ impl JobMeasurement {
 }
 
 pub(crate) async fn run(args: &CompareMemoryHighArgs) -> anyhow::Result<()> {
-    ensure!(
-        args.memory_high_mib < args.memory_max_mib,
-        "MemoryHigh must be below MemoryMax"
-    );
-    ensure!(
-        args.memory_max_mib.get().max(args.memory_swap_max_mib) <= u64::MAX / (1024 * 1024),
-        "limits exceed the Linux byte range"
-    );
+    validate(args)?;
     let cmd = prepare_command(args)?;
     let backend = current_backend();
     ensure!(
@@ -187,6 +194,38 @@ pub(crate) async fn run(args: &CompareMemoryHighArgs) -> anyhow::Result<()> {
     )?;
     if let Some(error) = error {
         anyhow::bail!(error);
+    }
+    Ok(())
+}
+
+/// Rejects configurations that cannot be measured as a `MemoryHigh` comparison.
+fn validate(args: &CompareMemoryHighArgs) -> anyhow::Result<()> {
+    ensure!(
+        args.memory_high_mib < args.memory_max_mib,
+        "MemoryHigh must be below MemoryMax"
+    );
+    ensure!(
+        args.treatment_high_mib
+            .is_none_or(|high| args.memory_high_mib < high && high < args.memory_max_mib),
+        "treatment MemoryHigh must be above control MemoryHigh and below MemoryMax"
+    );
+    ensure!(
+        args.memory_max_mib.get().max(args.memory_swap_max_mib) <= u64::MAX / (1024 * 1024),
+        "limits exceed the Linux byte range"
+    );
+    ensure!(
+        !args.three_way_block
+            || args
+                .repeat
+                .get()
+                .is_multiple_of(concurrent::BLOCK_ORDERS.len()),
+        "the three-way block comparison requires --repeat as a multiple of six"
+    );
+    if let Some(offset) = args.compare_offset_ms {
+        ensure!(
+            Duration::from_millis(offset.get()) < Duration::from_secs(args.timeout_secs.get()),
+            "second-job offset must be shorter than the command timeout"
+        );
     }
     Ok(())
 }

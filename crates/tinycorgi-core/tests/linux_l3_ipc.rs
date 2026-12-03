@@ -419,6 +419,7 @@ fn sample_lease_request() -> ClientMsg {
         explicit_workers: None,
         max_workers_cap: 4,
         memory_mb_hint: None,
+        deadline_sec: None,
         locks: vec![],
         origin: IngressOrigin::CliRun,
         client_pid: std::process::id(),

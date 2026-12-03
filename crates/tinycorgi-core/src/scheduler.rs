@@ -706,7 +706,7 @@ fn handle_waiting_candidate(
     }
 
     if req.origin.is_agent_bounded_wait() && now.saturating_sub(req.enqueued_at) >= max_agent_wait {
-        if let Some(degraded_mb) = try_emergency_degraded(state, cfg, req) {
+        if let Some(degraded_mb) = try_emergency_degraded(state, cfg, req, now) {
             let popped = state
                 .remove_session_head(sid)
                 .unwrap_or_else(|| unreachable!("head checked by caller"));
@@ -884,10 +884,16 @@ fn evaluate_candidate(
         return CandidateOutcome::Wait(WaitReason::DrainForHeavyActive { target_id });
     }
 
-    // Gate 4: Single cold-start probe slot.
-    if req.memory_model.is_cold_start && state.has_active_cold_start_probe(now) {
-        return CandidateOutcome::Wait(WaitReason::ColdStartProbeBusy);
-    }
+    // Gate 4: Single cold-start probe slot, with an optional host-bounded exception.
+    let probe_budget_mb =
+        if req.memory_model.is_cold_start && state.has_active_cold_start_probe(now) {
+            let Some(budget_mb) = interactive_probe_budget_mb(state, cfg, req) else {
+                return CandidateOutcome::Wait(WaitReason::ColdStartProbeBusy);
+            };
+            budget_mb
+        } else {
+            u64::MAX
+        };
 
     // Gate 5: Heavy job warm-up stagger.
     let is_heavy = req.memory_model.estimate_mb(1) > (state.pressure.mem_total_mb / 4);
@@ -905,11 +911,7 @@ fn evaluate_candidate(
         let w_eff = w_exp.max(1);
         let needed_mb = req.memory_model.estimate_mb(w_eff);
         if needed_mb <= headroom {
-            return CandidateOutcome::Grant {
-                workers: w_eff,
-                reservation_mb: needed_mb,
-                degraded_mode: false,
-            };
+            return grant_within_probe_budget(w_eff, needed_mb, probe_budget_mb);
         }
         return CandidateOutcome::Wait(WaitReason::InsufficientHeadroom {
             needed_mb,
@@ -927,25 +929,65 @@ fn evaluate_candidate(
 
     for w in (1..=w_cpu_cap).rev() {
         let needed = req.memory_model.estimate_mb(w);
-        if needed <= headroom {
-            return CandidateOutcome::Grant {
-                workers: w,
-                reservation_mb: needed,
-                degraded_mode: false,
-            };
+        if needed <= headroom.min(probe_budget_mb) {
+            return grant_within_probe_budget(w, needed, probe_budget_mb);
         }
     }
 
+    let needed_mb = req.memory_model.estimate_mb(1);
+    if needed_mb <= headroom {
+        return CandidateOutcome::Wait(WaitReason::ColdStartProbeBusy);
+    }
     CandidateOutcome::Wait(WaitReason::InsufficientHeadroom {
-        needed_mb: req.memory_model.estimate_mb(1),
+        needed_mb,
         headroom_mb: headroom,
     })
+}
+
+fn grant_within_probe_budget(
+    workers: u32,
+    reservation_mb: u64,
+    probe_budget_mb: u64,
+) -> CandidateOutcome {
+    if reservation_mb > probe_budget_mb {
+        return CandidateOutcome::Wait(WaitReason::ColdStartProbeBusy);
+    }
+    CandidateOutcome::Grant {
+        workers,
+        reservation_mb,
+        degraded_mode: false,
+    }
+}
+
+fn interactive_probe_budget_mb(
+    state: &SchedulerState,
+    cfg: &HostConfig,
+    req: &QueuedRequest,
+) -> Option<u64> {
+    let probe = cfg.policy.interactive_probe.as_ref()?;
+    if state.gate_state != GateState::Open
+        || req.memory_model.is_generic_cold_start
+        || !is_interactive_probe_runner(req, &probe.runner)
+    {
+        return None;
+    }
+    // Use the lease fingerprint so a reannounced or cleaning-up job still occupies this slot.
+    let occupied = state
+        .running
+        .values()
+        .any(|lease| lease.fingerprint.runner == probe.runner);
+    (!occupied).then_some(probe.max_reservation_mb)
+}
+
+fn is_interactive_probe_runner(req: &QueuedRequest, runner: &str) -> bool {
+    req.priority == Priority::Interactive && req.fingerprint.runner == runner
 }
 
 fn try_emergency_degraded(
     state: &SchedulerState,
     cfg: &HostConfig,
     req: &QueuedRequest,
+    now: Duration,
 ) -> Option<u64> {
     if req.explicit_workers.is_some_and(|workers| workers > 1)
         || state.locks_free(&req.locks).is_some()
@@ -956,6 +998,17 @@ fn try_emergency_degraded(
         return None;
     }
     let needed = req.memory_model.estimate_mb(1);
+    if req.memory_model.is_cold_start
+        && cfg
+            .policy
+            .interactive_probe
+            .as_ref()
+            .is_some_and(|probe| is_interactive_probe_runner(req, &probe.runner))
+        && state.has_active_cold_start_probe(now)
+        && interactive_probe_budget_mb(state, cfg, req).is_none_or(|limit| needed > limit)
+    {
+        return None;
+    }
     let headroom = state.headroom_with_reserve_mb(cfg, cfg.host.memory_reserve_mb / 2);
     (needed <= headroom).then_some(needed)
 }
@@ -1007,6 +1060,162 @@ mod tests {
             deadline_sec: 900,
             enqueued_at: Duration::from_secs(at_s),
             last_wait_reason: None,
+        }
+    }
+
+    fn interactive_probe_config(max_reservation_mb: u64) -> HostConfig {
+        HostConfig::from_toml_str(&format!(
+            "[policy.interactive_probe]\nrunner = 'pytest'\nmax_reservation_mb = {max_reservation_mb}"
+        ))
+        .expect("interactive probe host policy")
+    }
+
+    fn cold_request(id: u64, runner: &str, priority: Priority) -> QueuedRequest {
+        let mut req = make_req(id, &format!("s{id}"), runner, priority, 0);
+        req.explicit_workers = Some(4);
+        req.memory_model = MemoryModel::from_history_or_prior(runner, &[], None, 8, 2048);
+        req
+    }
+
+    #[test]
+    fn configured_interactive_probe_bypasses_only_one_cold_start() {
+        let cfg = interactive_probe_config(2000);
+        let mut state = SchedulerState::new(base_pressure(14_000));
+        state.enqueue(cold_request(1, "cargo", Priority::Normal));
+        assert!(matches!(
+            decide(&mut state, &cfg, Duration::ZERO)[0],
+            ScheduleDecision::Grant { .. }
+        ));
+        state.enqueue(cold_request(2, "pytest", Priority::Interactive));
+        state.enqueue(cold_request(3, "pytest", Priority::Interactive));
+        state.enqueue(cold_request(4, "cargo", Priority::Interactive));
+        let now = Duration::from_secs(1);
+        let mut default_state = state.clone();
+        assert!(
+            decide(&mut default_state, &HostConfig::default(), now)
+                .iter()
+                .all(|d| matches!(d, ScheduleDecision::UpdateWait { .. }))
+        );
+        let decisions = decide(&mut state, &cfg, now);
+        let grants = decisions
+            .iter()
+            .filter(|d| matches!(d, ScheduleDecision::Grant { .. }))
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            grants.as_slice(),
+            [ScheduleDecision::Grant {
+                request_id: 2,
+                workers: 4,
+                reservation_mb: 1766,
+                degraded_mode: false,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn interactive_probe_shapes_implicit_workers_to_fit_budget() {
+        let cfg = interactive_probe_config(1000);
+        let mut state = SchedulerState::new(base_pressure(14_000));
+        state.enqueue(cold_request(1, "cargo", Priority::Normal));
+        decide(&mut state, &cfg, Duration::ZERO);
+        let mut pytest = cold_request(2, "pytest", Priority::Interactive);
+        pytest.explicit_workers = Some(2);
+        let mut explicit_state = state.clone();
+        explicit_state.enqueue(pytest.clone());
+        assert!(matches!(
+            decide(&mut explicit_state, &cfg, Duration::from_secs(1))[0],
+            ScheduleDecision::UpdateWait { .. }
+        ));
+        pytest.explicit_workers = None;
+        state.enqueue(pytest);
+        assert!(matches!(
+            decide(&mut state, &cfg, Duration::from_secs(1))[0],
+            ScheduleDecision::Grant {
+                workers: 1,
+                reservation_mb: 662,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn interactive_probe_timeout_cannot_bypass_budget_or_occupied_runner() {
+        for (budget, occupied, expect_grant) in [
+            (600, false, false),
+            (2000, true, false),
+            (2000, false, true),
+        ] {
+            let mut cfg = interactive_probe_config(budget);
+            cfg.policy.agent_max_queue_wait_sec = 5;
+            let mut state = SchedulerState::new(base_pressure(14_000));
+            let mut first = cold_request(
+                1,
+                if occupied { "pytest" } else { "cargo" },
+                Priority::Normal,
+            );
+            first.explicit_workers = Some(1);
+            state.enqueue(first);
+            decide(&mut state, &cfg, Duration::ZERO);
+            let mut pytest = cold_request(2, "pytest", Priority::Interactive);
+            pytest.explicit_workers = Some(1);
+            state.enqueue(pytest);
+            let live_mb = state.running.values().next().expect("lease").reservation_mb;
+            state.pressure.mem_available_mb = cfg.host.memory_reserve_mb + live_mb;
+            let decisions = decide(&mut state, &cfg, Duration::from_secs(5));
+            if expect_grant {
+                assert!(matches!(
+                    decisions.as_slice(),
+                    [ScheduleDecision::Grant {
+                        workers: 1,
+                        degraded_mode: true,
+                        ..
+                    }]
+                ));
+            } else {
+                assert!(matches!(
+                    decisions.as_slice(),
+                    [ScheduleDecision::Reject { .. }]
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn interactive_probe_retains_resource_gates() {
+        let cfg = interactive_probe_config(2000);
+        let mut state = SchedulerState::new(base_pressure(14_000));
+        let mut cargo = cold_request(1, "cargo", Priority::Normal);
+        let lock = LockKey::try_new("host:database").expect("lock");
+        cargo.locks.push(lock.clone());
+        state.enqueue(cargo);
+        decide(&mut state, &cfg, Duration::ZERO);
+
+        let cases = [
+            (
+                interactive_probe_config(1765),
+                14_000,
+                None,
+                GateState::Open,
+                "probe slot busy",
+            ),
+            (cfg.clone(), 6500, None, GateState::Open, "headroom"),
+            (cfg.clone(), 14_000, Some(lock), GateState::Open, "lock"),
+            (cfg, 14_000, None, GateState::Throttled, "throttled"),
+        ];
+        for (cfg, available_mb, lock, gate, expected) in cases {
+            let mut snapshot = state.clone();
+            snapshot.pressure.mem_available_mb = available_mb;
+            snapshot.gate_state = gate;
+            let mut pytest = cold_request(2, "pytest", Priority::Interactive);
+            pytest.locks.extend(lock);
+            snapshot.enqueue(pytest);
+            let decisions = decide(&mut snapshot, &cfg, Duration::from_secs(1));
+            assert!(
+                matches!(decisions.as_slice(), [ScheduleDecision::UpdateWait { reason, .. }]
+                if reason.contains(expected)),
+                "expected {expected}, got {decisions:?}"
+            );
         }
     }
 
@@ -1152,6 +1361,7 @@ mod tests {
         let lock = LockKey::try_new("repo:build").expect("lock");
 
         let mut req1 = make_req(1, "s1", "cargo", Priority::Normal, 0);
+        let fingerprint = req1.fingerprint.clone();
         req1.locks = vec![lock.clone()];
         state.enqueue(req1);
 
@@ -1179,12 +1389,7 @@ mod tests {
         let mut restarted = SchedulerState::new(base_pressure(12_000));
         let announced = tinycorgi_protocol::ReannouncedLease {
             lease_id: lease_id.clone(),
-            fingerprint: Fingerprint {
-                repo_id: "repo_a".into(),
-                runner: "cargo".into(),
-                subcommand: "test".into(),
-                normalized_target: "all".into(),
-            },
+            fingerprint,
             session_id: SessionId::try_new("s1").expect("session"),
             reservation_mb: 2048,
             allocated_workers: 4,
@@ -1195,6 +1400,7 @@ mod tests {
                 start_time_ticks: 99,
             },
             started_at_unix_s: 1_700_000_000,
+            deadline_sec: None,
         };
         restarted
             .reannounce_lease(

@@ -109,9 +109,15 @@ proptest! {
     /// Verifies Budget Invariant, Mutual Exclusion, Deadlock-Free Locks, and Explicit Workers (INV-05).
     #[test]
     fn prop_scheduler_preserves_budget_locks_and_explicit_workers(
-        events in prop::collection::vec(sim_event_strategy(), 1..80)
+        events in prop::collection::vec(sim_event_strategy(), 1..80),
+        interactive_probe in any::<bool>(),
     ) {
-        let cfg = HostConfig::default();
+        let cfg = if interactive_probe {
+            HostConfig::from_toml_str("[policy.interactive_probe]\nrunner = 'pytest'\nmax_reservation_mb = 2000")
+                .expect("valid interactive probe policy")
+        } else {
+            HostConfig::default()
+        };
         let initial = HostPressureSample {
             mem_total_mb: 16_384,
             mem_available_mb: 12_000,
@@ -153,7 +159,7 @@ proptest! {
                         session_id: SessionId::try_new(format!("sess_{session_idx}")).expect("sid"),
                         fingerprint: Fingerprint {
                             repo_id: "repo".into(),
-                            runner: "pytest".into(),
+                            runner: if session_idx % 2 == 0 { "pytest" } else { "cargo" }.into(),
                             subcommand: "run".into(),
                             normalized_target: "tests".into(),
                         },
@@ -163,9 +169,9 @@ proptest! {
                         memory_model: MemoryModel {
                             base_mb: base_mb as f64,
                             per_worker_mb: per_worker_mb as f64,
-                            is_cold_start: false,
+                            is_cold_start: !req_id.is_multiple_of(3),
                             is_generic_cold_start: false,
-                            sample_count: 4,
+                            sample_count: if req_id.is_multiple_of(3) { 4 } else { 0 },
                         },
                         locks: lock_set_from_mask(lock_mask),
                         origin: IngressOrigin::DirectShim,

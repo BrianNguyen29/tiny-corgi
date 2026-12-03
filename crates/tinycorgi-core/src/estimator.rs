@@ -47,19 +47,19 @@ impl MemoryModel {
             return fitted;
         }
 
+        let mut prior = runner_prior_model(runner, unknown_job_mb);
         if let Some(hint_mb) = memory_mb_hint {
-            let w_ref = f64::from(max_workers_cap.max(1));
-            let total = (hint_mb as f64).max(MIN_BASE_MB + MIN_PER_WORKER_MB);
-            return Self {
-                base_mb: (0.25 * total).max(MIN_BASE_MB),
-                per_worker_mb: ((0.75 * total) / w_ref).max(MIN_PER_WORKER_MB),
-                is_cold_start: true,
-                is_generic_cold_start: false,
-                sample_count: 0,
+            let w_ref = if prior.is_generic_cold_start {
+                1
+            } else {
+                max_workers_cap.max(1)
             };
+            let at_reference = prior.base_mb + prior.per_worker_mb * f64::from(w_ref);
+            // Keep the trusted runner slope so the hint cannot under-reserve a reduced or
+            // explicit worker count. The hint describes a footprint before the safety factor.
+            prior.base_mb += (hint_mb as f64 - at_reference).max(0.0);
         }
-
-        runner_prior_model(runner, unknown_job_mb)
+        prior
     }
 
     /// Predicts the memory reservation (in MB) required when running with `workers` parallel workers.
@@ -265,5 +265,18 @@ mod tests {
         assert!((model_multi.per_worker_mb - 400.0).abs() < 1e-6);
         assert!((model_multi.base_mb - 400.0).abs() < 1e-6);
         assert_eq!(model_multi.estimate_mb(4), 2300);
+    }
+
+    #[test]
+    fn client_memory_hints_cannot_lower_the_trusted_runner_prior() {
+        let prior = MemoryModel::from_history_or_prior("cargo", &[], None, 8, 2048);
+        let hinted = MemoryModel::from_history_or_prior("cargo", &[], Some(64), 8, 2048);
+        assert_eq!(prior, hinted);
+        let increased = MemoryModel::from_history_or_prior("cargo", &[], Some(8192), 8, 2048);
+        assert_eq!(increased.estimate_mb(8), 9421);
+        assert!(increased.estimate_mb(1) > prior.estimate_mb(1));
+        assert!(increased.estimate_mb(12) > prior.estimate_mb(12));
+        let generic = MemoryModel::from_history_or_prior("generic", &[], Some(4096), 8, 2048);
+        assert_eq!(generic.estimate_mb(4), generic.estimate_mb(1));
     }
 }

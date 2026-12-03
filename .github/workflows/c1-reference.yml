@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       comparison:
-        description: Run the original C1 or the mixed-workload follow-up
+        description: Run C1, mixed workloads, or the interactive probe follow-up
         type: choice
         default: c1
-        options: [c1, mixed]
+        options: [c1, mixed, interactive-batch, interactive-delayed]
       mode:
         description: Workload scale
         type: choice
@@ -23,10 +23,11 @@ permissions:
 
 jobs:
   mixed:
-    if: inputs.comparison == 'mixed'
+    if: inputs.comparison != 'c1'
     uses: ./.github/workflows/mixed-admission-reference.yml
     with:
       mode: ${{ inputs.mode }}
+      comparison: ${{ inputs.comparison }}
   compare:
     if: inputs.comparison == 'c1'
     runs-on: ubuntu-24.04

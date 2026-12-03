@@ -165,8 +165,25 @@ fn test_slice(sock_path: &Path) -> String {
 
 #[cfg(unix)]
 async fn start_test_daemon(sock_path: &Path) -> tokio::process::Child {
-    let daemon_child = tokio::process::Command::new(tinycorgi_bin())
-        .args(["daemon", "--socket"])
+    start_test_daemon_with_config(sock_path, None).await
+}
+
+#[cfg(unix)]
+async fn start_test_daemon_with_config(
+    sock_path: &Path,
+    config: Option<&Path>,
+) -> tokio::process::Child {
+    let mut command = tokio::process::Command::new(tinycorgi_bin());
+    if let Some(config) = config {
+        command
+            .arg("daemon")
+            .arg("--config")
+            .arg(config)
+            .arg("--socket");
+    } else {
+        command.args(["daemon", "--socket"]);
+    }
+    let daemon_child = command
         .arg(sock_path)
         .env("TINYCORGI_DB", sock_path.with_extension("db"))
         .env("TINYCORGI_SLICE", test_slice(sock_path))
@@ -200,6 +217,153 @@ async fn stop_test_daemon(mut child: tokio::process::Child) {
         }
     }
     let _ = child.wait().await;
+}
+
+#[test]
+fn explain_does_not_create_or_recover_history() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db = tmp.path().join("history.db");
+    let explain = || {
+        Command::new(tinycorgi_bin())
+            .args(["explain", "tc_test", "--json", "--db"])
+            .arg(&db)
+            .output()
+            .expect("run explain")
+    };
+    assert!(!explain().status.success());
+    assert!(!db.exists());
+    fs::write(&db, "invalid SQLite contents").expect("write corrupt fixture");
+    assert!(!explain().status.success());
+    assert_eq!(
+        fs::read_to_string(&db).expect("read original"),
+        "invalid SQLite contents"
+    );
+    assert_eq!(fs::read_dir(tmp.path()).expect("list state").count(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn explain_json_matches_schema_contract() {
+    let tmp = TempDir::new().expect("tempdir");
+    let socket = tmp.path().join("ipc/test.sock");
+    let config = tmp.path().join("host.toml");
+    fs::write(
+        &config,
+        "[host]\nmemory_reserve_mb = 256\nunknown_job_mb = 256\n",
+    )
+    .expect("write isolated test config");
+    let daemon = start_test_daemon_with_config(&socket, Some(&config)).await;
+    let workload = timeout_output(tokio::process::Command::new(tinycorgi_bin())
+        .args(["run", "--max-workers", "1", "--no-autostart", "--socket"])
+        .arg(&socket)
+        .args(["--", "/bin/sh", "-c", r#"printf '%s' "$TINYCORGI_LEASE"; printf '%s\n' 'EADDRINUSE postgres://testuser:dummy-pass@localhost/db' >&2; exit 42"#])
+        .env("TINYCORGI_SLICE", test_slice(&socket))
+        .env_remove("TINYCORGI_LEASE"))
+        .await;
+    assert_eq!(workload.status.code(), Some(42));
+    let stderr = String::from_utf8_lossy(&workload.stderr);
+    assert!(stderr.contains("EADDRINUSE postgres://testuser:dummy-pass@localhost/db"));
+    let lease = String::from_utf8(workload.stdout).expect("lease on stdout");
+    let output = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        loop {
+            let output = timeout_output(
+                tokio::process::Command::new(tinycorgi_bin())
+                    .args(["explain", &lease, "--json", "--db"])
+                    .arg(socket.with_extension("db")),
+            )
+            .await;
+            if output.status.success() {
+                break output;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("diagnosis for {lease} was not persisted; workload stderr: {stderr}")
+    });
+    stop_test_daemon(daemon).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let diagnosis: tinycorgi_protocol::DiagnosisPayload =
+        serde_json::from_slice(&output.stdout).expect("protocol v1 diagnosis");
+    assert_eq!(diagnosis.schema_version, 1);
+    assert_eq!(diagnosis.job_id.as_str(), lease);
+    assert_eq!(diagnosis.execution.exit_code, Some(42));
+    assert_eq!(
+        diagnosis.classification,
+        tinycorgi_protocol::OutcomeClass::PortOrLockConflict
+    );
+    let json = String::from_utf8_lossy(&output.stdout);
+    assert!(json.contains("[REDACTED]"));
+    assert!(!json.contains("dummy-pass"), "{json}");
+    assert!(!json.contains("testuser"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shim_manages_cargo_and_preserves_explicit_workers() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    let socket = root.join("ipc/test.sock");
+    let config = root.join("host.toml");
+    let shims = root.join("shims");
+    let real = root.join("real");
+    fs::create_dir(&real).expect("real runner directory");
+    fs::write(&config, "[host]\nmemory_reserve_mb = 256\nunknown_job_mb = 256\n[policy]\non_daemon_unavailable = 'fail'\n").expect("test config");
+    write_executable(
+        &real.join("cargo"),
+        "#!/bin/sh\nprintf '%s:%s:%s' \"$TINYCORGI_LEASE\" \"$2\" \"$3\"\nexit 42\n",
+    );
+    assert!(
+        Command::new(tinycorgi_bin())
+            .args(["shim", "install", "--dir"])
+            .arg(&shims)
+            .output()
+            .expect("install shims")
+            .status
+            .success()
+    );
+    let daemon = start_test_daemon_with_config(&socket, Some(&config)).await;
+    let path = std::env::join_paths([shims.clone(), real]).expect("fixture PATH");
+    let output = timeout_output(
+        tokio::process::Command::new(shims.join("cargo"))
+            .args(["test", "-j", "1"])
+            .current_dir(root)
+            .env("PATH", path)
+            .env("TINYCORGI_SOCKET", &socket)
+            .env("TINYCORGI_SLICE", test_slice(&socket))
+            .env("TINYCORGI_DISABLE_AUTOSTART", "1")
+            .env_remove("TINYCORGI_LEASE")
+            .env_remove("TINYCORGI_SHIM_DEPTH"),
+    )
+    .await;
+    stop_test_daemon(daemon).await;
+    let stdout = String::from_utf8(output.stdout).expect("fixture output");
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.starts_with("tc_") && stdout.ends_with(":-j:1"),
+        "{stdout}"
+    );
+}
+
+#[cfg(unix)]
+async fn timeout_output(command: &mut tokio::process::Command) -> std::process::Output {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        command.kill_on_drop(true).output(),
+    )
+    .await
+    .expect("test command timed out")
+    .expect("run test command")
 }
 
 #[cfg(unix)]
