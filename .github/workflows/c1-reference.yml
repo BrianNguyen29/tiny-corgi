@@ -7,7 +7,7 @@ on:
         description: Run C1, mixed workloads, interactive probes, or adaptive slots
         type: choice
         default: c1
-        options: [c1, mixed, interactive-batch, interactive-delayed, interactive-stagger-cargo-first, interactive-stagger-interactive-first, adaptive-slots, kernel-controls, sched-ext]
+        options: [c1, mixed, interactive-batch, interactive-delayed, interactive-stagger-cargo-first, interactive-stagger-interactive-first, adaptive-slots, kernel-controls, sched-ext, reservation-shadow]
       mode:
         description: Workload scale
         type: choice
@@ -22,6 +22,9 @@ permissions:
   contents: read
 
 jobs:
+  reservation-shadow:
+    if: inputs.comparison == 'reservation-shadow'
+    uses: ./.github/workflows/reservation-shadow-reference.yml
   sched-ext:
     if: inputs.comparison == 'sched-ext'
     uses: ./.github/workflows/sched-ext-reference.yml

@@ -1,0 +1,51 @@
+name: Prospective reservation calibration
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  campaign:
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [cold-target, warm-dependencies]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      FIXTURE_REV: 0621a9a44376a784dd927e312c533f65b91d2b19
+      CAMPAIGN_PROFILE: ${{ matrix.profile }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Prepare kernel containment and pinned toolchain
+        run: |
+          test "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs
+          sudo loginctl enable-linger "$(id -un)"
+          sudo systemctl start "user@$(id -u).service"
+          {
+              echo "XDG_RUNTIME_DIR=/run/user/$(id -u)"
+              echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus"
+          } >> "$GITHUB_ENV"
+          rustup toolchain install 1.100.0 --profile minimal
+          cargo +1.100.0 build --locked --release -p tinycorgi
+      - name: Fetch and run the pinned public Cargo workload
+        run: |
+          repo="$RUNNER_TEMP/reservation-fixture"
+          git init -q "$repo"
+          git -C "$repo" fetch -q --depth=1 https://github.com/BrianNguyen29/tiny-corgi.git "$FIXTURE_REV"
+          git -C "$repo" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$repo" rev-parse HEAD)" = "$FIXTURE_REV"
+          cargo +1.100.0 fetch --locked --manifest-path "$repo/Cargo.toml"
+          bash bench/tinycorgi-bench/scripts/run-reservation-campaign.sh \
+              target/release/tinycorgi "$repo" "$CAMPAIGN_PROFILE" "$RUNNER_TEMP/reservation-shadow"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: reservation-shadow-${{ matrix.profile }}
+          path: ${{ runner.temp }}/reservation-shadow/
+          if-no-files-found: warn
+          retention-days: 7
