@@ -8,12 +8,16 @@ permissions:
 
 jobs:
   measure:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.image }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        background: [cargo, fio]
+        include:
+          - background: cargo
+            image: ubuntu-22.04
+          - background: fio
+            image: ubuntu-24.04
     env:
       TINYCORGI_IO_BACKGROUND: ${{ matrix.background }}
       FIXTURE_REV: 0621a9a44376a784dd927e312c533f65b91d2b19

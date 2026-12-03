@@ -120,6 +120,7 @@ if role == 'sample':
                      if ':'.join(row.split()[:2]) == device), [])
         print(json.dumps(dict(ns=time.monotonic_ns(), scopes=scopes,
                               disk_inflight=int(disk[8]) if len(disk) >= 11 else None,
+                              disk_busy_ms=int(disk[9]) if len(disk) >= 11 else None,
                               disk_weighted_ms=int(disk[10]) if len(disk) >= 11 else None)), flush=True)
         if (Path.cwd() / 'done').exists():
             break
@@ -318,8 +319,9 @@ for path in sorted(Path.cwd().glob('pair-*')):
         window = [row for row in stats if lo <= row['ns'] <= hi]
         disk = [row for row in window if row['disk_weighted_ms'] is not None]
         if len(disk) >= 2 and disk[-1]['ns'] > disk[0]['ns']:
-            data['overlap_mean_queue_depth'] = ((disk[-1]['disk_weighted_ms'] - disk[0]['disk_weighted_ms'])
-                                                * 1e6 / (disk[-1]['ns'] - disk[0]['ns']))
+            disk_elapsed_ms = (disk[-1]['ns'] - disk[0]['ns']) / 1e6
+            data['overlap_mean_queue_depth'] = (disk[-1]['disk_weighted_ms'] - disk[0]['disk_weighted_ms']) / disk_elapsed_ms
+            data['overlap_disk_busy_fraction'] = (disk[-1]['disk_busy_ms'] - disk[0]['disk_busy_ms']) / disk_elapsed_ms
         background_rows = [(row['ns'], row['scopes'][load_scope]) for row in window
                            if row['scopes'][load_scope] and row['scopes'][load_scope]['stat']]
         if len(background_rows) >= 2 and background_rows[-1][0] > background_rows[0][0]:
@@ -334,10 +336,14 @@ for path in sorted(Path.cwd().glob('pair-*')):
                 data['overlap_background_io_some_fraction'] = stalled * 1000 / elapsed_ns
         if len(overlap_samples) < 100:
             raise ValueError('fewer than 100 foreground samples wholly inside peer overlap')
-        if repo and background == 'fio' and (data.get('overlap_mean_queue_depth', 0) < 1 or
-                                             data.get('overlap_background_bytes_per_sec', 0) <= 0 or
-                                             data.get('overlap_background_io_some_fraction', 0) < 0.05):
-            raise ValueError('fio overlap lacks queue depth, throughput or I/O pressure evidence')
+        if repo and background == 'fio':
+            fio = json.loads((path / 'fio.json').read_text())['jobs'][0]
+            data['fio_depth_32_or_more_pct'] = fio['iodepth_level']['32'] + fio['iodepth_level']['>=64']
+            if (data.get('overlap_mean_queue_depth', 0) < 16 or
+                    data.get('overlap_disk_busy_fraction', 0) < 0.80 or
+                    data.get('overlap_background_bytes_per_sec', 0) <= 0 or
+                    data['fio_depth_32_or_more_pct'] < 50):
+                raise ValueError('fio overlap lacks sustained device activity or the requested I/O depth')
         data.update(eligible=True, overlap_p95_ns=p95(overlap_samples))
     except (OSError, ValueError, KeyError) as error:
         data['reason'] = str(error)
