@@ -3,7 +3,9 @@
 //! Unix links are symlinks to this executable. Windows links are hard links to
 //! `tinycorgi.exe` carrying a `.exe` suffix (`cargo.exe`, `pytest.exe`, …), and a
 //! link that resolves to a real `.cmd`/`.bat` runner is launched through
-//! `cmd.exe /d /s /c` only when every operand can be quoted verbatim.
+//! `cmd.exe /d /s /c` only when every operand can be quoted verbatim. Managed batch
+//! launches classify the original runner argv and spawn the shell inside the client-side
+//! Win32 Job Object.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -14,7 +16,7 @@ use tinycorgi_core::adapters::{RunnerKind, inspect_command};
 use tinycorgi_protocol::{IngressOrigin, LeaseId};
 
 use crate::cmd::doctor::default_shim_dir;
-use crate::executor::ExecutionRequest;
+use crate::executor::{ExecutionRequest, LaunchMode};
 
 #[cfg(unix)]
 mod unix;
@@ -30,6 +32,37 @@ use windows as imp;
 mod cmd_policy;
 
 pub(crate) const DEPTH_ENV: &str = "TINYCORGI_SHIM_DEPTH";
+
+/// Exit status reported when a runner never ran.
+pub(crate) const EXIT_NOT_RUN: i32 = 127;
+
+/// Windows `.cmd`/`.bat` launch through the system `cmd.exe`.
+#[cfg(windows)]
+#[derive(Debug)]
+pub(crate) struct BatchLaunch {
+    /// Absolute path to the system `cmd.exe`.
+    shell: PathBuf,
+    /// Single `/s /c` operand already quoted by the batch quoting policy.
+    command_line: String,
+}
+
+#[cfg(windows)]
+impl BatchLaunch {
+    /// Splits this launch into the shell program, fixed switches, and verbatim operand.
+    pub(crate) fn into_prepared_parts(self) -> (PathBuf, Vec<String>, String) {
+        let switches: Vec<String> = ["/d", "/v:off", "/s", "/c"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        (self.shell, switches, self.command_line)
+    }
+}
+
+/// Builds the validated shell launch for a Windows batch runner.
+#[cfg(windows)]
+pub(crate) fn batch_launch(program: &Path, args: &[OsString]) -> Result<BatchLaunch, String> {
+    imp::batch_launch(program, args)
+}
 
 /// Nested shim hops allowed before the chain is treated as a resolution loop.
 const MAX_DEPTH: u8 = 4;
@@ -195,12 +228,25 @@ pub(crate) fn dispatch(name: &str, args: &[OsString]) -> anyhow::Result<i32> {
     ensure!(depth < MAX_DEPTH, "shim recursion limit reached for {name}");
     let program = imp::locate_real_runner(name, &std::env::current_exe()?)?;
     let cwd = std::env::current_dir()?;
-    // Use the batch quoting policy before launching any .cmd/.bat runner.
-    #[cfg(windows)]
-    if imp::is_batch_file(&program) {
-        return Ok(imp::run(&program, args, &cwd, depth + 1));
-    }
-    if std::env::var("TINYCORGI_LEASE").is_ok_and(|id| LeaseId::try_new(id).is_ok()) {
+    // An inherited lease bypasses negotiation even when applying its worker bound.
+    if let Some(lease_id) = std::env::var("TINYCORGI_LEASE")
+        .ok()
+        .and_then(|id| LeaseId::try_new(id).ok())
+    {
+        if let Some(shaped) = shape_nested(name, &program, args, &lease_id) {
+            let args = shaped
+                .args
+                .into_iter()
+                .map(OsString::from)
+                .collect::<Vec<_>>();
+            return Ok(imp::run_with_env(
+                &program,
+                &args,
+                &cwd,
+                depth + 1,
+                &shaped.env_overrides,
+            ));
+        }
         return Ok(imp::run(&program, args, &cwd, depth + 1));
     }
     let utf8 = args
@@ -212,6 +258,19 @@ pub(crate) fn dispatch(name: &str, args: &[OsString]) -> anyhow::Result<i32> {
     else {
         return Ok(imp::run(&program, args, &cwd, depth + 1));
     };
+    #[cfg(windows)]
+    let launch = if imp::is_batch_file(&program) {
+        // Reject unquotable input before requesting a lease or starting a shell.
+        if let Err(reason) = imp::batch_launch(&program, args) {
+            eprintln!("[tinycorgi] {reason}");
+            return Ok(EXIT_NOT_RUN);
+        }
+        LaunchMode::WindowsBatch
+    } else {
+        LaunchMode::Direct
+    };
+    #[cfg(not(windows))]
+    let launch = LaunchMode::Direct;
     crate::init_tracing();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -227,8 +286,42 @@ pub(crate) fn dispatch(name: &str, args: &[OsString]) -> anyhow::Result<i32> {
         config: None,
         max_workers: None,
         origin,
+        launch,
         shim_depth: Some(depth + 1),
     }))
+}
+
+fn shape_nested(
+    name: &str,
+    program: &Path,
+    args: &[OsString],
+    lease_id: &LeaseId,
+) -> Option<tinycorgi_core::adapters::ShapedCommand> {
+    use tinycorgi_core::adapters::{AdapterCapabilities, shape_command};
+
+    let workers = std::env::var("TINYCORGI_WORKERS")
+        .ok()?
+        .parse::<std::num::NonZeroU32>()
+        .ok()?;
+    let args = args
+        .iter()
+        .map(|arg| arg.to_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()?;
+    if !managed_direct_invocation(name, &args) {
+        return None;
+    }
+    let inspected = inspect_command(program, &args);
+    // Explicit adaptive pytest flags still receive a bound. Implicit xdist injection
+    // requires a capability probe, which must stay off the nested passthrough path.
+    Some(shape_command(
+        &inspected,
+        &args,
+        workers.get(),
+        lease_id.as_str(),
+        AdapterCapabilities {
+            pytest_xdist_available: false,
+        },
+    ))
 }
 
 fn managed_origin(name: &str, args: &[String]) -> Option<IngressOrigin> {

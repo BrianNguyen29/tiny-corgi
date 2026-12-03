@@ -877,6 +877,7 @@ fn fixture_report(lease_id: LeaseId, peak_mb: Option<u64>) -> ClientMsg {
         win32_job_memory_limit_hit: false,
         matched_log_patterns: Vec::new(),
         stderr_tail: String::new(),
+        stdout_tail: String::new(),
     }
 }
 
@@ -1536,6 +1537,64 @@ async fn flaky_candidate_requires_a_clean_tree_and_a_previous_test_failure() {
         if dirty {
             fs::remove_file(scratch).expect("restore clean fixture");
         }
+    }
+    shutdown_daemon(daemon).await;
+}
+
+#[tokio::test]
+async fn captured_pytest_worker_crash_preserves_stdout_and_distinguishes_disconnect() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use tinycorgi_protocol::OutcomeClass;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let sock = tmp.path().join("xdist.sock");
+    let slice = format!("tinycorgi_xdist_report_{}", std::process::id());
+    let pytest = tmp.path().join("pytest");
+    fs::write(
+        &pytest,
+        "#!/bin/sh\nprintf '%s\\n' \"$FIXTURE_LOG\"\nexit 1\n",
+    )
+    .expect("write fixture");
+    fs::set_permissions(&pytest, fs::Permissions::from_mode(0o755)).expect("chmod fixture");
+    let daemon = start_daemon_with_env(&sock, &slice, &[]).await;
+    for (message, expected) in [
+        (
+            "[gw0] node down: Not properly terminated",
+            OutcomeClass::TestFailure,
+        ),
+        (
+            "worker 'gw0' crashed while running 'test_worker.py::test_exit'",
+            OutcomeClass::RunnerWorkerCrashHang,
+        ),
+    ] {
+        let output = tokio::time::timeout(
+            Duration::from_secs(10),
+            Command::new(tinycorgi_bin())
+                .args(["run", "--no-autostart", "--socket"])
+                .arg(&sock)
+                .args(["--config"])
+                .arg(sock.with_extension("toml"))
+                .args(["--max-workers", "1", "--"])
+                .arg(&pytest)
+                .args(["-n", "1"])
+                .env("TINYCORGI_SLICE", &slice)
+                .env("FIXTURE_LOG", message)
+                .env_remove("TINYCORGI_LEASE")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("fixture completes")
+        .expect("fixture output");
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stdout, format!("{message}\n").into_bytes());
+        let store = tinycorgi_core::store::HistoryStore::open_read_only(&sock.with_extension("db"))
+            .expect("open readonly history");
+        let diagnosis = store
+            .get_latest_diagnosis()
+            .expect("latest job")
+            .expect("diagnosis record");
+        assert_eq!(diagnosis.classification, expected);
     }
     shutdown_daemon(daemon).await;
 }

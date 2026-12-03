@@ -121,6 +121,7 @@ fn sample_client_messages(
             win32_job_memory_limit_hit: false,
             matched_log_patterns: vec!["PortConflict".to_string()],
             stderr_tail: "oom".to_string(),
+            stdout_tail: "worker crash".to_string(),
         },
         ClientMsg::Reannounce {
             active_leases: vec![ReannouncedLease {

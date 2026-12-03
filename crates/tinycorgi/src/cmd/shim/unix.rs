@@ -1,5 +1,6 @@
 //! Unix shim links: symlinks to the current executable with `execv` pass-through.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
@@ -53,9 +54,20 @@ pub(super) fn locate_real_runner(name: &str, executable: &Path) -> anyhow::Resul
 
 /// Replaces this process with `program`, keeping argv, streams, and exit status.
 pub(super) fn run(program: &Path, args: &[OsString], cwd: &Path, depth: u8) -> i32 {
+    run_with_env(program, args, cwd, depth, &BTreeMap::new())
+}
+
+pub(super) fn run_with_env(
+    program: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    depth: u8,
+    env: &BTreeMap<String, String>,
+) -> i32 {
     let error = std::process::Command::new(program)
         .args(args)
         .current_dir(cwd)
+        .envs(env)
         .env(DEPTH_ENV, depth.to_string())
         .exec();
     eprintln!(

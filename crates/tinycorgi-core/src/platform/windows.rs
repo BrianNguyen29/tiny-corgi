@@ -113,7 +113,20 @@ impl PlatformBackend for WindowsBackend {
         cmd: PreparedCommand,
         spec: ContainmentSpec,
     ) -> Result<ContainedChild, PlatformError> {
-        tokio::task::spawn_blocking(move || spawn_win32_job_sync(&cmd, &spec))
+        tokio::task::spawn_blocking(move || spawn_win32_job_sync(&cmd, &spec, None))
+            .await
+            .map_err(|err| {
+                PlatformError::SpawnFailed(format!("spawn_blocking join error: {err}"))
+            })?
+    }
+
+    async fn spawn_contained_with_raw_arg(
+        &self,
+        cmd: PreparedCommand,
+        spec: ContainmentSpec,
+        raw_arg: String,
+    ) -> Result<ContainedChild, PlatformError> {
+        tokio::task::spawn_blocking(move || spawn_win32_job_sync(&cmd, &spec, Some(&raw_arg)))
             .await
             .map_err(|err| {
                 PlatformError::SpawnFailed(format!("spawn_blocking join error: {err}"))
@@ -314,6 +327,7 @@ impl WindowsCpuClass {
 fn spawn_win32_job_sync(
     cmd: &PreparedCommand,
     spec: &ContainmentSpec,
+    raw_arg: Option<&str>,
 ) -> Result<ContainedChild, PlatformError> {
     let job_name = format!("Local\\tinycorgi-{}", spec.lease_id.as_str());
     let wide_name = encode_wide(&job_name);
@@ -349,7 +363,12 @@ fn spawn_win32_job_sync(
         &job_name,
     )?;
 
-    let mut tokio_cmd = Command::from(build_std_command(cmd));
+    let mut std_cmd = build_std_command(cmd);
+    if let Some(raw_arg) = raw_arg {
+        use std::os::windows::process::CommandExt as _;
+        std_cmd.raw_arg(raw_arg);
+    }
+    let mut tokio_cmd = Command::from(std_cmd);
     // `CREATE_NEW_PROCESS_GROUP` gives the workload its own console process group so graceful
     // cancellation can target it with `CTRL_BREAK_EVENT` without signalling anything else.
     tokio_cmd.creation_flags(CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP);

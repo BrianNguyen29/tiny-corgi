@@ -483,6 +483,7 @@ where
         win32_job_memory_limit_hit,
         matched_log_patterns: _,
         stderr_tail,
+        stdout_tail,
     } = msg
     else {
         return Ok(true);
@@ -503,6 +504,7 @@ where
             cgroup_memory_high_events,
             win32_job_memory_limit_hit,
             stderr_tail,
+            stdout_tail,
             pressure_at_report: None,
             reply,
         })
@@ -575,6 +577,7 @@ struct ReportPayload {
     cgroup_memory_high_events: u64,
     win32_job_memory_limit_hit: bool,
     stderr_tail: String,
+    stdout_tail: String,
     pressure_at_report: Option<(HostPressureSample, u32)>,
     reply: oneshot::Sender<DaemonMsg>,
 }
@@ -1390,9 +1393,19 @@ impl DaemonActor {
         let log_outcome = if report.exit_code == Some(0) {
             None
         } else {
-            let (outcome, matches) = log_evidence(&report.stderr_tail);
-            evidence.extend(matches);
-            outcome
+            let (stderr_outcome, stderr_matches) = log_evidence(&report.stderr_tail);
+            let (stdout_outcome, stdout_matches) = log_evidence(&report.stdout_tail);
+            evidence.extend(stderr_matches);
+            for item in stdout_matches {
+                if !evidence.contains(&item) {
+                    evidence.push(item);
+                }
+            }
+            if stdout_outcome == Some(OutcomeClass::PortOrLockConflict) {
+                stdout_outcome
+            } else {
+                stderr_outcome.or(stdout_outcome)
+            }
         };
 
         let is_oom = report.cgroup_oom_kills > 0 || report.win32_job_memory_limit_hit;
@@ -1810,7 +1823,7 @@ fn recommend_for_outcome(outcome: OutcomeClass, workers: u32) -> RecommendedActi
             action_type: RecommendedActionType::IsolateWorkerFailure,
             suggested_workers: Some(1),
             suggested_locks: Vec::new(),
-            message: "The runner reported worker loss. Rerun with one worker to isolate the failure.".into(),
+            message: "The runner reported a worker crash. Run without worker parallelism to isolate the failure.".into(),
         },
         OutcomeClass::Timeout => RecommendedAction {
             action_type: RecommendedActionType::CheckDeadlockOrHang,

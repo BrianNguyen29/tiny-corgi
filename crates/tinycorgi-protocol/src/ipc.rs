@@ -174,8 +174,11 @@ pub enum ClientMsg {
         win32_job_memory_limit_hit: bool,
         /// Pattern names matched by the client log scanner.
         matched_log_patterns: Vec<String>,
-        /// Redacted tail of stderr/stdout for evidence attribution.
+        /// Redacted tail of stderr for evidence attribution.
         stderr_tail: String,
+        /// Redacted tail of stdout when the runner and terminal policy allow capture.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        stdout_tail: String,
     },
     /// Recovery announcement sent by surviving clients after daemon restart.
     Reannounce {

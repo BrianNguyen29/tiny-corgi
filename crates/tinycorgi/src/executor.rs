@@ -37,7 +37,7 @@ use tokio::time::timeout;
 use crate::config::{load_host_config, resolve_socket_path};
 
 mod diagnostic_capture;
-use diagnostic_capture::{CpuSample, DiagnosticCapture};
+use diagnostic_capture::{CpuSample, DiagnosticCapture, DiagnosticTails};
 
 const AUTOSTART_DEADLINE: Duration = Duration::from_secs(2);
 const AUTOSTART_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -46,6 +46,16 @@ const QUEUE_NOTICE_TIMEOUT: Duration = Duration::from_secs(4);
 const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 2_000;
 const RECONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(150);
 const JOB_TRACE_ENV: &str = "TINYCORGI_BENCH_JOB_TRACE";
+
+/// How the managed client launches the workload after the daemon grants a lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchMode {
+    /// Execute `program` directly with the shaped argv.
+    Direct,
+    /// Windows: execute a resolved `.cmd`/`.bat` `program` through the system `cmd.exe`.
+    #[cfg(windows)]
+    WindowsBatch,
+}
 
 /// Input specification for executing one command under `tinycorgi` supervision.
 #[derive(Debug, Clone)]
@@ -70,6 +80,8 @@ pub struct ExecutionRequest {
     pub max_workers: Option<u32>,
     /// Ingress path tag reported to the daemon (`cli_run` or `direct_shim`).
     pub origin: IngressOrigin,
+    /// Launch strategy selected before lease negotiation.
+    pub launch: LaunchMode,
     /// Recursion level for a PATH shim invocation.
     #[cfg(any(unix, windows))]
     pub shim_depth: Option<u8>,
@@ -445,7 +457,7 @@ async fn run_managed(
     let inspected = inspect_command(&req.program, &req.raw_args);
     let lease_meta = build_lease_meta(cfg, req, &inspected, backend.as_ref()).await?;
 
-    let caps = probe_adapter_capabilities(&req.program, &inspected).await;
+    let caps = probe_adapter_capabilities(req, &inspected).await;
     if let Some(trace) = trace.as_mut() {
         trace.mark_request();
     }
@@ -480,15 +492,17 @@ async fn run_managed(
             return Ok(75);
         }
     };
-    let (mut prepared, spec) = build_prepared_and_spec(req, &inspected, &granted, caps);
-    prepared.stdio = diagnostic_capture::stdio(cfg);
+    let mut invocation = match build_prepared_invocation(req, &inspected, &granted, caps) {
+        Ok(invocation) => invocation,
+        Err(error) => return Ok(fail_launch(&mut stream, &granted, &error, &mut trace).await),
+    };
+    invocation.prepared.stdio = diagnostic_capture::stdio(cfg, inspected.runner);
 
     let started = Instant::now();
     let started_unix_s = unix_timestamp_secs();
     let mut child = spawn_managed(
         backend.as_ref(),
-        prepared,
-        spec,
+        invocation,
         &mut stream,
         &mut trace,
         started,
@@ -519,7 +533,7 @@ async fn run_managed(
         allow_autostart,
     };
 
-    let (summary, stats) = supervise_child(
+    let ((summary, stats), cleanup_confirmed) = supervise_child(
         &mut child,
         &mut active_stream,
         backend.as_ref(),
@@ -529,7 +543,8 @@ async fn run_managed(
     )
     .await?;
 
-    report_completed_job(active_stream, &reannounce_ctx, &summary, &stats, capture).await;
+    let tails = capture.finish(cleanup_confirmed).await;
+    report_completed_job(active_stream, &reannounce_ctx, &summary, &stats, tails).await;
 
     let exit_code = exit_code_from_summary(&summary);
     if let Some(trace) = trace {
@@ -538,12 +553,26 @@ async fn run_managed(
     Ok(exit_code)
 }
 
-fn build_prepared_and_spec(
+struct PreparedInvocation {
+    prepared: PreparedCommand,
+    spec: ContainmentSpec,
+    /// Verbatim Windows `/s /c` operand for a batch runner.
+    raw_arg: Option<String>,
+}
+
+#[cfg_attr(
+    not(windows),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "Windows validates batch quoting here"
+    )
+)]
+fn build_prepared_invocation(
     req: &ExecutionRequest,
     inspected: &InspectedCommand,
     granted: &GrantedLease,
     caps: AdapterCapabilities,
-) -> (PreparedCommand, ContainmentSpec) {
+) -> anyhow::Result<PreparedInvocation> {
     let shaped = shape_command(
         inspected,
         &req.raw_args,
@@ -565,9 +594,25 @@ fn build_prepared_and_spec(
         }
         env_overrides
     };
+    let (program, args, raw_arg) = match req.launch {
+        LaunchMode::Direct => (req.program.clone(), shaped.args, None),
+        #[cfg(windows)]
+        LaunchMode::WindowsBatch => {
+            let os_args = shaped
+                .args
+                .iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>();
+            let (shell, switches, command_line) =
+                crate::cmd::shim::batch_launch(&req.program, &os_args)
+                    .map_err(anyhow::Error::msg)?
+                    .into_prepared_parts();
+            (shell, switches, Some(command_line))
+        }
+    };
     let prepared = PreparedCommand {
-        program: req.program.clone(),
-        args: shaped.args,
+        program,
+        args,
         cwd: req.cwd.clone(),
         env_overrides,
         stdio: StdioPolicy::Inherit,
@@ -579,7 +624,23 @@ fn build_prepared_and_spec(
         memory_swap_max_mb: None,
         cpu_weight: granted.cpu_weight,
     };
-    (prepared, spec)
+    Ok(PreparedInvocation {
+        prepared,
+        spec,
+        raw_arg,
+    })
+}
+
+/// Reports a pre-spawn launch failure to the daemon and returns the not-run exit code.
+async fn fail_launch(
+    stream: &mut LocalIpcStream,
+    granted: &GrantedLease,
+    error: &anyhow::Error,
+    trace: &mut Option<JobTrace>,
+) -> i32 {
+    eprintln!("[tinycorgi] {error:#}");
+    report_launch_failed(stream, &granted.lease_id, Instant::now(), trace).await;
+    crate::cmd::shim::EXIT_NOT_RUN
 }
 
 fn print_rejection(
@@ -689,7 +750,7 @@ async fn supervise_child(
     ctx: &mut ReannounceContext,
     kill_grace: Duration,
     trace: &mut Option<JobTrace>,
-) -> anyhow::Result<(ExitStatusSummary, ContainmentStats)> {
+) -> anyhow::Result<((ExitStatusSummary, ContainmentStats), bool)> {
     let stats_reader = child.stats_reader();
     let exited = tokio::select! {
         status = child.wait_for_exit() => Some(status),
@@ -701,25 +762,26 @@ async fn supervise_child(
             None
         }
     };
-    let status = if let Some(status) = exited {
+    let (status, cleanup_confirmed) = if let Some(status) = exited {
         // Root exit time is recorded before cleanup so it excludes termination/grace work.
         if let Some(trace) = trace.as_mut() {
             trace.mark_workload_exited();
         }
         // A successful root exit can leave children running in the containment.
-        if let Err(error) = backend.terminate_handle(&ctx.handle, Duration::ZERO).await {
+        let cleanup = backend.terminate_handle(&ctx.handle, Duration::ZERO).await;
+        if let Err(ref error) = cleanup {
             tracing::warn!(lease = %ctx.lease_id, %error, "local cleanup unconfirmed; daemon will retry");
         }
-        status
+        (status, cleanup.is_ok())
     } else {
         backend.terminate_handle(&ctx.handle, kill_grace).await?;
         let status = child.wait_for_exit().await;
         if let Some(trace) = trace.as_mut() {
             trace.mark_workload_exited();
         }
-        status
+        (status, true)
     };
-    Ok(child.finish(status?).await)
+    Ok((child.finish(status?).await, cleanup_confirmed))
 }
 
 async fn watch_daemon(
@@ -862,23 +924,45 @@ async fn announce_attachment(
 
 async fn spawn_managed(
     backend: &dyn PlatformBackend,
-    prepared: PreparedCommand,
-    spec: ContainmentSpec,
+    invocation: PreparedInvocation,
     stream: &mut LocalIpcStream,
     trace: &mut Option<JobTrace>,
     started: Instant,
 ) -> anyhow::Result<ContainedChild> {
+    let PreparedInvocation {
+        prepared,
+        spec,
+        raw_arg,
+    } = invocation;
     let lease_id = spec.lease_id.clone();
-    let error = match backend.spawn_contained(prepared, spec).await {
+    let spawned = match raw_arg {
+        Some(raw_arg) => {
+            backend
+                .spawn_contained_with_raw_arg(prepared, spec, raw_arg)
+                .await
+        }
+        None => backend.spawn_contained(prepared, spec).await,
+    };
+    let error = match spawned {
         Ok(child) => return Ok(child),
         Err(error) => error,
     };
+    report_launch_failed(stream, &lease_id, started, trace).await;
+    Err(error.into())
+}
+
+async fn report_launch_failed(
+    stream: &mut LocalIpcStream,
+    lease_id: &LeaseId,
+    started: Instant,
+    trace: &mut Option<JobTrace>,
+) {
     if let Some(trace) = trace.take() {
         trace.finish(1, &ContainmentStats::default());
     }
     eprintln!("[tinycorgi] contained launch failed job={lease_id}");
     let report = ClientMsg::Report {
-        lease_id,
+        lease_id: lease_id.clone(),
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         exit_code: None,
         signal: None,
@@ -892,10 +976,10 @@ async fn spawn_managed(
         win32_job_memory_limit_hit: false,
         matched_log_patterns: Vec::new(),
         stderr_tail: String::new(),
+        stdout_tail: String::new(),
     };
     // The daemon keeps an unattached lease until the owner exits and discovery confirms cleanup.
     let _ = timeout(DAEMON_RESPONSE_TIMEOUT, write_frame(stream, &report)).await;
-    Err(error.into())
 }
 
 async fn report_completed_job(
@@ -903,19 +987,12 @@ async fn report_completed_job(
     ctx: &ReannounceContext,
     summary: &ExitStatusSummary,
     stats: &ContainmentStats,
-    capture: DiagnosticCapture,
+    tails: DiagnosticTails,
 ) {
     let duration_ms = u64::try_from(ctx.started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let _ = timeout(
         DAEMON_RESPONSE_TIMEOUT,
-        report_completion(
-            stream,
-            ctx,
-            duration_ms,
-            summary,
-            stats,
-            capture.finish().await,
-        ),
+        report_completion(stream, ctx, duration_ms, summary, stats, tails),
     )
     .await;
 }
@@ -926,7 +1003,7 @@ async fn report_completion(
     duration_ms: u64,
     summary: &ExitStatusSummary,
     stats: &ContainmentStats,
-    stderr_tail: String,
+    tails: DiagnosticTails,
 ) {
     let mut stream = match stream {
         Some(stream) => stream,
@@ -949,7 +1026,8 @@ async fn report_completion(
         cgroup_memory_high_events: stats.cgroup_memory_high_events,
         win32_job_memory_limit_hit: stats.win32_job_memory_limit_hit,
         matched_log_patterns: Vec::new(),
-        stderr_tail,
+        stderr_tail: tails.stderr,
+        stdout_tail: tails.stdout,
     };
 
     if write_frame(&mut stream, &report).await.is_err() {
@@ -985,11 +1063,18 @@ async fn verified_completed_tree(clean_tree: Option<(PathBuf, String)>) -> Optio
 }
 
 async fn probe_adapter_capabilities(
-    program: &Path,
+    req: &ExecutionRequest,
     inspected: &InspectedCommand,
 ) -> AdapterCapabilities {
+    #[cfg(windows)]
+    if req.launch == LaunchMode::WindowsBatch {
+        // Running --help would execute the wrapper before the contained launch.
+        return AdapterCapabilities {
+            pytest_xdist_available: false,
+        };
+    }
     if inspected.runner == RunnerKind::Pytest && inspected.explicit_workers.is_none() {
-        let prog = program.to_path_buf();
+        let prog = req.program.clone();
         let xdist = tokio::task::spawn_blocking(move || probe_pytest_xdist_available(&prog))
             .await
             .unwrap_or(false);

@@ -58,6 +58,8 @@ pub enum StdioPolicy {
     Inherit,
     /// Pipe stderr for diagnostics while inheriting stdin and stdout.
     CaptureStderr,
+    /// Pipe both output streams for diagnostics while retaining inherited stdin.
+    CaptureOutput,
     /// Pipe stdout and stderr for streaming and bounded diagnostic tail capture (`stdin` = null).
     Piped,
 }
@@ -213,7 +215,7 @@ impl ContainedChild {
         self.child.id()
     }
 
-    /// Takes ownership of the child's piped stdout stream, if [`StdioPolicy::Piped`] was used.
+    /// Takes ownership of the child's stdout stream when it was piped.
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {
         self.child.stdout.take()
     }
@@ -274,6 +276,22 @@ pub trait PlatformBackend: Send + Sync {
         cmd: PreparedCommand,
         spec: ContainmentSpec,
     ) -> Result<ContainedChild, PlatformError>;
+
+    /// Spawns `cmd` contained with `raw_arg` appended verbatim to the child command line.
+    ///
+    /// Windows `.cmd`/`.bat` shims use this to pass one already-quoted `/s /c` operand to
+    /// `cmd.exe` without the platform argument encoder re-quoting it. Backends that cannot
+    /// honor a raw command line fail closed instead of launching a different command.
+    async fn spawn_contained_with_raw_arg(
+        &self,
+        _cmd: PreparedCommand,
+        _spec: ContainmentSpec,
+        _raw_arg: String,
+    ) -> Result<ContainedChild, PlatformError> {
+        Err(PlatformError::SpawnFailed(
+            "verbatim command-line arguments are only supported on Windows".to_string(),
+        ))
+    }
 
     /// Terminates `handle` and waits for its containment to empty. Zero grace skips the graceful signal.
     async fn terminate_handle(

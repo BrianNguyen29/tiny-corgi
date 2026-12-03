@@ -14,16 +14,23 @@ enum LogPattern {
     PortOrLock,
     WorkerCrash,
     RuntimeOom,
+    XdistWorkerDisconnect,
 }
 
 impl LogPattern {
-    const ALL: [Self; 3] = [Self::PortOrLock, Self::WorkerCrash, Self::RuntimeOom];
+    const ALL: [Self; 4] = [
+        Self::PortOrLock,
+        Self::WorkerCrash,
+        Self::RuntimeOom,
+        Self::XdistWorkerDisconnect,
+    ];
 
     const fn name(self) -> &'static str {
         match self {
             Self::PortOrLock => "PortOrLockConflict",
             Self::WorkerCrash => "WorkerCrash",
             Self::RuntimeOom => "RuntimeOom",
+            Self::XdistWorkerDisconnect => "XdistWorkerDisconnect",
         }
     }
 }
@@ -31,8 +38,9 @@ impl LogPattern {
 static LOG_PATTERNS: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new([
         r"(?i)\bEADDRINUSE\b|address already in use|port is already allocated|only one usage of each socket address|\bdatabase is locked\b",
-        r"(?i)maximum crashed workers reached",
+        r"(?i)maximum crashed workers reached|^worker 'gw[0-9]+' crashed while running '",
         r"(?i)allocation failed - javascript heap out of memory|fatal error: runtime: out of memory|memory allocation of [0-9]+ bytes failed",
+        r"^\[gw[0-9]+\] node down: Not properly terminated\s*$",
     ])
     .expect("static diagnostic patterns")
 });
@@ -98,6 +106,16 @@ pub fn log_evidence(tail: &str) -> (Option<OutcomeClass>, Vec<Evidence>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xdist_disconnect_is_evidence_without_implying_a_crash_loop_or_hang() {
+        let (outcome, evidence) = log_evidence("[gw0] node down: Not properly terminated");
+        assert_eq!(outcome, None);
+        assert!(
+            matches!(&evidence[..], [Evidence::MatchedLogPattern { pattern, .. }] if pattern == "XdistWorkerDisconnect")
+        );
+        assert_eq!(log_evidence("Not properly terminated"), (None, Vec::new()));
+    }
 
     #[test]
     fn log_scanner_detects_xdist_worker_exhaustion_and_eaddrinuse() {

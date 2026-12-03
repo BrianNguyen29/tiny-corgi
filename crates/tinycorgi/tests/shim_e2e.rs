@@ -57,6 +57,83 @@ fn shim_nested_lease_never_double_requests_daemon() {
 }
 
 #[test]
+fn nested_direct_runner_inherits_workers_without_overriding_explicit_flags() {
+    let sandbox = tempfile::TempDir::new().expect("sandbox");
+    let root = sandbox.path();
+    let shims = root.join("shims");
+    let real = root.join("real");
+    fs::create_dir(&real).expect("real runners");
+    install(&shims);
+    executable(
+        &real.join("go"),
+        "#!/bin/sh\nprintf '%s\\n' \"$TINYCORGI_LEASE\" \"$@\"\nexit 42\n",
+    );
+    for (args, expected) in [
+        (
+            vec!["test", "./...", "-args", "-test.v"],
+            "tc_parent\ntest\n-p\n3\n./...\n-parallel\n3\n-args\n-test.v\n",
+        ),
+        (
+            vec!["test", "-p=5", "./..."],
+            "tc_parent\ntest\n-p=5\n./...\n",
+        ),
+        (vec!["version"], "tc_parent\nversion\n"),
+    ] {
+        let output = Command::new(shims.join("go"))
+            .args(args)
+            .env(
+                "PATH",
+                std::env::join_paths([&shims, &real]).expect("fixture PATH"),
+            )
+            .env("TINYCORGI_SOCKET", root.join("missing.sock"))
+            .env("TINYCORGI_LEASE", "tc_parent")
+            .env("TINYCORGI_WORKERS", "3")
+            .env_remove("TINYCORGI_SHIM_DEPTH")
+            .env_remove("GOFLAGS")
+            .output()
+            .expect("run nested Go shim");
+        assert_eq!(output.status.code(), Some(42));
+        assert_eq!(output.stdout, expected.as_bytes());
+        assert_eq!(output.stderr, b"");
+    }
+}
+
+#[test]
+fn nested_pytest_bounds_explicit_auto_without_injecting_xdist() {
+    let sandbox = tempfile::TempDir::new().expect("sandbox");
+    let root = sandbox.path();
+    let shims = root.join("shims");
+    let real = root.join("real");
+    fs::create_dir(&real).expect("real runners");
+    install(&shims);
+    executable(
+        &real.join("pytest"),
+        "#!/bin/sh\nprintf '%s\\n' \"${PYTEST_XDIST_AUTO_NUM_WORKERS-unset}\" \"$@\"\n",
+    );
+    for (args, expected) in [
+        (vec!["tests"], "unset\ntests\n"),
+        (vec!["-n", "auto", "tests"], "3\n-n\nauto\ntests\n"),
+    ] {
+        let output = Command::new(shims.join("pytest"))
+            .args(args)
+            .env(
+                "PATH",
+                std::env::join_paths([&shims, &real]).expect("fixture PATH"),
+            )
+            .env("TINYCORGI_SOCKET", root.join("missing.sock"))
+            .env("TINYCORGI_LEASE", "tc_parent")
+            .env("TINYCORGI_WORKERS", "3")
+            .env_remove("TINYCORGI_SHIM_DEPTH")
+            .env_remove("PYTEST_XDIST_AUTO_NUM_WORKERS")
+            .output()
+            .expect("run nested Pytest shim");
+        assert!(output.status.success());
+        assert_eq!(output.stdout, expected.as_bytes());
+        assert_eq!(output.stderr, b"");
+    }
+}
+
+#[test]
 fn entrypoint_shim_passes_through_queries_and_nested_commands() {
     let sandbox = tempfile::TempDir::new().expect("sandbox");
     let shims = sandbox.path().join("shims");
