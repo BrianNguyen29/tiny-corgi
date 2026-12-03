@@ -7,7 +7,7 @@ on:
         description: Run C1, mixed workloads, interactive probes, or adaptive slots
         type: choice
         default: c1
-        options: [c1, mixed, interactive-batch, interactive-delayed, adaptive-slots, kernel-controls]
+        options: [c1, mixed, interactive-batch, interactive-delayed, adaptive-slots, kernel-controls, sched-ext]
       mode:
         description: Workload scale
         type: choice
@@ -22,6 +22,9 @@ permissions:
   contents: read
 
 jobs:
+  sched-ext:
+    if: inputs.comparison == 'sched-ext'
+    uses: ./.github/workflows/sched-ext-reference.yml
   kernel:
     if: inputs.comparison == 'kernel-controls'
     uses: ./.github/workflows/kernel-controls-reference.yml

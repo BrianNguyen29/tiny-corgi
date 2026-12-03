@@ -1,0 +1,139 @@
+name: Matched sched_ext CPU scheduler pilot
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      KERNEL_REV: 028ef9c96e96197026887c0f092424679298aae8
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Build the upstream example on the disposable VM
+        shell: bash
+        run: |
+          evidence="$RUNNER_TEMP/sched-ext"
+          mkdir -p "$evidence"
+          {
+              uname -r
+              git rev-parse HEAD
+              cat /sys/kernel/sched_ext/state 2>/dev/null || true
+          } > "$evidence/provenance.log"
+          if [[ ! -r /sys/kernel/btf/vmlinux || ! -r /sys/kernel/sched_ext/state ]]; then
+              printf '%s\n' 'INCOMPLETE: kernel sched_ext or BTF unavailable' > "$evidence/status.txt"
+              exit 0
+          fi
+          kernel="$RUNNER_TEMP/linux-v7.0"
+          if ! (
+              sudo apt-get update -q &&
+              sudo apt-get install -y clang llvm libelf-dev libcap-dev zlib1g-dev pkg-config &&
+              git clone --quiet --depth 1 --branch v7.0 https://github.com/torvalds/linux.git "$kernel" &&
+              test "$(git -C "$kernel" rev-parse HEAD)" = "$KERNEL_REV" &&
+              make -C "$kernel/tools/sched_ext" -j 2 CLANG=/usr/bin/clang scx_simple
+          ) > "$evidence/setup.log" 2>&1; then
+              printf '%s\n' 'INCOMPLETE: upstream scheduler build failed' > "$evidence/status.txt"
+              exit 0
+          fi
+          binary="$kernel/tools/sched_ext/build/bin/scx_simple"
+          test -x "$binary"
+          echo "SCX_SIMPLE=$binary" >> "$GITHUB_ENV"
+      - name: Measure alternating disabled and simple scheduler blocks
+        if: env.SCX_SIMPLE != ''
+        shell: bash
+        run: |
+          evidence="$RUNNER_TEMP/sched-ext"
+          export SCX_TARGETS="$RUNNER_TEMP/scx-targets"
+          mkdir -p "$SCX_TARGETS"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo build --release --locked -p tinycorgi -p tinycorgi-bench
+          cargo fetch --locked
+          for seed in 14519 25309; do
+              cargo test --locked --offline -j 2 -p tinycorgi-core --test proptest_scheduler --no-run --target-dir "$SCX_TARGETS/$seed"
+          done
+          fixture="$evidence/run-fixture.sh"
+          cat > "$fixture" <<'BASH'
+          set -euo pipefail
+          seed=$1
+          PROPTEST_CASES=18000 PROPTEST_RNG_SEED="$seed" cargo test --locked --offline -p tinycorgi-core --test proptest_scheduler --target-dir "$SCX_TARGETS/$seed" -j 2 -- --test-threads=2
+          BASH
+          python3 - "$evidence" "$fixture" "$PWD" <<'PY'
+          import json, sys
+          from pathlib import Path
+          out, fixture, cwd = sys.argv[1:]
+          jobs=[]
+          for seed in ('14519','25309'):
+              cmd = ['/bin/bash', fixture, seed]
+              jobs.append(dict(label='scheduler-properties-' + seed, cwd=cwd, j2=cmd, preset=cmd))
+          (Path(out) / 'case.json').write_text(json.dumps(dict(label='warm scheduler properties at fixed j2', cache_state='warm', jobs=jobs)))
+          PY
+          svc=tinycorgi-scx-reference.service
+          stop_scheduler() {
+              sudo systemctl stop "$svc" >/dev/null 2>&1 || true
+          }
+          trap stop_scheduler EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          if [[ $(</sys/kernel/sched_ext/state) != disabled ]]; then
+              printf '%s\n' 'INCOMPLETE: runner did not start with sched_ext disabled' > "$evidence/status.txt"
+              exit 0
+          fi
+          capture=bench/tinycorgi-bench/scripts/capture-sched-ext.sh
+          for pair in 1 2; do
+              order=(disabled simple)
+              if [[ "$pair" == 2 ]]; then order=(simple disabled); fi
+              for mode in "${order[@]}"; do
+                  if [[ "$mode" == simple ]]; then
+                      sudo systemd-run --quiet --unit="$svc" --property=RuntimeMaxSec=600 --property=TimeoutStopSec=10 "$SCX_SIMPLE"
+                      for ((poll=0; poll<40; poll++)); do
+                          [[ $(</sys/kernel/sched_ext/state) == enabled ]] && break
+                          sleep 0.25
+                      done
+                  fi
+                  case_dir="$evidence/$pair-$mode-report"
+                  bash "$capture" ./target/release/tinycorgi "$evidence/$pair-$mode-state" "$mode" -- \
+                    ./target/release/tinycorgi-bench compare-presets --adaptive-slots --first-round "$pair" --repeat 1 \
+                    --case "$evidence/case.json" --out "$case_dir" --probe-interval-ms 250 --settle-secs 45 --timeout-secs 120
+                  if [[ "$mode" == simple ]]; then
+                      sudo journalctl -u "$svc" --no-pager > "$evidence/$pair-simple-journal.log"
+                      stop_scheduler
+                  fi
+              done
+          done
+          test "$(</sys/kernel/sched_ext/state)" = disabled
+          python3 - "$evidence" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          pairs = []
+          for pair in (1,2):
+              reports = {}
+              for mode in ('disabled','simple'):
+                  status = json.loads((root / f'{pair}-{mode}-state' / 'status.json').read_text())
+                  if status['status'] == 'RECORDED':
+                      reports[mode] = json.loads((root / f'{pair}-{mode}-report' / 'report.json').read_text())
+              if len(reports) != 2 or any(pair not in report['eligible_rounds'] for report in reports.values()):
+                  continue
+              for label in ('static_j2_one_slot','static_j2_two_slots'):
+                  base, test = (next(arm for arm in reports[mode]['arms'] if arm['arm'] == label) for mode in ('disabled','simple'))
+                  pairs.append(dict(pair=pair, arm=label, p95_ratio=test['probe_p95_ms']/base['probe_p95_ms'],
+                                    makespan_ratio=test['successful_makespan_ms']/base['successful_makespan_ms']))
+          result = dict(status='MEASURED' if len(pairs)==4 else 'INCOMPLETE', pairs=pairs)
+          (root/'comparison.json').write_text(json.dumps(result, indent=2))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: sched-ext-reference
+          path: ${{ runner.temp }}/sched-ext/
+          if-no-files-found: warn
+          retention-days: 7
