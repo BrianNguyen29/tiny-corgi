@@ -34,21 +34,27 @@ jobs:
           } >> "$GITHUB_ENV"
           rustup toolchain install 1.100.0 --profile minimal
           cargo +1.100.0 build --release --locked -p tinycorgi
-          repo="$RUNNER_TEMP/io-fixture"
-          git init -q "$repo"
-          git -C "$repo" fetch -q --depth=1 https://github.com/BrianNguyen29/tiny-corgi.git "$FIXTURE_REV"
-          git -C "$repo" checkout -q --detach FETCH_HEAD
-          test "$(git -C "$repo" rev-parse HEAD)" = "$FIXTURE_REV"
-          cargo +1.100.0 fetch --locked --manifest-path "$repo/Cargo.toml"
       - name: Compare four matched pairs at each weight
         run: |
           out="$RUNNER_TEMP/real-io"
           mkdir "$out"
           cli="$PWD/target/release/tinycorgi"
           script="$PWD/bench/tinycorgi-bench/scripts/probe-kernel-io.sh"
+          lsblk -o NAME,MAJ:MIN,TYPE,FSTYPE,MOUNTPOINTS > "$out/block-devices.log"
+          work=$(mktemp -d "$RUNNER_TEMP/io-device.XXXXXX")
+          report_device() {
+              (cd "$work" && "$cli" doctor --json) > "$out/host.json"
+              findmnt -T "$work" -o TARGET,SOURCE,FSTYPE,MAJ:MIN >> "$out/test-mounts.log"
+              jq -r '.cgroup.latency_controls.workspace_queue_device // ""' "$out/host.json"
+          }
+          device=$(report_device)
+          if [[ -z "$device" && $(stat -c %d /mnt) != "$(stat -c %d "$work")" ]]; then
+              cp "$out/host.json" "$out/host-runner-temp.json"
+              work=$(sudo mktemp -d /mnt/tinycorgi-io.XXXXXX)
+              sudo chown "$(id -u):$(id -g)" "$work"
+              device=$(report_device)
+          fi
           cd "$out"
-          "$cli" doctor --json > host.json
-          device=$(jq -r '.cgroup.latency_controls.workspace_queue_device // ""' host.json)
           qos=/sys/fs/cgroup/io.cost.qos
           if [[ ! "$device" =~ ^[0-9]+:[0-9]+$ || ! -f "$qos" ]]; then
               printf '%s\n' '{"status":"INCOMPLETE","reason":"no exact device queue or IOCost control"}' > status.json
@@ -68,9 +74,16 @@ jobs:
           fi
           awk -v device="$device" '$1 == device' "$qos" > iocost-enabled.log
           grep -qw enable=1 iocost-enabled.log
-          export TINYCORGI_IO_REPO="$RUNNER_TEMP/io-fixture"
+          repo="$work/fixture"
+          git init -q "$repo"
+          git -C "$repo" fetch -q --depth=1 https://github.com/BrianNguyen29/tiny-corgi.git "$FIXTURE_REV"
+          git -C "$repo" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$repo" rev-parse HEAD)" = "$FIXTURE_REV"
+          cargo +1.100.0 fetch --locked --manifest-path "$repo/Cargo.toml"
+          export TINYCORGI_IO_REPO="$repo"
           for weight in 100 300 500; do
-              TINYCORGI_IO_TREATMENT_WEIGHT="$weight" bash "$script" "$cli" "$out/weight-$weight"
+              TINYCORGI_IO_TREATMENT_WEIGHT="$weight" bash "$script" "$cli" "$work/weight-$weight"
+              mv "$work/weight-$weight" "$out/"
           done
           find weight-* -name report.json -print0 | xargs -0 sha256sum > reports.sha256
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
