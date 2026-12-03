@@ -46,6 +46,8 @@ pub(crate) struct ProbeTickRecord {
     pub git_ms: f64,
     pub io_ms: f64,
     pub scheduling_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_ms: Option<u64>,
     pub ok: bool,
 }
 
@@ -97,6 +99,15 @@ impl GitIoProbeEnv {
         interval: Duration,
         stop_flag: Arc<AtomicBool>,
     ) -> tokio::task::JoinHandle<Vec<ProbeTickRecord>> {
+        self.spawn_probe_from(interval, stop_flag, None)
+    }
+
+    pub(crate) fn spawn_probe_from(
+        self: &Arc<Self>,
+        interval: Duration,
+        stop_flag: Arc<AtomicBool>,
+        start: Option<Instant>,
+    ) -> tokio::task::JoinHandle<Vec<ProbeTickRecord>> {
         let env = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
             let mut records = Vec::new();
@@ -110,6 +121,8 @@ impl GitIoProbeEnv {
                     &env.fsync_file,
                 );
                 tick.scheduling_ms = lag.as_secs_f64() * 1000.0;
+                tick.finished_ms = start
+                    .map(|start| u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX));
                 records.push(tick);
                 // Record one overdue tick after an overrun, then resume the normal cadence.
                 if lag >= interval {
@@ -222,6 +235,7 @@ fn run_single_tick(
         git_ms,
         io_ms,
         scheduling_ms: 0.0,
+        finished_ms: None,
         ok: git_ok && parse_ok && fsync_ok,
     }
 }

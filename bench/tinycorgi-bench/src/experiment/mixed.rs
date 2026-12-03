@@ -910,12 +910,13 @@ async fn run_arm_jobs(
     record.jobs_attempted = pending.len();
     let stop = Arc::new(AtomicBool::new(false));
     let pressure = spawn_pressure_sampler(ctx.backend, Arc::clone(&stop)).await?;
-    let probe = ctx.probe.spawn_probe(
+    record.shared_before = SharedCounters::read(&ctx.slice.path);
+    let start = tokio::time::Instant::now();
+    let probe = ctx.probe.spawn_probe_from(
         Duration::from_millis(ctx.args.probe_interval_ms.get()),
         Arc::clone(&stop),
+        Some(start.into_std()),
     );
-    let start = tokio::time::Instant::now();
-    record.shared_before = SharedCounters::read(&ctx.slice.path);
     let limit = Duration::from_secs(ctx.args.timeout_secs.get());
     let mut scopes: BTreeMap<String, ScopeSample> = BTreeMap::new();
     let (completed, task_errors, elapsed) = drain_command_slots(
@@ -1522,15 +1523,9 @@ fn grant_mismatches<'a>(
 }
 
 /// Bounds a probe sample to the aligned common window of a paired round.
-fn window_p95_ms(
-    ticks: &[ProbeTickRecord],
-    window_ms: u64,
-    interval_ms: u64,
-) -> Option<(f64, usize)> {
-    let window_ticks = usize::try_from(window_ms / interval_ms.max(1))
-        .unwrap_or(usize::MAX)
-        .saturating_add(1)
-        .min(ticks.len());
+fn window_p95_ms(ticks: &[ProbeTickRecord], window_ms: u64) -> Option<(f64, usize)> {
+    let window_ticks =
+        ticks.partition_point(|tick| tick.finished_ms.is_some_and(|ms| ms <= window_ms));
     let summary = summarize_probe_ticks(&ticks[..window_ticks]);
     (summary.samples >= MIN_PROBE_TICKS).then_some((summary.p95_ms, summary.samples))
 }
@@ -1551,7 +1546,7 @@ struct RoundComparison {
     managed_failures: usize,
 }
 
-fn paired_comparisons(records: &[MixedArmRecord], interval_ms: u64) -> Vec<RoundComparison> {
+fn paired_comparisons(records: &[MixedArmRecord]) -> Vec<RoundComparison> {
     let mut comparisons = Vec::new();
     for round in records.as_chunks::<ARM_COUNT>().0 {
         let Some(one_slot) = round
@@ -1574,13 +1569,12 @@ fn paired_comparisons(records: &[MixedArmRecord], interval_ms: u64) -> Vec<Round
         };
         // Never compare one arm's whole-run p95 against a shorter arm's: use a shared window.
         let common_window_ms = slot_makespan.min(managed_makespan);
-        let Some((slot_p95, slot_ticks)) =
-            window_p95_ms(&one_slot.probe_ticks, common_window_ms, interval_ms)
+        let Some((slot_p95, slot_ticks)) = window_p95_ms(&one_slot.probe_ticks, common_window_ms)
         else {
             continue;
         };
         let Some((managed_p95, managed_ticks)) =
-            window_p95_ms(&managed.probe_ticks, common_window_ms, interval_ms)
+            window_p95_ms(&managed.probe_ticks, common_window_ms)
         else {
             continue;
         };
@@ -1990,7 +1984,7 @@ fn comparison_report(
             .any(|round| (round - 1) % ORDERS.len() == order)
     });
     let attempted_rounds = matching_rounds(records, MixedArmRecord::information_gathered);
-    let comparisons = paired_comparisons(records, ctx.args.probe_interval_ms.get());
+    let comparisons = paired_comparisons(records);
     let paired: std::collections::BTreeSet<usize> = comparisons
         .iter()
         .map(|comparison| comparison.round)
@@ -2204,18 +2198,21 @@ mod tests {
         }
     }
 
-    fn tick(total_ms: f64) -> ProbeTickRecord {
+    fn tick(total_ms: f64, finished_ms: u64) -> ProbeTickRecord {
         ProbeTickRecord {
             total_ms,
             git_ms: total_ms / 2.0,
             io_ms: total_ms / 4.0,
             scheduling_ms: 0.0,
+            finished_ms: Some(finished_ms),
             ok: true,
         }
     }
 
     fn ticks(count: usize, total_ms: f64) -> Vec<ProbeTickRecord> {
-        (0..count).map(|_| tick(total_ms)).collect()
+        (0..count)
+            .map(|index| tick(total_ms, index as u64 * 100))
+            .collect()
     }
 
     fn job_record(
@@ -2629,16 +2626,17 @@ mod tests {
 
     #[test]
     fn common_window_truncates_ticks_and_requires_forty_successful_samples() {
-        let samples = ticks(80, 5.0);
-        let (p95, count) = window_p95_ms(&samples, 4_000, 100).expect("window p95");
-        assert_eq!(count, 41);
+        let mut samples = ticks(40, 5.0);
+        samples.extend((0..40).map(|index| tick(500.0, 4_150 + index * 500)));
+        let (p95, count) = window_p95_ms(&samples, 4_000).expect("window p95");
+        assert_eq!(count, 40);
         assert!((p95 - 5.0).abs() < f64::EPSILON);
         assert!(
-            window_p95_ms(&samples, 1_000, 100).is_none(),
+            window_p95_ms(&samples, 1_000).is_none(),
             "11 ticks inside the window stay INCOMPLETE"
         );
         assert!(
-            window_p95_ms(&ticks(39, 5.0), 10_000, 100).is_none(),
+            window_p95_ms(&ticks(39, 5.0), 10_000).is_none(),
             "a window with fewer than {MIN_PROBE_TICKS} ticks is not evidence"
         );
     }
@@ -2705,7 +2703,7 @@ mod tests {
             ),
             arm(2, 4, MixedArm::ManagedDaemon, &cfg, None, ticks(80, 2.0)),
         ];
-        let comparisons = paired_comparisons(&records, 100);
+        let comparisons = paired_comparisons(&records);
         assert_eq!(comparisons.len(), 1, "round 2 has no daemon makespan");
         let comparison = &comparisons[0];
         assert_eq!(comparison.round, 1);
@@ -2792,7 +2790,7 @@ mod tests {
                 ticks(40, 2.0),
             ),
         ];
-        let comparisons = paired_comparisons(&records, 100);
+        let comparisons = paired_comparisons(&records);
         let mut unregistered = registered_args();
         unregistered.p95_ratio_limit = None;
         unregistered.makespan_ratio_limit = None;
@@ -2873,7 +2871,7 @@ mod tests {
                 ticks(40, 2.0),
             ),
         ];
-        let comparisons = paired_comparisons(&records, 100);
+        let comparisons = paired_comparisons(&records);
         let criteria = evaluate_criteria(&records, &comparisons, 1, false, &registered_args());
         for id in ["mixed_probe_p95", "mixed_makespan"] {
             let criterion = criteria
@@ -2922,7 +2920,7 @@ mod tests {
                 ticks(40, 2.0),
             ),
         ];
-        let comparisons = paired_comparisons(&records, 100);
+        let comparisons = paired_comparisons(&records);
         let criteria = evaluate_criteria(&records, &comparisons, 2, true, &registered_args());
         let probe = criteria
             .iter()
