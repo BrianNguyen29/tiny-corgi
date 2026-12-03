@@ -24,6 +24,8 @@ jobs:
               echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus"
           } >> "$GITHUB_ENV"
       - name: Check device and scheduler capabilities and measure matched peers
+        env:
+          TINYCORGI_IO_LOAD_WRITES: '640'
         run: |
           cargo +stable build --release --locked -p tinycorgi
           script=bench/tinycorgi-bench/scripts

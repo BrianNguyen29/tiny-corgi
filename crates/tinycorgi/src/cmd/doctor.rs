@@ -1361,7 +1361,10 @@ fn cgroup_json(cgroup: &CgroupV2Report) -> Value {
             "io_latency_exposed": cgroup.latency_controls.io_latency_exposed,
             "io_stat_readable": cgroup.latency_controls.io_stat_readable,
             "workspace_block_device": cgroup.latency_controls.workspace_block_device,
+            "workspace_queue_device": cgroup.latency_controls.workspace_queue_device,
+            "workspace_queue_scheduler": cgroup.latency_controls.workspace_queue_scheduler,
             "workspace_io_cost_enabled": cgroup.latency_controls.workspace_io_cost_enabled,
+            "workspace_io_cost_model": cgroup.latency_controls.workspace_io_cost_model,
             "sched_ext_state": cgroup.latency_controls.sched_ext_state,
             "sched_ext_ops": cgroup.latency_controls.sched_ext_ops,
         },
@@ -1646,6 +1649,19 @@ fn cgroup_line(cgroup: &CgroupV2Report) -> String {
     );
     if let Some(ops) = &latency.sched_ext_ops {
         let _ = write!(line, " ({ops})");
+    }
+    if let Some(queue) = &latency.workspace_queue_device {
+        let enabled = match latency.workspace_io_cost_enabled {
+            Some(true) => "enabled",
+            Some(false) => "disabled",
+            None => "unknown",
+        };
+        let _ = write!(line, " | IOCost {enabled} on queue {queue}");
+        if let Some(scheduler) = &latency.workspace_queue_scheduler {
+            let _ = write!(line, " ({scheduler})");
+        }
+    } else if cgroup.mounted {
+        line.push_str(" | IOCost unknown (workspace queue unresolved)");
     }
     line
 }

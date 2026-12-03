@@ -313,7 +313,10 @@ pub(super) struct LinuxLatencyControls {
     pub io_latency_exposed: bool,
     pub io_stat_readable: bool,
     pub workspace_block_device: Option<String>,
+    pub workspace_queue_device: Option<String>,
+    pub workspace_queue_scheduler: Option<String>,
     pub workspace_io_cost_enabled: Option<bool>,
+    pub workspace_io_cost_model: Option<String>,
     pub sched_ext_state: Option<String>,
     pub sched_ext_ops: Option<String>,
 }
@@ -327,9 +330,22 @@ fn probe_latency_controls(mount_root: &Path, controller_dir: &Path) -> LinuxLate
         let id = format!("{}:{}", libc::major(device), libc::minor(device));
         Path::new("/sys/dev/block").join(&id).exists().then_some(id)
     });
-    let workspace_io_cost_enabled = workspace_block_device.as_deref().and_then(|device| {
+    let queue = workspace_block_device
+        .as_deref()
+        .and_then(|device| resolve_block_queue(Path::new("/sys"), device));
+    let workspace_queue_device = queue.as_ref().map(|queue| queue.device.clone());
+    let workspace_queue_scheduler = queue
+        .as_ref()
+        .and_then(|queue| read_trimmed(&queue.path.join("queue/scheduler")));
+    let workspace_io_cost_enabled = workspace_queue_device.as_deref().and_then(|device| {
         let qos = read_trimmed(&mount_root.join("io.cost.qos"))?;
         io_cost_enabled(&qos, device)
+    });
+    let workspace_io_cost_model = workspace_queue_device.as_deref().and_then(|device| {
+        let model = read_trimmed(&mount_root.join("io.cost.model"))?;
+        io_cost_fields(&model, device)
+            .find_map(|field| field.strip_prefix("model="))
+            .map(str::to_owned)
     });
     let sched_ext = Path::new("/sys/kernel/sched_ext");
     LinuxLatencyControls {
@@ -337,19 +353,64 @@ fn probe_latency_controls(mount_root: &Path, controller_dir: &Path) -> LinuxLate
         io_latency_exposed: controller_dir.join("io.latency").exists(),
         io_stat_readable: std::fs::read_to_string(controller_dir.join("io.stat")).is_ok(),
         workspace_block_device,
+        workspace_queue_device,
+        workspace_queue_scheduler,
         workspace_io_cost_enabled,
+        workspace_io_cost_model,
         sched_ext_state: read_trimmed(&sched_ext.join("state")),
         sched_ext_ops: read_trimmed(&sched_ext.join("root/ops")).filter(|ops| !ops.is_empty()),
     }
 }
 
+#[cfg(target_os = "linux")]
+struct BlockQueue {
+    device: String,
+    path: std::path::PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_block_queue(sys: &Path, device: &str) -> Option<BlockQueue> {
+    let devices = sys.join("devices");
+    let mut path = sys.join("dev/block").join(device).canonicalize().ok()?;
+    let mut visited = std::collections::HashSet::new();
+    while path.starts_with(&devices) && visited.insert(path.clone()) {
+        if path.join("partition").is_file() {
+            path = path.parent()?.to_path_buf();
+            continue;
+        }
+        let mut slaves = std::fs::read_dir(path.join("slaves")).ok()?;
+        if let Some(slave) = slaves.next() {
+            if slaves.next().is_some() {
+                return None;
+            }
+            path = slave.ok()?.path().canonicalize().ok()?;
+            continue;
+        }
+        if !path.join("queue").is_dir() {
+            return None;
+        }
+        let device = read_trimmed(&path.join("dev"))?;
+        let (major, minor) = device.split_once(':')?;
+        major.parse::<u32>().ok()?;
+        minor.parse::<u32>().ok()?;
+        return Some(BlockQueue { device, path });
+    }
+    None
+}
+
 #[cfg(any(target_os = "linux", test))]
-fn io_cost_enabled(qos: &str, device: &str) -> Option<bool> {
-    let mut fields = qos
+fn io_cost_fields<'a>(table: &'a str, device: &str) -> impl Iterator<Item = &'a str> {
+    table
         .lines()
         .map(str::split_whitespace)
-        .find_map(|mut fields| (fields.next() == Some(device)).then_some(fields))?;
-    fields.find_map(|field| match field {
+        .find_map(|mut fields| (fields.next() == Some(device)).then_some(fields))
+        .into_iter()
+        .flatten()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn io_cost_enabled(qos: &str, device: &str) -> Option<bool> {
+    io_cost_fields(qos, device).find_map(|field| match field {
         "enable=0" => Some(false),
         "enable=1" => Some(true),
         _ => None,
@@ -428,6 +489,48 @@ mod tests {
         assert_eq!(io_cost_enabled(qos, "8:10"), Some(true));
         assert_eq!(io_cost_enabled(qos, "8:100"), None);
         assert_eq!(io_cost_enabled("8:1 ctrl=auto", "8:1"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn block_queue_resolution_accepts_one_leaf_and_rejects_ambiguous_or_cyclic_stacks() {
+        use std::{fs, os::unix::fs::symlink};
+
+        let temp = tempfile::tempdir().expect("sysfs fixture");
+        let sys = temp.path();
+        let disk = sys.join("devices/nvme0n1");
+        let partition = disk.join("nvme0n1p1");
+        let mapped = sys.join("devices/dm-0");
+        for directory in [
+            "dev/block",
+            "devices/nvme0n1/queue",
+            "devices/nvme0n1/slaves",
+            "devices/nvme0n1/nvme0n1p1",
+            "devices/dm-0/slaves",
+        ] {
+            fs::create_dir_all(sys.join(directory)).expect("fixture directory");
+        }
+        fs::write(partition.join("partition"), "1\n").expect("partition marker");
+        fs::write(disk.join("dev"), "259:0\n").expect("queue device ID");
+        symlink(&partition, sys.join("dev/block/259:1")).expect("partition link");
+        symlink(&mapped, sys.join("dev/block/252:0")).expect("mapper link");
+        symlink(&partition, mapped.join("slaves/nvme0n1p1")).expect("mapper underlying device");
+
+        for source in ["259:1", "252:0"] {
+            let queue = resolve_block_queue(sys, source).expect("unique block queue");
+            assert_eq!(queue.path, disk);
+            assert_eq!(queue.device, "259:0");
+            assert_eq!(
+                io_cost_enabled("259:0 enable=1 ctrl=auto", &queue.device),
+                Some(true)
+            );
+        }
+        symlink(&disk, mapped.join("slaves/second")).expect("second backing device link");
+        assert!(resolve_block_queue(sys, "252:0").is_none());
+        fs::remove_file(mapped.join("slaves/second")).expect("remove second backing device link");
+        symlink(&mapped, disk.join("slaves/dm-0")).expect("cyclic backing device link");
+        assert!(resolve_block_queue(sys, "252:0").is_none());
+        assert!(resolve_block_queue(sys, "0:1").is_none());
     }
 
     #[test]

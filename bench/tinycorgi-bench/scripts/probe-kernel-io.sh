@@ -11,40 +11,30 @@ if [[ -n "$latency_ms" && ! "$latency_ms" =~ ^[1-9][0-9]{0,3}$ ]]; then
     printf 'TINYCORGI_IO_LATENCY_MS must be between 1 and 9999\n' >&2
     exit 64
 fi
+load_writes=${TINYCORGI_IO_LOAD_WRITES:-160}
+if [[ ! "$load_writes" =~ ^[1-9][0-9]{0,3}$ ]]; then
+    printf '%s\n' 'TINYCORGI_IO_LOAD_WRITES must be between 1 and 9999' >&2
+    exit 64
+fi
 "$cli" doctor --json > host.json
 controller=$(python3 - "$latency_ms" <<'PY'
 import json, sys
 from pathlib import Path
-info = json.load(open('host.json')).get('cgroup') or {}
+info = json.loads(Path('host.json').read_text()).get('cgroup') or {}
 controls = info.get('latency_controls') or {}
 required = 'io_latency_exposed' if sys.argv[1] else 'io_weight_exposed'
-if controls.get(required) and controls.get('io_stat_readable'):
-    logical = controls.get('workspace_block_device')
-    if logical:
-        target = Path('/sys/dev/block', logical).resolve()
-        visited = set()
-        while target not in visited:
-            visited.add(target)
-            slaves = list((target / 'slaves').glob('*'))
-            if len(slaves) > 1:
-                break
-            if slaves:
-                target = slaves[0].resolve()
-            elif (target / 'partition').exists():
-                target = target.parent
-            else:
-                try:
-                    device = (target / 'dev').read_text().strip()
-                except OSError:
-                    break
-                scheduler = target / 'queue' / 'scheduler'
-                cost = Path('/sys/fs/cgroup/io.cost.qos')
-                queue_scheduler = scheduler.read_text().strip() if scheduler.is_file() else None
-                cost_row = next((line for line in cost.read_text().splitlines() if line.startswith(device + ' ')), None) if cost.is_file() else None
-                Path('device.json').write_text(json.dumps(dict(workspace_device=logical, queue_device=device,
-                                                              queue_scheduler=queue_scheduler, io_cost_qos=cost_row)))
-                print(device)
-                break
+device = controls.get('workspace_queue_device')
+if device and controls.get(required) and controls.get('io_stat_readable'):
+    cost = Path('/sys/fs/cgroup/io.cost.qos')
+    try:
+        cost_row = next((line for line in cost.read_text().splitlines() if line.startswith(device + ' ')), None)
+    except OSError:
+        cost_row = None
+    Path('device.json').write_text(json.dumps(dict(workspace_device=controls['workspace_block_device'],
+                                                  queue_device=device,
+                                                  queue_scheduler=controls['workspace_queue_scheduler'],
+                                                  io_cost_qos=cost_row)))
+    print(device)
 PY
 )
 if [[ -z "$controller" ]]; then
@@ -108,19 +98,20 @@ while not barrier.exists():
     if time.monotonic() - start > 10:
         sys.exit('peer failed to become ready')
     time.sleep(0.01)
-count, block = (160, 4096) if role == 'probe' else (160, 1024**2)
+count, block = (160, 4096) if role == 'probe' else (int(sys.argv[2]), 1024**2)
 payload = bytes(block)
 started = time.monotonic_ns()
-latencies = []
+samples = []
 with open(role + '.data', 'wb', buffering=0) as f:
     for _ in range(count):
         before = time.monotonic_ns()
         if f.write(payload) != len(payload):
             sys.exit('short write')
         os.fsync(f.fileno())
-        latencies.append(time.monotonic_ns() - before)
+        samples.append((before, time.monotonic_ns()))
 finished = time.monotonic_ns()
-print(json.dumps(dict(started_ns=started, finished_ns=finished, latencies_ns=latencies)))
+print(json.dumps(dict(started_ns=started, finished_ns=finished, block_bytes=block, samples_ns=samples,
+                      latencies_ns=[end - start for start, end in samples])))
 # Keep counters readable long enough for the parent to capture the final device row.
 time.sleep(0.4)
 PY
@@ -154,7 +145,7 @@ for pair in 1 2 3 4; do
             sampler_pid=$!
             timeout 35 systemd-run --user --scope --quiet --unit="$probe" --slice="$slice" "${probe_properties[@]}" python3 "$python_tool" probe > probe.json 2> probe.stderr &
             probe_pid=$!
-            timeout 35 systemd-run --user --scope --quiet --unit="$load" --slice="$slice" -p IOWeight=100 python3 "$python_tool" load > load.json 2> load.stderr &
+            timeout 35 systemd-run --user --scope --quiet --unit="$load" --slice="$slice" -p IOWeight=100 python3 "$python_tool" load "$load_writes" > load.json 2> load.stderr &
             load_pid=$!
             for (( attempt=0; attempt<100; attempt++ )); do
                 [[ -f ready-probe && -f ready-load ]] && break
@@ -207,11 +198,18 @@ for path in sorted(Path.cwd().glob('pair-*')):
                 if not any(entry and entry[0] == device and f'target={target}' in entry[1:] for entry in targets):
                     raise ValueError('requested latency target not verified')
         latencies = sorted(probe['latencies_ns'])
-        if len(latencies) != 160:
+        if len(latencies) != 160 or not load['latencies_ns']:
             raise ValueError('incomplete write/fsync samples')
-        data.update(eligible=True, p95_ns=latencies[math.ceil(0.95 * (len(latencies) - 1))],
-                    overlap_ns=hi - lo, makespan_ns=max(probe['finished_ns'], load['finished_ns'])
+        overlap_samples = sorted(end - start for start, end in probe['samples_ns'] if lo <= start <= end <= hi)
+        load_duration_ns = load['finished_ns'] - load['started_ns']
+        data.update(p95_ns=latencies[math.ceil(0.95 * (len(latencies) - 1))], overlap_ns=hi - lo,
+                    overlap_samples=len(overlap_samples), load_duration_ns=load_duration_ns,
+                    load_bytes=len(load['latencies_ns']) * load['block_bytes'],
+                    makespan_ns=max(probe['finished_ns'], load['finished_ns'])
                     - min(probe['started_ns'], load['started_ns']))
+        if len(overlap_samples) < 100:
+            raise ValueError('fewer than 100 foreground samples wholly inside peer overlap')
+        data.update(eligible=True, overlap_p95_ns=overlap_samples[math.ceil(0.95 * (len(overlap_samples) - 1))])
     except (OSError, ValueError, KeyError) as error:
         data['reason'] = str(error)
 pairs = []
@@ -220,6 +218,8 @@ for pair in range(1, 5):
     treatment = arms.get((pair, 'treatment'))
     if base and treatment and base['eligible'] and treatment['eligible']:
         pairs.append(dict(pair=pair, p95=treatment['p95_ns'] / base['p95_ns'],
+                          overlap_p95=treatment['overlap_p95_ns'] / base['overlap_p95_ns'],
+                          background_duration=treatment['load_duration_ns'] / base['load_duration_ns'],
                           makespan=treatment['makespan_ns'] / base['makespan_ns']))
 devices = json.loads(Path('device.json').read_text())
 report = dict(status='MEASURED' if len(pairs) == 4 else 'INCOMPLETE', **devices,
