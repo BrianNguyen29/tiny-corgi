@@ -1075,8 +1075,20 @@ async fn supervise_child(
         }
         (status, cleanup.is_ok())
     } else {
-        backend.terminate_handle(&ctx.handle, grace).await?;
-        let status = child.wait_for_exit().await;
+        // Reap the root while checking group cleanup. On macOS an unreaped root still
+        // makes the process group appear populated after every live member has exited.
+        let cleanup = backend.terminate_handle(&ctx.handle, grace);
+        tokio::pin!(cleanup);
+        let status = tokio::select! {
+            status = child.wait_for_exit() => {
+                cleanup.await?;
+                status
+            }
+            result = &mut cleanup => {
+                result?;
+                child.wait_for_exit().await
+            }
+        };
         if let Some(trace) = trace.as_mut() {
             trace.mark_workload_exited();
         }
