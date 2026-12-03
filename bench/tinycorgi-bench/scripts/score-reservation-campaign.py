@@ -3,6 +3,7 @@
 
 import argparse
 import json
+from math import ceil
 from pathlib import Path
 
 CALIBRATION_COUNT = 39
@@ -61,12 +62,25 @@ def score(lines):
     }
     if candidate is None or not eligible:
         return report
-    for label, reservation in [('actual', lambda row: row['actual_grant_mb']), ('shadow', lambda row: candidate)]:
-        delta = [reservation(row) - row['eligible_peak_mb'] for row in eligible]
-        report[label] = {
+    candidates = {
+        'calibration_max': max(peaks),
+        'rank_38_padded': max(candidate + 32, ceil(candidate * 105 / 100)),
+    }
+
+    def compare(reservations):
+        delta = [reservation - row['eligible_peak_mb']
+                 for reservation, row in zip(reservations, eligible, strict=True)]
+        return {
             'misses': sum(value < 0 for value in delta),
             'mean_positive_excess_mb': sum(max(0, value) for value in delta) / len(delta),
         }
+
+    report['actual'] = compare([row['actual_grant_mb'] for row in eligible])
+    report['shadow'] = compare([candidate] * len(eligible))
+    report['additional_shadow_candidates'] = {
+        name: {'reservation_mb': bound, **compare([bound] * len(eligible))}
+        for name, bound in candidates.items()
+    }
     report['status'] = 'MEASURED' if len(eligible) == EVALUATION_COUNT else 'INCOMPLETE'
     return report
 
