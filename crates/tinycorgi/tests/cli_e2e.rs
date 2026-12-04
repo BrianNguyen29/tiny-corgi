@@ -454,9 +454,10 @@ mod tests {
     )
     .expect("write src/lib.rs");
 
-    let cargo_status = tokio::process::Command::new(tinycorgi_bin())
+    let mut command = tokio::process::Command::new(tinycorgi_bin());
+    command
         .current_dir(&cargo_proj)
-        .args(["run", "--socket"])
+        .args(["run", "--no-autostart", "--socket"])
         .arg(sock_path)
         .args(["--", "cargo", "test"])
         .env("TINYCORGI_SLICE", test_slice(sock_path))
@@ -464,10 +465,17 @@ mod tests {
         .env_remove("RAYON_NUM_THREADS")
         .env_remove("GOMAXPROCS")
         .env_remove("NODE_OPTIONS")
-        .status()
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(90), command.output())
         .await
+        .expect("managed Cargo fixture exceeded its 90-second test deadline")
         .expect("execute tinycorgi run cargo test");
-    assert_eq!(cargo_status.code(), Some(0));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[cfg(unix)]

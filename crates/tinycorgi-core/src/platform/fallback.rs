@@ -35,23 +35,9 @@ impl FallbackBackend {
     ) -> Result<ContainedChild, PlatformError> {
         spawn_process_group_async(build_std_command(&cmd)).await
     }
-
-    #[cfg(target_os = "macos")]
-    pub(super) async fn spawn_darwin_process_group(
-        &self,
-        cmd: PreparedCommand,
-        utility: bool,
-    ) -> Result<ContainedChild, PlatformError> {
-        if !utility {
-            return self.spawn_process_group(cmd).await;
-        }
-        let mut command = super::macos::utility_command(&cmd.program);
-        apply_invocation(&mut command, &cmd);
-        spawn_process_group_async(command).await
-    }
 }
 
-async fn spawn_process_group_async(
+pub(super) async fn spawn_process_group_async(
     command: std::process::Command,
 ) -> Result<ContainedChild, PlatformError> {
     tokio::task::spawn_blocking(move || spawn_process_group_sync(command))

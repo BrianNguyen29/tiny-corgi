@@ -24,7 +24,13 @@ jobs:
         run: cargo test --locked --package tinycorgi-core macos_ -- --nocapture --test-threads=1
       - name: Kill a client before the attachment acknowledgement
         run: cargo test --locked --package tinycorgi --test macos_launch_gate -- --nocapture
-      - name: Check actual daemon admission and run
-        run: cargo test --locked --package tinycorgi --test cli_e2e e2e_run_cargo_pytest_vitest_under_daemon -- --exact --nocapture
       - name: Check Codex and Cursor shell hooks with real shims
         run: cargo test --locked --package tinycorgi --test s3_hooks -- --test-threads=1
+      - name: Exercise a managed shim through the daemon
+        run: cargo test --locked --package tinycorgi --test cli_e2e shim_manages_cargo_and_preserves_explicit_workers -- --exact --nocapture
+      - name: Check the durable failure for an absent executable
+        run: cargo test --locked --package tinycorgi --test cli_e2e failed_contained_launch_is_explainable_after_owner_exits -- --exact --nocapture
+      - name: Check actual Cargo, pytest and Vitest invocations through the daemon
+        env:
+          RUST_LOG: tinycorgi=debug
+        run: cargo test --locked --package tinycorgi --test cli_e2e e2e_run_cargo_pytest_vitest_under_daemon -- --exact --nocapture

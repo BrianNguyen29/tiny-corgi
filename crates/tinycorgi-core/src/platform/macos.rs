@@ -14,6 +14,7 @@ use tokio::net::UnixStream;
 
 use super::fallback::{
     FallbackBackend, apply_invocation, process_group_child, sample_sysinfo_pressure,
+    spawn_process_group_async,
 };
 use super::{ContainedChild, ContainmentSpec, PlatformBackend, PlatformError, PreparedCommand};
 use crate::scheduler::HostPressureSample;
@@ -67,8 +68,7 @@ impl PlatformBackend for MacOsBackend {
         cmd: PreparedCommand,
         spec: ContainmentSpec,
     ) -> Result<ContainedChild, PlatformError> {
-        let utility = requires_utility(spec.cpu_weight) && taskpolicy_available();
-        self.fallback.spawn_darwin_process_group(cmd, utility).await
+        spawn_process_group_async(darwin_command(&cmd, spec.cpu_weight)?).await
     }
 
     async fn terminate_handle(
@@ -94,7 +94,24 @@ fn taskpolicy_available() -> bool {
     unsafe { libc::access(c"/usr/bin/taskpolicy".as_ptr(), libc::X_OK) == 0 }
 }
 
-pub(super) fn utility_command(program: &std::path::Path) -> Command {
+fn darwin_command(cmd: &PreparedCommand, cpu_weight: u32) -> Result<Command, PlatformError> {
+    let mut command = if requires_utility(cpu_weight) && taskpolicy_available() {
+        // taskpolicy can exec successfully and only then report that the requested
+        // runner was missing. Catch missing explicit paths before attaching the lease.
+        if cmd.program.is_absolute() || cmd.program.components().count() > 1 {
+            std::fs::metadata(cmd.cwd.join(&cmd.program)).map_err(|err| {
+                PlatformError::SpawnFailed(format!("{}: {err}", cmd.program.display()))
+            })?;
+        }
+        utility_command(&cmd.program)
+    } else {
+        Command::new(&cmd.program)
+    };
+    apply_invocation(&mut command, cmd);
+    Ok(command)
+}
+
+fn utility_command(program: &std::path::Path) -> Command {
     // taskpolicy replaces itself through POSIX_SPAWN_SETEXEC, retaining the group and stdio.
     let mut command = Command::new(TASKPOLICY);
     command.args(["-c", "utility", "--"]).arg(program);
@@ -116,12 +133,7 @@ where
     F: FnOnce(ContainmentHandle) -> Fut,
     Fut: Future<Output = Result<(), PlatformError>>,
 {
-    let mut command = if requires_utility(spec.cpu_weight) && taskpolicy_available() {
-        utility_command(&cmd.program)
-    } else {
-        Command::new(&cmd.program)
-    };
-    apply_invocation(&mut command, &cmd);
+    let mut command = darwin_command(&cmd, spec.cpu_weight)?;
     command.process_group(0);
 
     let spawn_error = |err: io::Error| PlatformError::SpawnFailed(err.to_string());
