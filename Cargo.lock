@@ -999,6 +999,7 @@ dependencies = [
  "tinycorgi-core",
  "tinycorgi-protocol",
  "tokio",
+ "toml",
  "tracing",
  "tracing-subscriber",
  "windows-sys",
