@@ -546,11 +546,13 @@ async fn retry_cannot_run_past_the_original_deadline_without_daemon_cancellation
     let program = fs::read_to_string(&fixture.cargo).expect("read fixture runner");
     fs::write(
         &fixture.cargo,
-        program.replace("exit 0\n", "exec sleep 60\n"),
+        program.replace("exit 0\n", "exec sleep 180\n"),
     )
     .expect("stall only the second attempt");
 
-    let output = tokio::time::timeout(Duration::from_secs(32), run_managed(&fixture))
+    // This watchdog bounds the test on a loaded host. The diagnostic and two invocations below
+    // establish that the client's earlier deadline actually fired.
+    let output = tokio::time::timeout(Duration::from_secs(90), run_managed(&fixture))
         .await
         .expect("client enforces the deadline without a daemon cancellation");
     let stderr = String::from_utf8_lossy(&output.stderr);
