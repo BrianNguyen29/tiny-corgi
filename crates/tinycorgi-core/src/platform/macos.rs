@@ -19,7 +19,7 @@ use super::fallback::{
 use super::{ContainedChild, ContainmentSpec, PlatformBackend, PlatformError, PreparedCommand};
 use crate::scheduler::HostPressureSample;
 
-const TASKPOLICY: &str = "/usr/bin/taskpolicy";
+const TASKPOLICY: &str = "/usr/sbin/taskpolicy";
 // Darwin <sys/proc_info.h>. libc exposes proc_listpids but does not export this selector.
 const PROC_PGRP_ONLY: u32 = 2;
 
@@ -91,7 +91,7 @@ const fn requires_utility(cpu_weight: u32) -> bool {
 
 fn taskpolicy_available() -> bool {
     // SAFETY: The pointer names a static NUL-terminated system path.
-    unsafe { libc::access(c"/usr/bin/taskpolicy".as_ptr(), libc::X_OK) == 0 }
+    unsafe { libc::access(c"/usr/sbin/taskpolicy".as_ptr(), libc::X_OK) == 0 }
 }
 
 fn darwin_command(cmd: &PreparedCommand, cpu_weight: u32) -> Result<Command, PlatformError> {
@@ -442,6 +442,10 @@ mod tests {
 
     #[tokio::test]
     async fn macos_qos_utility_applied() {
+        assert!(
+            taskpolicy_available(),
+            "expected system taskpolicy at {TASKPOLICY}"
+        );
         let backend = MacOsBackend::default();
         let mut child = spawn_fixture(&backend, "while :; do :; done").await;
         let pid = child
