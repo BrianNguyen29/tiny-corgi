@@ -1,11 +1,12 @@
 //! Darwin process groups, utility `QoS` clamping and memory pressure sampling.
 
+use std::collections::HashMap;
 use std::io;
 use std::mem::{MaybeUninit, size_of};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -22,6 +23,7 @@ use crate::scheduler::HostPressureSample;
 const TASKPOLICY: &str = "/usr/sbin/taskpolicy";
 // Darwin <sys/proc_info.h>. libc exposes proc_listpids but does not export this selector.
 const PROC_PGRP_ONLY: u32 = 2;
+const PROC_UID_ONLY: u32 = 4;
 
 unsafe extern "C" {
     fn mach_port_deallocate(
@@ -310,9 +312,13 @@ fn available_memory_mb() -> Result<u64, PlatformError> {
 }
 
 fn group_pids(pgid: u32) -> io::Result<Vec<libc::pid_t>> {
+    process_pids(PROC_PGRP_ONLY, pgid)
+}
+
+fn process_pids(selector: u32, value: u32) -> io::Result<Vec<libc::pid_t>> {
     const PID_BYTES: usize = size_of::<libc::pid_t>();
     // SAFETY: A null buffer and zero size ask libproc for the required buffer size.
-    let bytes = unsafe { libc::proc_listpids(PROC_PGRP_ONLY, pgid, std::ptr::null_mut(), 0) };
+    let bytes = unsafe { libc::proc_listpids(selector, value, std::ptr::null_mut(), 0) };
     if bytes <= 0 {
         return Err(io::Error::last_os_error());
     }
@@ -324,7 +330,7 @@ fn group_pids(pgid: u32) -> io::Result<Vec<libc::pid_t>> {
         // The initialized array is writable for `buffer_bytes` bytes.
         let bytes = unsafe {
             *libc::__error() = 0;
-            libc::proc_listpids(PROC_PGRP_ONLY, pgid, pids.as_mut_ptr().cast(), buffer_bytes)
+            libc::proc_listpids(selector, value, pids.as_mut_ptr().cast(), buffer_bytes)
         };
         if bytes == 0 {
             let error = io::Error::last_os_error();
@@ -344,9 +350,7 @@ fn group_pids(pgid: u32) -> io::Result<Vec<libc::pid_t>> {
         }
         capacity *= 2;
     }
-    Err(io::Error::other(
-        "Darwin process group enumeration was truncated",
-    ))
+    Err(io::Error::other("Darwin process enumeration was truncated"))
 }
 
 fn process_info(pid: libc::pid_t) -> io::Result<libc::proc_bsdinfo> {
@@ -371,7 +375,10 @@ fn process_info(pid: libc::pid_t) -> io::Result<libc::proc_bsdinfo> {
 }
 
 pub(super) fn process_start_time(pid: u32) -> Option<u64> {
-    let info = process_info(i32::try_from(pid).ok()?).ok()?;
+    process_start(&process_info(i32::try_from(pid).ok()?).ok()?)
+}
+
+fn process_start(info: &libc::proc_bsdinfo) -> Option<u64> {
     info.pbi_start_tvsec
         .checked_mul(1_000_000)?
         .checked_add(info.pbi_start_tvusec)
@@ -392,6 +399,170 @@ pub(super) fn group_has_live_members(pgid: i32) -> Result<bool, PlatformError> {
         }
     }
     Ok(false)
+}
+
+/// Best-effort Darwin ancestry observed while this lease is active.
+///
+/// The process group remains the primary containment. Live identities in this cache can
+/// still be found after reparenting. The cache is local to the monitoring process.
+#[derive(Debug)]
+pub struct DarwinProcessTree {
+    pgid: u32,
+    root_started: u64,
+    observed: Mutex<HashMap<libc::pid_t, u64>>,
+}
+
+impl DarwinProcessTree {
+    pub(super) fn new(handle: &ContainmentHandle) -> Option<Self> {
+        let ContainmentHandle::ProcessGroup {
+            pgid,
+            root_pid,
+            start_time_ticks,
+        } = *handle
+        else {
+            return None;
+        };
+        (pgid == root_pid && pgid > 1 && start_time_ticks != 0 && i32::try_from(pgid).is_ok()).then(
+            || Self {
+                pgid,
+                root_started: start_time_ticks,
+                observed: Mutex::new(HashMap::new()),
+            },
+        )
+    }
+
+    /// Starts a daemon-side watcher whose lifetime is tied to the returned handle.
+    #[must_use]
+    pub fn track(handle: &ContainmentHandle) -> Option<Arc<Self>> {
+        let tree = Arc::new(Self::new(handle)?);
+        let monitor = Arc::downgrade(&tree);
+        tokio::spawn(async move {
+            while let Some(tree) = monitor.upgrade() {
+                if tokio::task::spawn_blocking(move || {
+                    let _ = tree.refresh();
+                })
+                .await
+                .is_err()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        });
+        Some(tree)
+    }
+
+    /// Terminates the group and the descendants still identifiable to this watcher.
+    pub async fn terminate(self: &Arc<Self>, grace: Duration) -> Result<(), PlatformError> {
+        let handle = ContainmentHandle::ProcessGroup {
+            pgid: self.pgid,
+            root_pid: self.pgid,
+            start_time_ticks: self.root_started,
+        };
+        super::fallback::terminate_tracked_group(&handle, grace, self).await
+    }
+
+    fn refresh(&self) -> Result<HashMap<libc::pid_t, u64>, PlatformError> {
+        let mut observed = self.observed.lock().map_err(inspect_error)?;
+        // SAFETY: geteuid only reads the current credential.
+        let uid = unsafe { libc::geteuid() };
+        let mut children = HashMap::<u32, Vec<(libc::pid_t, u64)>>::new();
+        let mut pending = Vec::new();
+        let current_root = process_start_time(self.pgid);
+        let group_matches = current_root.is_none_or(|start| start == self.root_started);
+        for pid in process_pids(PROC_UID_ONLY, uid).map_err(inspect_error)? {
+            let Ok(info) = process_info(pid) else {
+                continue;
+            };
+            let Some(start) = process_start(&info) else {
+                continue;
+            };
+            if info.pbi_uid != uid || info.pbi_status == libc::SZOMB || start < self.root_started {
+                continue;
+            }
+            if observed.get(&pid) == Some(&start) || (group_matches && info.pbi_pgid == self.pgid) {
+                pending.push((pid, start));
+            }
+            children
+                .entry(info.pbi_ppid)
+                .or_default()
+                .push((pid, start));
+        }
+        observed.retain(|pid, start| !matches!(identity_info(*pid, *start), Ok(None)));
+        let mut live = HashMap::new();
+        while let Some((pid, start)) = pending.pop() {
+            if live.insert(pid, start).is_some() {
+                continue;
+            }
+            observed.insert(pid, start);
+            if let Some(descendants) = children.remove(&pid.unsigned_abs()) {
+                pending.extend(
+                    descendants
+                        .into_iter()
+                        .filter(|(_, child_start)| *child_start >= start),
+                );
+            }
+        }
+        Ok(live)
+    }
+
+    pub(super) fn footprint_bytes(&self) -> Option<u64> {
+        let mut footprints = self.refresh().ok()?.into_iter().filter_map(|(pid, start)| {
+            identity_info(pid, start).ok()??;
+            process_footprint_bytes(pid)
+        });
+        let first = footprints.next()?;
+        Some(footprints.fold(first, u64::saturating_add))
+    }
+
+    pub(super) fn signal_escaped(
+        &self,
+        signal: nix::sys::signal::Signal,
+    ) -> Result<(), PlatformError> {
+        let observed = self.observed.lock().map_err(inspect_error)?;
+        for (&pid, &start) in observed.iter() {
+            if identity_info(pid, start)?.is_some_and(|info| info.pbi_pgid != self.pgid) {
+                match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal) {
+                    Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
+                    Err(error) => return Err(inspect_error(error)),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn refresh_before_signal(&self) {
+        // A failed scan must not discard previously verified identities.
+        let _ = self.refresh();
+    }
+
+    pub(super) fn has_live_members(&self) -> Result<bool, PlatformError> {
+        let observed = self.observed.lock().map_err(inspect_error)?;
+        for (&pid, &start) in observed.iter() {
+            if identity_info(pid, start)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn inspect_error(error: impl std::fmt::Display) -> PlatformError {
+    PlatformError::TerminateFailed(format!("inspect Darwin workload descendants: {error}"))
+}
+
+fn identity_info(
+    pid: libc::pid_t,
+    started: u64,
+) -> Result<Option<libc::proc_bsdinfo>, PlatformError> {
+    match process_info(pid) {
+        Ok(info) if process_start(&info) == Some(started) && info.pbi_status != libc::SZOMB => {
+            Ok(Some(info))
+        }
+        Ok(_) => Ok(None),
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(None),
+        Err(error) => Err(inspect_error(error)),
+    }
 }
 
 pub(super) fn group_footprint_bytes(pgid: u32) -> Option<u64> {

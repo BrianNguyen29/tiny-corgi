@@ -116,29 +116,66 @@ fn ancestor_session(
 fn agent_ancestor() -> Option<SessionId> {
     let mut sys = System::new().ok()?;
     ancestor_session(Pid::from_u32(std::process::id()), |pid| {
+        let started = process_start_time(pid.as_u32())?;
         sys.refresh_processes_specifics(
             ProcessesToUpdate::Some(&[pid]),
             true,
             ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
         );
         let process = sys.process(pid)?;
-        let agent = process
-            .exe()
-            .and_then(Path::file_stem)
-            .and_then(std::ffi::OsStr::to_str)
-            .and_then(|name| {
-                AGENTS
-                    .iter()
-                    .copied()
-                    .find(|agent| name.eq_ignore_ascii_case(agent))
-            });
-        let started = process_start_time(pid.as_u32())?;
+        let executable = process.exe().and_then(executable_stem);
+        let mut agent = executable.and_then(known_agent);
+        if agent.is_none() && executable.is_some_and(|name| name.eq_ignore_ascii_case("node")) {
+            sys.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&[pid]),
+                true,
+                ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+            );
+            agent = cursor_node_launcher(sys.process(pid)?.cmd());
+        }
+        let process = sys.process(pid)?;
+        if process_start_time(pid.as_u32()) != Some(started) {
+            return None;
+        }
         Some(ProcessIdentity {
             parent: process.parent(),
             agent,
             started,
         })
     })
+}
+
+fn executable_stem(path: &Path) -> Option<&str> {
+    path.file_stem()?.to_str()
+}
+
+fn known_agent(name: &str) -> Option<&'static str> {
+    AGENTS
+        .iter()
+        .copied()
+        .find(|agent| name.eq_ignore_ascii_case(agent))
+}
+
+fn cursor_node_launcher(args: &[std::ffi::OsString]) -> Option<&'static str> {
+    let launcher = Path::new(args.first()?);
+    match executable_stem(launcher)? {
+        name if name.eq_ignore_ascii_case("cursor-agent") => Some("cursor-agent"),
+        "agent" if launcher.is_absolute() => {
+            // The official package can expose the same launcher under the generic name `agent`.
+            let directory = std::fs::canonicalize(launcher).ok()?;
+            let directory = directory.parent()?;
+            let entrypoint = directory.join("index.js");
+            let script = args
+                .iter()
+                .skip(1)
+                .find(|arg| !arg.to_string_lossy().starts_with('-'))?;
+            (std::fs::canonicalize(script).ok()? == entrypoint
+                && directory.join("node").is_file()
+                && directory.join("cursorsandbox").is_file())
+            .then_some("cursor-agent")
+        }
+        _ => None,
+    }
 }
 
 fn terminal_identity() -> String {
@@ -213,6 +250,62 @@ mod tests {
         );
         assert_eq!(walk(91, 0), None);
         assert_eq!(walk(99, 10), None);
+    }
+
+    #[test]
+    fn cursor_node_launcher_accepts_cursor_alias_and_requires_provenance_for_agent() {
+        use std::ffi::OsString;
+
+        assert_eq!(
+            cursor_node_launcher(&[OsString::from("/bin/cursor-agent")]),
+            Some("cursor-agent")
+        );
+        assert_eq!(cursor_node_launcher(&[OsString::from("agent")]), None);
+        let package = tempfile::tempdir().expect("package directory");
+        for file in ["agent", "index.js", "node", "cursorsandbox"] {
+            std::fs::write(package.path().join(file), "").expect("package fixture");
+        }
+        let args = [
+            package.path().join("agent"),
+            package.path().join("index.js"),
+        ]
+        .map(std::path::PathBuf::into_os_string);
+        assert_eq!(cursor_node_launcher(&args), Some("cursor-agent"));
+        std::fs::remove_file(package.path().join("cursorsandbox")).expect("remove package marker");
+        assert_eq!(cursor_node_launcher(&args), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cursor_session_resolves_through_a_renamed_runtime_process() {
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+
+        const CHILD_PID: &str = "TINYCORGI_TEST_CURSOR_PARENT_PID";
+        if let Ok(pid) = std::env::var(CHILD_PID) {
+            let session = agent_ancestor().expect("find the renamed runtime ancestor");
+            assert!(
+                session
+                    .as_str()
+                    .starts_with(&format!("cursor-agent-pid-{pid}-"))
+            );
+            return;
+        }
+        let temp = tempfile::tempdir().expect("runtime fixture directory");
+        let runtime = temp.path().join("node");
+        std::fs::copy("/bin/sh", &runtime).expect("copy shell to stand in for Node");
+        let output = Command::new(runtime)
+            .arg0("cursor-agent")
+            .args(["-c", "TINYCORGI_TEST_CURSOR_PARENT_PID=$$ \"$1\" --exact session::tests::cursor_session_resolves_through_a_renamed_runtime_process; exit $?", "cursor-agent"])
+            .arg(std::env::current_exe().expect("test executable"))
+            .output()
+            .expect("start renamed runtime");
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]

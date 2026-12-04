@@ -80,14 +80,26 @@ pub(super) fn process_group_child(
         start_time_ticks,
     };
 
-    let tracker = SysinfoTracker::spawn(root_pid);
+    #[cfg(target_os = "macos")]
+    let darwin_tree = super::macos::DarwinProcessTree::new(&handle).map(Arc::new);
+    let tracker = SysinfoTracker::spawn(
+        root_pid,
+        #[cfg(target_os = "macos")]
+        darwin_tree.clone(),
+    );
     let stats_reader: Arc<dyn StatsReader> = Arc::clone(&tracker) as Arc<dyn StatsReader>;
-    ContainedChild::new(
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut child = ContainedChild::new(
         child,
         handle,
         Box::new(SharedSysinfoTracker(tracker)),
         stats_reader,
-    )
+    );
+    #[cfg(target_os = "macos")]
+    {
+        child.darwin_tree = darwin_tree;
+    }
+    child
 }
 
 #[async_trait]
@@ -236,8 +248,20 @@ pub(crate) async fn terminate_process_group_handle(
 ) -> Result<(), PlatformError> {
     #[cfg(unix)]
     {
-        if let Some(pgid) = signal_process_group(handle, grace).await? {
-            confirm_process_group_empty(pgid).await?;
+        if let Some(pgid) = signal_process_group(
+            handle,
+            grace,
+            #[cfg(target_os = "macos")]
+            None,
+        )
+        .await?
+        {
+            confirm_process_group_empty(
+                pgid,
+                #[cfg(target_os = "macos")]
+                None,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -251,10 +275,23 @@ pub(crate) async fn terminate_process_group_handle(
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(super) async fn terminate_tracked_group(
+    handle: &ContainmentHandle,
+    grace: Duration,
+    tree: &Arc<super::macos::DarwinProcessTree>,
+) -> Result<(), PlatformError> {
+    if let Some(pgid) = signal_process_group(handle, grace, Some(tree)).await? {
+        confirm_process_group_empty(pgid, Some(tree)).await?;
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 async fn signal_process_group(
     handle: &ContainmentHandle,
     grace: Duration,
+    #[cfg(target_os = "macos")] tree: Option<&Arc<super::macos::DarwinProcessTree>>,
 ) -> Result<Option<nix::unistd::Pid>, PlatformError> {
     use nix::errno::Errno;
     use nix::sys::signal::{Signal, killpg};
@@ -286,7 +323,7 @@ async fn signal_process_group(
     let pgid_i32 = i32::try_from(pgid)
         .map_err(|_| PlatformError::TerminateFailed(format!("pgid {pgid} overflows i32")))?;
     let nix_pgid = NixPid::from_raw(pgid_i32);
-    let signal_group = |signal| {
+    let signal_group = move |signal| {
         let current = read_process_start_time(root_pid);
         if expected_start_time != 0 && current != 0 && current != expected_start_time {
             return Err(PlatformError::HandleMismatch {
@@ -306,19 +343,50 @@ async fn signal_process_group(
         }
     };
 
+    let signal_all = |signal| async move {
+        #[cfg(target_os = "macos")]
+        if let Some(tree) = tree {
+            let tree = Arc::clone(tree);
+            return tokio::task::spawn_blocking(move || {
+                tree.refresh_before_signal();
+                signal_group(signal)?;
+                tree.signal_escaped(signal)
+            })
+            .await
+            .map_err(|err| PlatformError::TerminateFailed(err.to_string()))?;
+        }
+        signal_group(signal)
+    };
     if !grace.is_zero() {
-        signal_group(Signal::SIGTERM)?;
-        if wait_for_empty_process_group(nix_pgid, grace).await? {
+        signal_all(Signal::SIGTERM).await?;
+        if wait_for_empty_process_group(
+            nix_pgid,
+            grace,
+            #[cfg(target_os = "macos")]
+            tree,
+        )
+        .await?
+        {
             return Ok(None);
         }
     }
-    signal_group(Signal::SIGKILL)?;
+    signal_all(Signal::SIGKILL).await?;
     Ok(Some(nix_pgid))
 }
 
 #[cfg(unix)]
-async fn confirm_process_group_empty(pgid: nix::unistd::Pid) -> Result<(), PlatformError> {
-    if wait_for_empty_process_group(pgid, Duration::from_secs(2)).await? {
+async fn confirm_process_group_empty(
+    pgid: nix::unistd::Pid,
+    #[cfg(target_os = "macos")] tree: Option<&Arc<super::macos::DarwinProcessTree>>,
+) -> Result<(), PlatformError> {
+    if wait_for_empty_process_group(
+        pgid,
+        Duration::from_secs(2),
+        #[cfg(target_os = "macos")]
+        tree,
+    )
+    .await?
+    {
         Ok(())
     } else {
         Err(PlatformError::TerminateFailed(format!(
@@ -334,10 +402,13 @@ pub(super) async fn terminate_process_group_child(
 ) -> Result<std::process::ExitStatus, PlatformError> {
     // Keep the root PID reserved through the final signal. The subsequent probe only
     // observes the group, so the root can be reaped without risking a signal to a reused PGID.
-    let remaining = signal_process_group(child.handle(), grace).await?;
+    let tree = child.darwin_tree.clone();
+    let remaining = signal_process_group(child.handle(), grace, tree.as_ref()).await?;
     if let Some(pgid) = remaining {
-        let (status, ()) =
-            tokio::try_join!(child.wait_for_exit(), confirm_process_group_empty(pgid))?;
+        let (status, ()) = tokio::try_join!(
+            child.wait_for_exit(),
+            confirm_process_group_empty(pgid, tree.as_ref()),
+        )?;
         Ok(status)
     } else {
         child.wait_for_exit().await
@@ -348,33 +419,45 @@ pub(super) async fn terminate_process_group_child(
 async fn wait_for_empty_process_group(
     pgid: nix::unistd::Pid,
     wait: Duration,
+    #[cfg(target_os = "macos")] tree: Option<&Arc<super::macos::DarwinProcessTree>>,
 ) -> Result<bool, PlatformError> {
     let deadline = tokio::time::Instant::now() + wait;
     loop {
-        use nix::{errno::Errno, sys::signal::killpg};
-        match killpg(pgid, None) {
-            Err(Errno::ESRCH) => return Ok(true),
-            Ok(()) | Err(Errno::EPERM) => {}
-            Err(err) => {
-                return Err(PlatformError::TerminateFailed(format!(
-                    "failed to check process group {pgid}: {err}"
-                )));
+        #[cfg(not(target_os = "macos"))]
+        {
+            use nix::{errno::Errno, sys::signal::killpg};
+            match killpg(pgid, None) {
+                Err(Errno::ESRCH) => return Ok(true),
+                Ok(()) | Err(Errno::EPERM) => {}
+                Err(err) => {
+                    return Err(PlatformError::TerminateFailed(format!(
+                        "failed to check process group {pgid}: {err}"
+                    )));
+                }
+            }
+            // Linux still reports a group containing only unreaped zombies as present.
+            #[cfg(target_os = "linux")]
+            if !tokio::task::spawn_blocking(move || linux_group_has_live_members(pgid.as_raw()))
+                .await
+                .map_err(|err| PlatformError::TerminateFailed(err.to_string()))??
+            {
+                return Ok(true);
             }
         }
-        // Linux still reports a group containing only unreaped zombies as present.
-        #[cfg(target_os = "linux")]
-        if !tokio::task::spawn_blocking(move || linux_group_has_live_members(pgid.as_raw()))
-            .await
-            .map_err(|err| PlatformError::TerminateFailed(err.to_string()))??
-        {
-            return Ok(true);
-        }
         #[cfg(target_os = "macos")]
-        if !tokio::task::spawn_blocking(move || super::macos::group_has_live_members(pgid.as_raw()))
-            .await
-            .map_err(|err| PlatformError::TerminateFailed(err.to_string()))??
         {
-            return Ok(true);
+            let tree = tree.cloned();
+            let live = tokio::task::spawn_blocking(move || {
+                if super::macos::group_has_live_members(pgid.as_raw())? {
+                    return Ok(true);
+                }
+                tree.map_or(Ok(false), |tree| tree.has_live_members())
+            })
+            .await
+            .map_err(|err| PlatformError::TerminateFailed(err.to_string()))??;
+            if !live {
+                return Ok(true);
+            }
         }
         if tokio::time::Instant::now() >= deadline {
             return Ok(false);
@@ -420,7 +503,10 @@ struct SysinfoTracker {
 }
 
 impl SysinfoTracker {
-    fn spawn(root_pid: u32) -> Arc<Self> {
+    fn spawn(
+        root_pid: u32,
+        #[cfg(target_os = "macos")] tree: Option<Arc<super::macos::DarwinProcessTree>>,
+    ) -> Arc<Self> {
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
         let tracker = Arc::new(Self {
             stats: Mutex::new(ContainmentStats::default()),
@@ -436,7 +522,10 @@ impl SysinfoTracker {
             };
             loop {
                 #[cfg(target_os = "macos")]
-                let bytes = super::macos::group_footprint_bytes(root_pid);
+                let bytes = tree
+                    .as_ref()
+                    .and_then(|tree| tree.footprint_bytes())
+                    .or_else(|| super::macos::group_footprint_bytes(root_pid));
                 #[cfg(not(target_os = "macos"))]
                 let bytes = Some(sample_process_memory(&mut sys, root_pid));
                 if let Some(bytes) = bytes
@@ -446,9 +535,6 @@ impl SysinfoTracker {
                     guard.current_mb = mb;
                     guard.peak_mb = Some(guard.peak_mb.unwrap_or(0).max(mb));
                 }
-                #[cfg(target_os = "macos")]
-                let interval = Duration::from_secs(1);
-                #[cfg(not(target_os = "macos"))]
                 let interval = Duration::from_millis(250);
                 if !matches!(
                     stop_rx.recv_timeout(interval),

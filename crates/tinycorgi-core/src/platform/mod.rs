@@ -6,7 +6,7 @@ pub mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub use macos::spawn_after_attachment;
+pub use macos::{DarwinProcessTree, spawn_after_attachment};
 #[cfg(target_os = "windows")]
 pub mod windows;
 
@@ -188,6 +188,8 @@ pub struct ContainedChild {
     handle: ContainmentHandle,
     tracker: Box<dyn StatsTracker>,
     stats_reader: Arc<dyn StatsReader>,
+    #[cfg(target_os = "macos")]
+    darwin_tree: Option<Arc<DarwinProcessTree>>,
 }
 
 impl ContainedChild {
@@ -204,6 +206,8 @@ impl ContainedChild {
             handle,
             tracker,
             stats_reader,
+            #[cfg(target_os = "macos")]
+            darwin_tree: None,
         }
     }
 

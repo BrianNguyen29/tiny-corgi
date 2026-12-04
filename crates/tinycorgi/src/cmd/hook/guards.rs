@@ -190,7 +190,8 @@ pub(super) fn bypass_reason(path: &str, runner: &str) -> String {
     format!(
         "`{path}` bypasses the tinycorgi PATH shim, so this workload would run outside the host \
          memory budget. Rerun it as `{runner} ...` with ~/.tinycorgi/shims on PATH, or as \
-         `tinycorgi run -- {runner} ...`."
+         `tinycorgi run -- {runner} ...`. If the shell sandbox blocks daemon IPC, use the \
+         `tinycorgi_run` MCP tool if configured."
     )
 }
 
@@ -280,7 +281,8 @@ fn unmanaged_reason(notice: &UnmanagedRunner) -> String {
     format!(
         "`{runner}` resolves to `{path}` on this host's PATH, which is not the tinycorgi shim, so \
          this workload would run outside the host memory budget. Put ~/.tinycorgi/shims ahead of \
-         that directory on PATH, or run `tinycorgi run -- {runner} ...`."
+         that directory on PATH, or run `tinycorgi run -- {runner} ...`. If the shell sandbox \
+         blocks daemon IPC, use the `tinycorgi_run` MCP tool if configured."
     )
 }
 
@@ -429,7 +431,7 @@ pub(super) async fn cursor_before_shell() -> anyhow::Result<i32> {
 async fn wake_daemon() -> bool {
     let socket = resolve_socket_path(None);
     let allow_autostart = std::env::var_os("TINYCORGI_DISABLE_AUTOSTART").is_none_or(|v| v != "1");
-    let Ok(Some(mut stream)) = tokio::time::timeout(
+    let Ok(Ok(mut stream)) = tokio::time::timeout(
         WAKE_TIMEOUT,
         connect_or_autostart(&socket, allow_autostart, None),
     )

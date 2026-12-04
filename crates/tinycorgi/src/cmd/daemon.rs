@@ -605,8 +605,20 @@ struct ActiveMeta {
     retried: bool,
     memory_max_mb: Option<u64>,
     handle: Option<ContainmentHandle>,
+    #[cfg(target_os = "macos")]
+    darwin_tree: Option<Arc<tinycorgi_core::platform::DarwinProcessTree>>,
     cancel_reason: Option<String>,
     shadow_grant: Option<ShadowGrant>,
+}
+
+impl ActiveMeta {
+    fn attach_handle(&mut self, handle: ContainmentHandle) {
+        #[cfg(target_os = "macos")]
+        if self.darwin_tree.is_none() {
+            self.darwin_tree = tinycorgi_core::platform::DarwinProcessTree::track(&handle);
+        }
+        self.handle = Some(handle);
+    }
 }
 
 struct DaemonTelemetry {
@@ -823,6 +835,8 @@ impl DaemonActor {
                                     retried: meta.retried,
                                     memory_max_mb,
                                     handle: None,
+                                    #[cfg(target_os = "macos")]
+                                    darwin_tree: None,
                                     cancel_reason: None,
                                     shadow_grant,
                                 },
@@ -1047,6 +1061,11 @@ impl DaemonActor {
             let backend = Arc::clone(&self.backend);
             let target = lease_id.clone();
             let had_handle = handle.is_some();
+            #[cfg(target_os = "macos")]
+            let darwin_tree = self
+                .active
+                .get(lease_id)
+                .and_then(|meta| meta.darwin_tree.clone());
             let task = self.cleanup_tasks.spawn(async move {
                 if handle.is_none() {
                     // The client can die after the local spawn but before sending Attached.
@@ -1060,6 +1079,10 @@ impl DaemonActor {
                             });
                 }
                 if let Some(handle) = handle {
+                    #[cfg(target_os = "macos")]
+                    if let Some(tree) = darwin_tree {
+                        return tree.terminate(grace).await;
+                    }
                     backend.terminate_handle(&handle, grace).await?;
                 }
                 Ok(())
@@ -1189,11 +1212,13 @@ impl DaemonActor {
                             explicit_workers: None,
                             retried: announced.retried,
                             memory_max_mb: None,
-                            handle: Some(announced.handle.clone()),
+                            handle: None,
+                            #[cfg(target_os = "macos")]
+                            darwin_tree: None,
                             cancel_reason: None,
                             shadow_grant: None,
                         });
-                    meta.handle = Some(announced.handle.clone());
+                    meta.attach_handle(announced.handle.clone());
                     meta.retried |= announced.retried;
                 }
                 Err(err) => {
@@ -1659,7 +1684,7 @@ fn dispatch_actor_command(actor: &mut DaemonActor, cmd: ActorCommand) {
             if let Some(meta) = actor.active.get_mut(&lease_id)
                 && meta.handle.is_none()
             {
-                meta.handle = Some(handle);
+                meta.attach_handle(handle);
                 actor.state.mark_running(&lease_id, now);
                 actor.start_due_cleanups(now);
             }

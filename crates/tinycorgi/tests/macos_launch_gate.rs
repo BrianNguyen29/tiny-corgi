@@ -1,9 +1,10 @@
-//! Exercise the Darwin pre-exec gate through the normal CLI/IPC path.
+//! Exercise Darwin attachment and cleanup through the normal CLI/IPC path.
 
 #![cfg(target_os = "macos")]
 
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tinycorgi_core::ipc::unix::{accept_verified, bind_listener};
 use tinycorgi_core::ipc::{read_frame, write_frame};
@@ -95,4 +96,137 @@ async fn macos_client_sigkill_before_attachment_ack_never_launches_workload() {
     .await
     .expect("unreleased child exited and was reaped");
     assert!(!marker.exists(), "workload ran without acknowledgment");
+}
+
+#[test]
+fn macos_escaped_workload_fixture() {
+    use std::os::unix::process::CommandExt;
+
+    let Some(directory) = std::env::var_os("TINYCORGI_TEST_ESCAPED_FIXTURE").map(PathBuf::from)
+    else {
+        return;
+    };
+    let mut escape = std::process::Command::new("/bin/sleep");
+    escape
+        .arg("25")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: setsid is async-signal-safe and changes only the just-forked fixture process.
+    unsafe {
+        escape.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = escape.spawn().expect("start descendant in a new session");
+    let started = process_start_time(child.id()).expect("escaped process start time");
+    std::fs::write(
+        directory.join("ready.tmp"),
+        format!("{} {started}", child.id()),
+    )
+    .expect("write identity");
+    std::fs::rename(directory.join("ready.tmp"), directory.join("ready"))
+        .expect("publish identity");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !directory.join("release-root").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Leave the live descendant for containment cleanup after this root exits.
+    assert!(child.try_wait().expect("escaped process status").is_none());
+}
+
+#[tokio::test]
+async fn macos_reaps_observed_escaped_descendant_after_client_death() {
+    let fixture = tempfile::tempdir_in("/tmp").expect("create private fixture");
+    let directory = fixture.path();
+    let config = directory.join("config.toml");
+    std::fs::write(&config, "[host]\nmemory_reserve_mb=256\nunknown_job_mb=128\n[policy]\non_daemon_unavailable='fail'\n")
+        .expect("write fixture config");
+    let socket = directory.join("sock");
+    let command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tinycorgi"));
+        command
+            .current_dir(directory)
+            .env("TINYCORGI_SOCKET", &socket)
+            .env("TINYCORGI_DB", directory.join("history.sqlite3"))
+            .env("TINYCORGI_DISABLE_AUTOSTART", "1")
+            .env_remove("TINYCORGI_LEASE")
+            .kill_on_drop(true);
+        command
+    };
+    let mut daemon = command()
+        .args(["daemon", "--config"])
+        .arg(&config)
+        .env("TINYCORGI_HEARTBEAT_TIMEOUT_MS", "2000")
+        .spawn()
+        .expect("start daemon");
+    wait_for_file(&socket).await;
+    let mut client = command()
+        .args(["run", "--config"])
+        .arg(&config)
+        .args(["--max-workers", "1", "--lock", "repo:escaped-fixture", "--"])
+        .arg(std::env::current_exe().expect("fixture executable"))
+        .args(["--exact", "macos_escaped_workload_fixture", "--nocapture"])
+        .env("TINYCORGI_SESSION", "darwin-escaping-client")
+        .env("TINYCORGI_TEST_ESCAPED_FIXTURE", directory)
+        .spawn()
+        .expect("start managed fixture");
+    let ready = directory.join("ready");
+    wait_for_file(&ready).await;
+    let identity = std::fs::read_to_string(&ready).expect("read escaped identity");
+    let (pid, started) = identity.split_once(' ').expect("PID and start time");
+    assert_eq!(
+        process_start_time(pid.parse().expect("PID")),
+        Some(started.parse().expect("start time"))
+    );
+
+    let mut control = Command::new("/bin/sleep")
+        .arg("20")
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start unrelated process with the same UID");
+    let marker = directory.join("contender-finished");
+    let mut contender = command().args(["run", "--config"]).arg(&config)
+        .args(["--max-workers", "1", "--lock", "repo:escaped-fixture", "--", "/bin/sh", "-c",
+            "state=$(/bin/ps -o state= -p \"$1\"); case \"$state\" in ''|Z*) touch \"$2\";; *) exit 42;; esac", "fixture"])
+        .arg(pid).arg(&marker)
+        .env("TINYCORGI_SESSION", "darwin-contending-client")
+        .spawn().expect("start contender for the same lock");
+    // Allow several daemon-side observations while the escaped child still has its parent.
+    sleep(Duration::from_secs(1)).await;
+    assert!(contender.try_wait().expect("contender status").is_none());
+    client
+        .kill()
+        .await
+        .expect("kill the attached client without its cleanup");
+    std::fs::write(directory.join("release-root"), "").expect("let the workload parent exit");
+    let outcome = timeout(Duration::from_secs(12), contender.wait())
+        .await
+        .expect("daemon reclaimed lease and granted the same lock")
+        .expect("contender exited");
+    assert!(
+        outcome.success() && marker.exists(),
+        "contender ran before escaped cleanup: {outcome}"
+    );
+    assert!(
+        control
+            .try_wait()
+            .expect("check unrelated process")
+            .is_none()
+    );
+    control.kill().await.expect("stop control process");
+    daemon.kill().await.expect("stop fixture daemon");
+}
+
+async fn wait_for_file(path: &Path) {
+    timeout(Duration::from_secs(6), async {
+        while !path.exists() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("fixture did not publish {}", path.display()));
 }

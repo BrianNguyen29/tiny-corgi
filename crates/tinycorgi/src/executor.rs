@@ -108,10 +108,20 @@ pub async fn execute_managed_command(req: ExecutionRequest) -> anyhow::Result<i3
     let allow_autostart = !req.no_autostart
         && std::env::var_os("TINYCORGI_DISABLE_AUTOSTART").is_none_or(|v| v != "1");
 
-    let Some(stream) =
-        connect_or_autostart(&socket_path, allow_autostart, req.config.as_deref()).await
-    else {
-        return handle_daemon_unavailable(&cfg, &req).await;
+    let stream = match connect_or_autostart(&socket_path, allow_autostart, req.config.as_deref())
+        .await
+    {
+        Ok(stream) => stream,
+        Err(error) => {
+            if let Some(IpcError::Io(error)) = error.downcast_ref::<IpcError>()
+                && error.kind() == std::io::ErrorKind::PermissionDenied
+            {
+                eprintln!(
+                    "[tinycorgi] daemon IPC permission denied: {error}. If your shell sandbox blocks the connection, use the `tinycorgi_run` MCP tool if configured."
+                );
+            }
+            return handle_daemon_unavailable(&cfg, &req).await;
+        }
     };
 
     run_managed(stream, &cfg, &req, &socket_path, allow_autostart).await
@@ -1091,7 +1101,13 @@ async fn supervise_child(
             trace.mark_workload_exited();
         }
         // A successful root exit can leave children running in the containment.
+        #[cfg(not(target_os = "macos"))]
         let cleanup = backend.terminate_handle(&ctx.handle, Duration::ZERO).await;
+        #[cfg(target_os = "macos")]
+        let cleanup = child
+            .terminate_and_wait(backend, Duration::ZERO)
+            .await
+            .map(|_| ());
         if let Err(ref error) = cleanup {
             tracing::warn!(lease = %ctx.lease_id, %error, "local cleanup unconfirmed; daemon will retry");
         }
@@ -1206,7 +1222,8 @@ async fn try_reconnect_and_reannounce(
         ctx.allow_autostart,
         ctx.config_path.as_deref(),
     )
-    .await;
+    .await
+    .ok();
 
     let Some(ref mut s) = new_stream else {
         return Ok(None);
@@ -1471,31 +1488,34 @@ pub(crate) async fn connect_or_autostart(
     socket_path: &Path,
     allow_autostart: bool,
     config_path: Option<&Path>,
-) -> Option<LocalIpcStream> {
+) -> anyhow::Result<LocalIpcStream> {
     timeout(AUTOSTART_DEADLINE, async {
         match connect_local_verified(socket_path).await {
-            Ok(stream) => return Some(stream),
-            Err(IpcError::UnsafePermissions { path, reason }) => {
-                eprintln!(
-                    "[tinycorgi] unsafe IPC permissions at {}: {reason}",
-                    path.display()
-                );
-                return None;
+            Ok(stream) => return Ok(stream),
+            Err(error @ IpcError::UnsafePermissions { .. }) => {
+                eprintln!("[tinycorgi] {error}");
+                return Err(error.into());
             }
-            Err(_) if !allow_autostart => return None,
+            Err(error @ IpcError::Io(_)) if daemon_connection_denied(&error) => {
+                return Err(error.into());
+            }
+            Err(error) if !allow_autostart => return Err(error.into()),
             Err(_) => {}
         }
-        spawn_detached_daemon(socket_path, config_path).ok()?;
+        spawn_detached_daemon(socket_path, config_path)?;
         loop {
-            if let Ok(stream) = connect_local_verified(socket_path).await {
-                return Some(stream);
+            match connect_local_verified(socket_path).await {
+                Ok(stream) => return Ok(stream),
+                Err(error) if daemon_connection_denied(&error) => return Err(error.into()),
+                Err(_) => tokio::time::sleep(AUTOSTART_POLL_INTERVAL).await,
             }
-            tokio::time::sleep(AUTOSTART_POLL_INTERVAL).await;
         }
     })
-    .await
-    .ok()
-    .flatten()
+    .await?
+}
+
+fn daemon_connection_denied(error: &IpcError) -> bool {
+    matches!(error, IpcError::Io(source) if source.kind() == std::io::ErrorKind::PermissionDenied)
 }
 
 fn spawn_detached_daemon(socket_path: &Path, config_path: Option<&Path>) -> anyhow::Result<()> {
