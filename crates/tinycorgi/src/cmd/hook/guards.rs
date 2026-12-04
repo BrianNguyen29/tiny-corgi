@@ -7,13 +7,16 @@
 //! the command they were given (`updatedInput`), so the agent's shell is not silently changed.
 
 use std::io::{IsTerminal, Read};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tinycorgi_core::ipc::send_and_recv;
 use tinycorgi_core::platform::current_backend;
-use tinycorgi_protocol::{ClientMsg, DaemonMsg, HostConfig};
+use tinycorgi_protocol::{ClientMsg, DaemonMsg, HostConfig, LeaseId};
 
+#[cfg(any(unix, windows))]
+use crate::cmd::shim::{first_runner_on_path, managed_origin, owned_shim};
 use crate::config::{load_host_config, resolve_socket_path};
 use crate::executor::connect_or_autostart;
 
@@ -191,6 +194,96 @@ pub(super) fn bypass_reason(path: &str, runner: &str) -> String {
     )
 }
 
+/// A shimmed runner whose bare name the host shell resolves outside the tinycorgi shims.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct UnmanagedRunner {
+    /// Runner name, spelled as the command's leading word.
+    runner: String,
+    /// First executable the host shell selects for `runner` on `PATH`.
+    path: PathBuf,
+}
+
+/// First command word, when it is a bare shimmed runner name rather than a path or assignment.
+///
+/// Only the leading word is inspected: a `cd`, `env`, `sudo`, or `NAME=value` prefix makes the
+/// effective executable a shell-semantics question, so the guard stays silent there instead of
+/// guessing which program the host would start.
+fn leading_shimmed_runner<'a>(command: &'a str, shims: &ShimSet) -> Option<&'a str> {
+    let word = command.split_whitespace().next()?;
+    // Shell quoting, expansion, and compounds can change which arguments reach a runner.
+    if command.contains([';', '&', '|', '(', ')', '<', '>', '`', '\'', '"', '\n', '$'])
+        || word.contains(['/', '\\', '=', '~'])
+    {
+        return None;
+    }
+    let name = exe_stem(word);
+    (RUNNER_CANDIDATES.contains(&name) && shims.shims(name)).then_some(word)
+}
+
+/// Resolves the leading runner to the executable a host shell picks in `directories`, and reports
+/// it only when that executable is not a shim owned by the installed tinycorgi binary.
+#[cfg(any(unix, windows))]
+fn unmanaged_runner(
+    command: &str,
+    shims: &ShimSet,
+    directories: &[PathBuf],
+    owned: impl Fn(&Path) -> bool,
+) -> Option<UnmanagedRunner> {
+    let word = leading_shimmed_runner(command, shims)?;
+    let name = exe_stem(word);
+    let args = command
+        .split_whitespace()
+        .skip(1)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    managed_origin(name, &args)?;
+    let path = first_runner_on_path(word, directories)?;
+    if owned(&path) {
+        return None;
+    }
+    Some(UnmanagedRunner {
+        runner: word.to_string(),
+        path,
+    })
+}
+
+/// Whether an inherited lease id marks the shell command as already managed by an outer run.
+fn inherited_managed_lease(raw: Option<&str>) -> bool {
+    raw.and_then(|id| LeaseId::try_new(id).ok()).is_some()
+}
+
+/// Whether the current hook inherits a syntactically valid outer lease, as shims do.
+fn host_inherited_managed_lease() -> bool {
+    inherited_managed_lease(std::env::var("TINYCORGI_LEASE").ok().as_deref())
+}
+
+/// Check the inherited PATH when its entries resolve independently of the tool's cwd.
+#[cfg(any(unix, windows))]
+fn host_unmanaged_runner(command: &str, shims: &ShimSet) -> Option<UnmanagedRunner> {
+    let path = std::env::var_os("PATH")?;
+    let directories = std::env::split_paths(&path).collect::<Vec<_>>();
+    if directories.iter().any(|path| !path.is_absolute()) {
+        return None;
+    }
+    unmanaged_runner(command, shims, &directories, owned_shim)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn host_unmanaged_runner(_command: &str, _shims: &ShimSet) -> Option<UnmanagedRunner> {
+    None
+}
+
+/// Guidance shown when `PATH` resolves a shimmed runner outside the installed shims.
+fn unmanaged_reason(notice: &UnmanagedRunner) -> String {
+    let runner = &notice.runner;
+    let path = notice.path.display();
+    format!(
+        "`{runner}` resolves to `{path}` on this host's PATH, which is not the tinycorgi shim, so \
+         this workload would run outside the host memory budget. Put ~/.tinycorgi/shims ahead of \
+         that directory on PATH, or run `tinycorgi run -- {runner} ...`."
+    )
+}
+
 /// Claude Code `PreToolUse` decision. `ask` reminds the user without a silent rewrite, and Claude
 /// Code denies it in headless runs where nobody can answer, surfacing the reason to the agent.
 pub(super) fn claude_decision(path: &str) -> Value {
@@ -214,6 +307,19 @@ pub(super) fn codex_decision(path: &str) -> Value {
     })
 }
 
+/// Codex `PreToolUse` context for a bare runner that `PATH` resolves outside the shims.
+///
+/// Codex installs no session environment file, so a host whose `PATH` does not put the shims first
+/// reaches the real runner while every absolute-path guard stays silent.
+pub(super) fn codex_unmanaged_decision(notice: &UnmanagedRunner) -> Value {
+    json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "additionalContext": unmanaged_reason(notice),
+        }
+    })
+}
+
 /// Cursor `beforeShellExecution` output. Cursor blocks permission hooks on any invalid response, so
 /// every path returns this shape; `deny` is reserved for a shim bypass under critical pressure.
 pub(super) fn cursor_decision(bypass: Option<&str>, critical: bool) -> Value {
@@ -227,6 +333,20 @@ pub(super) fn cursor_decision(bypass: Option<&str>, critical: bool) -> Value {
         }),
         _ => json!({ "continue": true, "permission": "allow" }),
     }
+}
+
+/// Cursor `beforeShellExecution` output for a bare runner that `PATH` resolves outside the shims.
+///
+/// The permission stays `allow`: an unmanaged bare invocation is reported to user and agent, but
+/// only an absolute bypass under critical pressure changes what Cursor runs.
+pub(super) fn cursor_unmanaged_decision(notice: &UnmanagedRunner) -> Value {
+    let reason = unmanaged_reason(notice);
+    json!({
+        "continue": true,
+        "permission": "allow",
+        "user_message": reason,
+        "agent_message": reason,
+    })
 }
 
 /// Runs `tinycorgi hook claude-pre-tool-use`.
@@ -251,14 +371,20 @@ pub(super) fn codex_pre_tool_use() -> i32 {
     let Some(input) = read_input().and_then(|raw| GuardInput::parse(&raw)) else {
         return 0;
     };
-    if !input.is_shell_tool() || !mentions_runner_candidate(&input.command) {
+    if !input.is_shell_tool()
+        || !mentions_runner_candidate(&input.command)
+        || host_inherited_managed_lease()
+    {
         return 0;
     }
     let Ok(config) = load_host_config(None) else {
         return 0;
     };
-    if let Some(path) = shim_bypass(&input.command, &ShimSet::from_config(&config)) {
+    let shims = ShimSet::from_config(&config);
+    if let Some(path) = shim_bypass(&input.command, &shims) {
         println!("{}", codex_decision(&path));
+    } else if let Some(notice) = host_unmanaged_runner(&input.command, &shims) {
+        println!("{}", codex_unmanaged_decision(&notice));
     }
     0
 }
@@ -269,6 +395,10 @@ pub(super) async fn cursor_before_shell() -> anyhow::Result<i32> {
         println!("{}", cursor_decision(None, false));
         return Ok(0);
     };
+    if host_inherited_managed_lease() {
+        println!("{}", cursor_decision(None, false));
+        return Ok(0);
+    }
     let Ok(config) = load_host_config(None) else {
         println!("{}", cursor_decision(None, false));
         return Ok(0);
@@ -277,15 +407,21 @@ pub(super) async fn cursor_before_shell() -> anyhow::Result<i32> {
     if mentions_shimmed_runner(&input.command, &shims) {
         wake_daemon().await;
     }
-    let Some(bypass) = shim_bypass(&input.command, &shims) else {
-        println!("{}", cursor_decision(None, false));
+    if let Some(bypass) = shim_bypass(&input.command, &shims) {
+        let critical = current_backend()
+            .sample_host_pressure()
+            .await
+            .is_ok_and(|sample| {
+                sample.is_critical(&config.pressure, config.host.memory_reserve_mb)
+            });
+        println!("{}", cursor_decision(Some(&bypass), critical));
         return Ok(0);
-    };
-    let critical = current_backend()
-        .sample_host_pressure()
-        .await
-        .is_ok_and(|sample| sample.is_critical(&config.pressure, config.host.memory_reserve_mb));
-    println!("{}", cursor_decision(Some(&bypass), critical));
+    }
+    if let Some(notice) = host_unmanaged_runner(&input.command, &shims) {
+        println!("{}", cursor_unmanaged_decision(&notice));
+        return Ok(0);
+    }
+    println!("{}", cursor_decision(None, false));
     Ok(0)
 }
 
@@ -318,10 +454,173 @@ async fn wake_daemon() -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use tempfile::TempDir;
+
     use super::*;
 
     fn default_shims() -> ShimSet {
         ShimSet::from_config(&HostConfig::default())
+    }
+
+    /// File name a host shell executes for `runner` inside a `PATH` entry.
+    fn executable_name(runner: &str) -> String {
+        if cfg!(windows) {
+            format!("{runner}.exe")
+        } else {
+            runner.to_string()
+        }
+    }
+
+    /// Creates an empty `PATH` entry, as a directory that cannot resolve `runner`.
+    fn empty_entry(root: &Path, label: &str) -> PathBuf {
+        let directory = root.join(label);
+        fs::create_dir_all(&directory).expect("create PATH entry");
+        directory
+    }
+
+    /// Creates a `PATH` entry holding an executable stand-in named `runner`.
+    fn entry_with(root: &Path, label: &str, runner: &str) -> PathBuf {
+        let directory = empty_entry(root, label);
+        let path = directory.join(executable_name(runner));
+        fs::write(&path, b"#!/bin/sh\n").expect("write runner stand-in");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+                .expect("mark runner executable");
+        }
+        directory
+    }
+
+    fn notice_for(directories: &[PathBuf], command: &str, owned: &Path) -> Option<UnmanagedRunner> {
+        unmanaged_runner(command, &default_shims(), directories, |path| path == owned)
+    }
+
+    #[test]
+    fn path_resolution_skips_entries_without_the_runner() {
+        let sandbox = TempDir::new().expect("sandbox");
+        let empty = empty_entry(sandbox.path(), "empty-bin");
+        let cargo_dir = entry_with(sandbox.path(), "cargo-bin", "cargo");
+        let notice = notice_for(
+            &[empty, cargo_dir.clone()],
+            "cargo test",
+            Path::new("/nonexistent/shim"),
+        )
+        .expect("resolved runner");
+        assert_eq!(notice.runner, "cargo");
+        assert_eq!(notice.path, cargo_dir.join(executable_name("cargo")));
+    }
+
+    #[test]
+    fn a_host_without_an_installed_shim_reports_the_real_runner() {
+        let sandbox = TempDir::new().expect("sandbox");
+        let cargo_dir = entry_with(sandbox.path(), "cargo-bin", "cargo");
+        let notice = notice_for(
+            std::slice::from_ref(&cargo_dir),
+            "cargo test",
+            Path::new("/nonexistent/shim"),
+        )
+        .expect("resolved runner");
+        assert_eq!(notice.path, cargo_dir.join(executable_name("cargo")));
+    }
+
+    #[test]
+    fn a_real_runner_ahead_of_the_installed_shim_is_shadowing() {
+        let sandbox = TempDir::new().expect("sandbox");
+        let real = entry_with(sandbox.path(), "usr-bin", "cargo");
+        let shim = entry_with(sandbox.path(), "tinycorgi-shims", "cargo");
+        let shim_path = shim.join(executable_name("cargo"));
+        let notice = notice_for(&[real.clone(), shim], "cargo test", &shim_path)
+            .expect("the real runner shadows the shim");
+        assert_eq!(notice.path, real.join(executable_name("cargo")));
+    }
+
+    #[test]
+    fn an_owned_shim_ahead_of_the_real_runner_keeps_the_command_managed() {
+        let sandbox = TempDir::new().expect("sandbox");
+        let shim = entry_with(sandbox.path(), "tinycorgi-shims", "cargo");
+        let real = entry_with(sandbox.path(), "usr-bin", "cargo");
+        let shim_path = shim.join(executable_name("cargo"));
+        assert_eq!(notice_for(&[shim, real], "cargo test", &shim_path), None);
+    }
+
+    #[test]
+    fn only_an_unambiguous_leading_runner_word_is_resolved() {
+        let shims = default_shims();
+        for command in ["cargo test", "cargo.exe build", "npm ci", "pytest -q"] {
+            assert!(
+                leading_shimmed_runner(command, &shims).is_some(),
+                "expected a leading runner for {command}"
+            );
+        }
+        for command in [
+            "cd repo && cargo test",
+            "env cargo test",
+            "FOO=1 cargo test",
+            "sudo cargo build",
+            "git log --grep=cargo",
+            "echo cargo test",
+            "./node_modules/.bin/vitest run",
+            "$HOME/.cargo/bin/cargo test",
+            "/usr/bin/cargo test",
+            "tinycorgi run -- cargo test",
+        ] {
+            assert_eq!(
+                leading_shimmed_runner(command, &shims),
+                None,
+                "unexpected leading runner for {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_inherited_valid_lease_marks_the_shell_command_as_managed() {
+        assert!(inherited_managed_lease(Some("tc_01J8Z9K4M2")));
+        assert!(!inherited_managed_lease(Some("not a lease")));
+        assert!(!inherited_managed_lease(Some("")));
+        assert!(!inherited_managed_lease(None));
+    }
+
+    #[test]
+    fn codex_unmanaged_decision_reports_the_resolved_executable() {
+        let notice = UnmanagedRunner {
+            runner: "cargo".to_string(),
+            path: PathBuf::from("/usr/bin/cargo"),
+        };
+        let decision = codex_unmanaged_decision(&notice);
+        let output = decision
+            .get("hookSpecificOutput")
+            .expect("hookSpecificOutput object");
+        assert_eq!(output.get("hookEventName"), Some(&json!("PreToolUse")));
+        let context = output
+            .get("additionalContext")
+            .and_then(Value::as_str)
+            .expect("additionalContext string");
+        assert!(context.contains("`cargo` resolves to `/usr/bin/cargo`"));
+        assert!(context.contains("tinycorgi run -- cargo"));
+        assert!(output.get("permissionDecision").is_none());
+        assert!(output.get("updatedInput").is_none());
+    }
+
+    #[test]
+    fn cursor_unmanaged_decision_allows_with_a_warning() {
+        let notice = UnmanagedRunner {
+            runner: "pytest".to_string(),
+            path: PathBuf::from("/usr/bin/pytest"),
+        };
+        let decision = cursor_unmanaged_decision(&notice);
+        assert_eq!(decision.get("continue"), Some(&json!(true)));
+        assert_eq!(decision.get("permission"), Some(&json!("allow")));
+        let user_message = decision
+            .get("user_message")
+            .and_then(Value::as_str)
+            .expect("user_message string");
+        assert!(user_message.contains("`pytest` resolves to `/usr/bin/pytest`"));
+        assert!(user_message.contains("tinycorgi run -- pytest"));
+        assert_eq!(decision.get("agent_message"), decision.get("user_message"));
+        assert!(decision.get("updatedInput").is_none());
     }
 
     #[test]

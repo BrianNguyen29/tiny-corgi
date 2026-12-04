@@ -263,6 +263,10 @@ fn pressure_level() -> Option<u8> {
 }
 
 fn available_memory_mb() -> Result<u64, PlatformError> {
+    // A kernel can return an older revision than libc's buffer. The counts we consume
+    // are in the common prefix; `count` is expressed in Mach integer-sized words.
+    const REQUIRED_BYTES: usize =
+        std::mem::offset_of!(libc::vm_statistics64, inactive_count) + size_of::<libc::natural_t>();
     let mut stats = MaybeUninit::<libc::vm_statistics64>::zeroed();
     let mut count = libc::HOST_VM_INFO64_COUNT;
     // SAFETY: The VM statistics buffer has the exact size required by HOST_VM_INFO64.
@@ -280,10 +284,6 @@ fn available_memory_mb() -> Result<u64, PlatformError> {
         mach_port_deallocate(libc::mach_task_self(), host);
         (result, libc::sysconf(libc::_SC_PAGESIZE))
     };
-    // A kernel can return an older revision than libc's buffer. The counts we consume
-    // are in the common prefix; `count` is expressed in Mach integer-sized words.
-    const REQUIRED_BYTES: usize = std::mem::offset_of!(libc::vm_statistics64, inactive_count)
-        + size_of::<libc::natural_t>();
     let returned_bytes = count as usize * size_of::<libc::integer_t>();
     if result != libc::KERN_SUCCESS || returned_bytes < REQUIRED_BYTES || page_size <= 0 {
         return Err(PlatformError::PressureProbeFailed(format!(

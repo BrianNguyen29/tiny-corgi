@@ -15,7 +15,7 @@ use clap::{Args, Subcommand};
 use tinycorgi_core::adapters::{RunnerKind, inspect_command};
 use tinycorgi_protocol::{IngressOrigin, LeaseId};
 
-use crate::cmd::doctor::default_shim_dir;
+use crate::cmd::doctor::{default_shim_dir, is_executable_file};
 use crate::executor::{ExecutionRequest, LaunchMode};
 
 #[cfg(unix)]
@@ -208,6 +208,37 @@ fn uninstall_links(dir: &Path, executable: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Finds the first runner on the supplied PATH, including owned shims.
+pub(crate) fn first_runner_on_path(name: &str, directories: &[PathBuf]) -> Option<PathBuf> {
+    #[cfg(unix)]
+    let candidates = [OsString::from(name)];
+    #[cfg(windows)]
+    let candidates = {
+        let suffixes = cmd_policy::pathext_suffixes(std::env::var_os("PATHEXT").as_deref());
+        cmd_policy::pathext_candidates(name, &suffixes)
+    };
+    directories.iter().find_map(|directory| {
+        candidates
+            .iter()
+            .map(|name| directory.join(name))
+            .find(|path| is_executable_file(path))
+    })
+}
+
+/// Whether `path` is a shim link owned by the tinycorgi binary running this process.
+///
+/// Ownership, not the link directory, decides: a shim installed with `--dir` into any PATH entry
+/// is recognized as long as it resolves to this executable.
+pub(crate) fn owned_shim(path: &Path) -> bool {
+    let Ok(executable) = std::env::current_exe().and_then(|exe| exe.canonicalize()) else {
+        return false;
+    };
+    imp::owned_link(path, &executable)
+        || path
+            .canonicalize()
+            .is_ok_and(|resolved| resolved == executable)
+}
+
 pub(crate) fn invocation() -> Option<(String, Vec<OsString>)> {
     let mut args = std::env::args_os();
     let argv0 = PathBuf::from(args.next()?);
@@ -325,7 +356,8 @@ fn shape_nested(
     ))
 }
 
-fn managed_origin(name: &str, args: &[String]) -> Option<IngressOrigin> {
+/// Identifies invocations admitted by a PATH shim.
+pub(crate) fn managed_origin(name: &str, args: &[String]) -> Option<IngressOrigin> {
     if managed_direct_invocation(name, args) {
         return Some(IngressOrigin::DirectShim);
     }

@@ -309,6 +309,70 @@ fn claude_session_start_writes_claude_env_file_correctly() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn shell_hooks_report_a_shadowed_runner_but_allow_managed_and_lightweight_calls() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let sandbox = TempDir::new().expect("sandbox");
+    let root = sandbox.path();
+    let real_dir = root.join("real");
+    let real = real_dir.join("cargo");
+    write(&real, "#!/bin/sh\nexit 0\n");
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).expect("mark runner executable");
+    let shims = root.join("custom-shims");
+    fs::create_dir(&shims).expect("create custom shim directory");
+    symlink(tinycorgi_bin(), shims.join("cargo")).expect("link the actual tinycorgi executable");
+    let absent_runner = root.join("unrelated");
+    fs::create_dir(&absent_runner).expect("create unrelated PATH entry");
+    let shadowed = std::env::join_paths([&real_dir, &shims]).expect("valid PATH");
+    let managed = std::env::join_paths([&absent_runner, &shims, &real_dir]).expect("valid PATH");
+    let socket = root.join("unavailable.sock");
+
+    for (path, lease, command, warns) in [
+        (&shadowed, "", "cargo test", true),
+        (&managed, "", "cargo test", false),
+        (&shadowed, "outer-job", "cargo test", false),
+        (&shadowed, "", "cargo --version", false),
+        (&shadowed, "", "echo cargo test", false),
+    ] {
+        let env = [
+            ("HOME", root.as_os_str()),
+            ("PATH", path.as_os_str()),
+            ("TINYCORGI_LEASE", OsStr::new(lease)),
+            ("TINYCORGI_SOCKET", socket.as_os_str()),
+        ];
+        let codex_payload =
+            json!({"tool_name":"Bash", "tool_input":{"command":command}}).to_string();
+        let codex = invoke(["hook", "codex-pre-tool-use"], Some(&codex_payload), &env);
+        assert!(codex.status.success());
+        if warns {
+            let decision = stdout_json(&codex);
+            assert!(
+                decision["hookSpecificOutput"]["additionalContext"]
+                    .as_str()
+                    .is_some_and(|context| context.contains(&*real.to_string_lossy()))
+            );
+        } else {
+            assert_eq!(codex.stdout.len(), 0, "Codex context for {command}");
+        }
+
+        let cursor_payload = json!({"command":command,"cwd":root}).to_string();
+        let cursor = invoke(["hook", "cursor-before-shell"], Some(&cursor_payload), &env);
+        assert!(cursor.status.success());
+        let decision = stdout_json(&cursor);
+        assert_eq!(
+            decision["permission"], "allow",
+            "Cursor decision for {command}"
+        );
+        assert_eq!(
+            decision["agent_message"].is_string(),
+            warns,
+            "Cursor context for {command}"
+        );
+    }
+}
+
 #[test]
 fn cursor_before_shell_json_output_conforms_to_contract() {
     let sandbox = TempDir::new().expect("sandbox");
