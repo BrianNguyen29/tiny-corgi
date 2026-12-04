@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -13,8 +13,8 @@ use anyhow::{Context, bail};
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    GetFileInformationByHandle, OPEN_EXISTING,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FindClose,
+    FindFirstFileW, GetFileInformationByHandle, OPEN_EXISTING, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler};
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
@@ -73,11 +73,36 @@ pub(super) fn locate_real_runner(name: &str, executable: &Path) -> anyhow::Resul
             if candidate != executable
                 && file_identity(&candidate).is_ok_and(|file| file != identity)
             {
-                return Ok(candidate);
+                return Ok(with_runner_filename_case(candidate));
             }
         }
     }
     bail!("could not find a real {name} executable on absolute PATH entries")
+}
+
+/// Keeps the spelling a direct launch uses, including the suffix passed in argv[0].
+fn with_runner_filename_case(mut path: PathBuf) -> PathBuf {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut data = WIN32_FIND_DATAW::default();
+    // SAFETY: `wide` is NUL-terminated and `data` is valid writable storage.
+    let handle = unsafe { FindFirstFileW(wide.as_ptr(), &raw mut data) };
+    if handle != INVALID_HANDLE_VALUE {
+        // SAFETY: the successful search gave us ownership of this find handle.
+        unsafe { FindClose(handle) };
+        let end = data
+            .cFileName
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(data.cFileName.len());
+        let name = OsString::from_wide(&data.cFileName[..end]);
+        if path
+            .file_name()
+            .is_some_and(|current| current.eq_ignore_ascii_case(&name))
+        {
+            path.set_file_name(name);
+        }
+    }
+    path
 }
 
 /// Runs `program` with argv, streams, and exit status preserved.
@@ -203,8 +228,6 @@ pub(crate) fn batch_launch(program: &Path, args: &[OsString]) -> Result<BatchLau
 }
 
 fn system_cmd() -> std::io::Result<PathBuf> {
-    use std::os::windows::ffi::OsStringExt as _;
-
     let mut buffer = [0u16; 260];
     // SAFETY: the buffer is writable for the given capacity. The returned length excludes NUL on success.
     let count = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), 260) } as usize;
