@@ -10,6 +10,7 @@ import platform
 import statistics
 import subprocess
 import time
+from itertools import permutations
 from pathlib import Path
 
 
@@ -24,7 +25,7 @@ def percentile_95(values):
     return ordered[math.ceil((len(ordered) - 1) * 0.95)]
 
 
-def describe_case(case, root, shims, socket, timeout):
+def describe_case(case, root, shims, socket, timeout, launcher=None):
     cwd = (root / case['cwd']).resolve(strict=True)
     runner_path = root / case['runner_path']
     real = runner_path.parent.resolve(strict=True) / runner_path.name
@@ -45,14 +46,31 @@ def describe_case(case, root, shims, socket, timeout):
     if not 1 <= samples <= 1000:
         raise ValueError('pairs must be between 1 and 1000')
     delta = []
+    launch_delta = []
+    shim_minus_launch = []
+    direct_args = [str(real), *case['args']]
+    arms: dict[str, tuple[str | list[str], dict[str, str]]] = {'direct': (direct_args, env),
+            'shim': ([str(shim), *case['args']],
+                     {**env, 'PATH': os.pathsep.join((str(shims), env['PATH']))})}
+    if launcher and case['args'] == ['--version'] and samples >= 6:
+        if real.suffix.lower() in {'.cmd', '.bat'}:
+            shell = Path(os.environ['SYSTEMROOT']) / 'System32' / 'cmd.exe'
+            if any(character in str(real) for character in '%!^&|<>"\r\n'):
+                raise ValueError('batch path is ambiguous for the launcher control')
+            command = f'"{shell}" /d /v:off /s /c ""{real}" --version"'
+            arms['direct'] = (command, env)
+            launch_program = shell
+        else:
+            command = subprocess.list2cmdline(direct_args)
+            launch_program = real
+        arms['launcher'] = ([str(launcher), str(launch_program), command], env)
+    orders = tuple(permutations(arms))
     for index in range(samples):
-        order = ('direct', 'shim') if index % 2 == 0 else ('shim', 'direct')
+        order = orders[index % len(orders)]
         measured = {}
         for arm in order:
-            executable, current_env = (real, env) if arm == 'direct' else (
-                shim, {**env, 'PATH': os.pathsep.join((str(shims), env['PATH']))}
-            )
-            measured[arm] = run([str(executable), *case['args']], cwd, current_env, timeout)
+            argv, current_env = arms[arm]
+            measured[arm] = run(argv, cwd, current_env, timeout)
         direct, direct_elapsed = measured['direct']
         wrapped, shim_elapsed = measured['shim']
         status_ok = direct.returncode == wrapped.returncode == case['exit_code']
@@ -66,6 +84,19 @@ def describe_case(case, root, shims, socket, timeout):
                 output[label + '_stderr_sha256'] = hashlib.sha256(execution.stderr).hexdigest()
             return output
         delta.append(shim_elapsed - direct_elapsed)
+        if 'launcher' in measured:
+            launched, launched_elapsed = measured['launcher']
+            if (launched.returncode, launched.stdout, launched.stderr) != (direct.returncode, direct.stdout, direct.stderr):
+                output.update(status='INCOMPLETE', pair=index + 1,
+                              reason='launcher control output or exit code differs from direct')
+                return output
+            launch_delta.append(launched_elapsed - direct_elapsed)
+            shim_minus_launch.append(shim_elapsed - launched_elapsed)
+    if launch_delta:
+        output['launcher_control'] = {
+            label: {'p50_ms': statistics.median(values), 'p95_ms': percentile_95(values), 'samples_ms': values}
+            for label, values in [('launcher_minus_direct', launch_delta), ('shim_minus_launcher', shim_minus_launch)]
+        }
     p50 = statistics.median(delta)
     p95 = percentile_95(delta)
     status = 'PASS' if samples == 1 or (p50 < 10 and p95 < 10) else 'FAIL'
@@ -81,7 +112,12 @@ def main():
     parser.add_argument('--missing-socket', required=True, type=Path)
     parser.add_argument('--out', required=True, type=Path)
     parser.add_argument('--timeout', type=float, default=120)
+    parser.add_argument('--windows-launcher', type=Path, help='optional paired CreateProcessW control for --version')
     args = parser.parse_args()
+    if args.windows_launcher:
+        if os.name != 'nt' or not args.windows_launcher.is_file():
+            parser.error('--windows-launcher requires an existing native Windows executable')
+        args.windows_launcher = args.windows_launcher.resolve()
     if args.missing_socket.exists():
         parser.error('--missing-socket must point to an unused endpoint')
     try:
@@ -99,7 +135,7 @@ def main():
     for case in cases:
         try:
             results.append(describe_case(case, args.manifest.resolve().parent, args.shims.resolve(),
-                                         args.missing_socket.absolute(), args.timeout))
+                                         args.missing_socket.absolute(), args.timeout, args.windows_launcher))
         except (OSError, subprocess.TimeoutExpired, ValueError) as error:
             results.append({'case': case['name'], 'status': 'INCOMPLETE', 'reason': str(error)})
     ecosystems = sorted({case['ecosystem'] for case in cases})
