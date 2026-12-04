@@ -288,6 +288,7 @@ pub(crate) fn dispatch(name: &str, args: &[OsString]) -> anyhow::Result<i32> {
         origin,
         launch,
         shim_depth: Some(depth + 1),
+        job_dir: None,
     }))
 }
 

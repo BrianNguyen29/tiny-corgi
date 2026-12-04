@@ -1121,6 +1121,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn wfq_fairness_balances_two_concurrent_agent_sessions() {
+        let cfg = HostConfig::default();
+        let now = Duration::ZERO;
+        let mut state = SchedulerState::new(base_pressure(14_000));
+        let mut first = make_req(1, "claude-pid-40-100", "cargo", Priority::Normal, 0);
+        first.explicit_workers = Some(1);
+        state.enqueue(first);
+        assert!(matches!(
+            decide(&mut state, &cfg, now)[0],
+            ScheduleDecision::Grant { request_id: 1, .. }
+        ));
+
+        for (id, session) in [(2, "claude-pid-40-100"), (3, "codex-pid-41-101")] {
+            let mut next = make_req(id, session, "cargo", Priority::Normal, 0);
+            next.explicit_workers = Some(1);
+            state.enqueue(next);
+        }
+        let grants = decide(&mut state, &cfg, now)
+            .into_iter()
+            .filter_map(|decision| match decision {
+                ScheduleDecision::Grant { request_id, .. } => Some(request_id),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(grants, [3, 2]);
+    }
+
     fn interactive_probe_config(max_reservation_mb: u64) -> HostConfig {
         HostConfig::from_toml_str(&format!(
             "[policy.interactive_probe]\nrunner = 'pytest'\nmax_reservation_mb = {max_reservation_mb}"

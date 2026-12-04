@@ -15,7 +15,10 @@ const SESSION: &str = "windows_recovery_session";
 
 fn cli() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_tinycorgi"));
-    command.kill_on_drop(true).env_remove("TINYCORGI_LEASE");
+    command
+        .kill_on_drop(true)
+        .env_remove("TINYCORGI_LEASE")
+        .env_remove("TINYCORGI_SESSION");
     command
 }
 
@@ -203,23 +206,10 @@ async fn windows_restart_then_cancel_keeps_exclusive_lease() {
     .expect("first lock is restored and contender remains queued");
     assert!(!second_marker.exists());
 
-    let cancel = |session: &str| {
-        let mut command = cli();
-        command
-            .args(["cancel", lease_id, "--socket"])
-            .arg(&endpoint)
-            .env("TINYCORGI_SESSION_ID", session);
-        command
-    };
-    let rejected = cancel("different_session")
-        .output()
-        .await
-        .expect("request across sessions");
+    assert_session_status(&endpoint, lease_id).await;
+    let rejected = request_cancel(&endpoint, lease_id, "different_session").await;
     assert_eq!(rejected.status.code(), Some(1));
-    let accepted = cancel(SESSION)
-        .output()
-        .await
-        .expect("request cancellation as owner");
+    let accepted = request_cancel(&endpoint, lease_id, SESSION).await;
     assert!(
         accepted.status.success(),
         "{}",
@@ -247,6 +237,38 @@ async fn windows_restart_then_cancel_keeps_exclusive_lease() {
     assert!(second_status.success());
     assert!(second_marker.is_file());
     daemon.kill().await.expect("stop test daemon");
+}
+
+async fn request_cancel(endpoint: &Path, lease_id: &str, session: &str) -> std::process::Output {
+    cli()
+        .args(["cancel", lease_id, "--socket"])
+        .arg(endpoint)
+        .env("TINYCORGI_SESSION", session)
+        .env("TINYCORGI_SESSION_ID", "legacy_session")
+        .output()
+        .await
+        .expect("request cancellation")
+}
+
+async fn assert_session_status(endpoint: &Path, lease_id: &str) {
+    for (session, count) in [(SESSION, 1), ("different_session", 0)] {
+        let output = cli()
+            .args(["status", "--session", "--json", "--socket"])
+            .arg(endpoint)
+            .env("TINYCORGI_SESSION", session)
+            .output()
+            .await
+            .expect("query session status");
+        assert!(output.status.success());
+        let scope: HostStatusSnapshot =
+            serde_json::from_slice(&output.stdout).expect("status JSON");
+        assert_eq!(scope.running.len(), count);
+        assert_eq!(scope.locks.len(), count);
+        assert_eq!(scope.queued.len(), count);
+        if count == 1 {
+            assert_eq!(scope.running[0].lease_id.as_str(), lease_id);
+        }
+    }
 }
 
 async fn git(cwd: &Path, args: &[&str]) {

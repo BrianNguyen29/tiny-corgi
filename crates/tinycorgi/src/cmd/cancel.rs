@@ -5,10 +5,11 @@ use std::path::PathBuf;
 use anyhow::Context;
 use clap::Args;
 use tinycorgi_core::ipc::{connect_local_verified, send_and_recv};
+use tinycorgi_core::session::resolve_session;
 use tinycorgi_protocol::{ClientMsg, DaemonMsg, LeaseId};
 
 use crate::config::resolve_socket_path;
-use crate::executor::{DAEMON_RESPONSE_TIMEOUT, normalize_session_id};
+use crate::executor::DAEMON_RESPONSE_TIMEOUT;
 
 /// Arguments for cancelling a running lease.
 #[derive(Debug, Args)]
@@ -29,10 +30,12 @@ pub struct CancelArgs {
 /// Sends the request to the running daemon and returns its acceptance or rejection code.
 pub async fn execute(args: CancelArgs) -> anyhow::Result<i32> {
     let lease_id = LeaseId::try_new(args.lease_id).context("invalid lease identifier")?;
-    let requester_session_id = std::env::var("TINYCORGI_SESSION_ID")
-        .ok()
-        .filter(|session| !session.is_empty())
-        .map(|session| normalize_session_id(&session).as_str().to_string());
+    let requester_session_id = if args.force {
+        None
+    } else {
+        let cwd = std::env::current_dir()?;
+        Some(tokio::task::spawn_blocking(move || resolve_session(&cwd).into()).await?)
+    };
     let socket = resolve_socket_path(args.socket.as_deref());
     let request = ClientMsg::CancelJob {
         lease_id: lease_id.clone(),

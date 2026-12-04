@@ -153,7 +153,7 @@ where
     read_frame(stream).await
 }
 
-/// Unix Domain Socket transport (`0700` directory, `0600` socket, `SO_PEERCRED` UID enforcement).
+/// Unix Domain Socket transport with a `0700` directory, `0600` socket and kernel UID enforcement.
 #[cfg(unix)]
 pub mod unix {
     use std::fs::{self, Permissions};
@@ -171,14 +171,22 @@ pub mod unix {
         nix::unistd::Uid::effective().as_raw()
     }
 
-    /// Resolves the default daemon Unix domain socket path (`$XDG_RUNTIME_DIR/tinycorgi/sock` or
-    /// `/tmp/tinycorgi-<euid>/sock`).
+    /// Resolves the default Unix socket. Respects `XDG_RUNTIME_DIR` when set, then uses
+    /// Application Support on macOS or a private per-user directory in `/tmp`.
     #[must_use]
     pub fn default_socket_path() -> PathBuf {
         if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR")
             && !runtime_dir.is_empty()
         {
             return PathBuf::from(runtime_dir).join("tinycorgi").join("sock");
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(home) = std::env::var_os("HOME") {
+            let socket = Path::new(&home).join("Library/Application Support/tinycorgi/run/sock");
+            // Darwin sockaddr_un.sun_path holds 104 bytes including the NUL terminator.
+            if socket.is_absolute() && socket.as_os_str().len() < 104 {
+                return socket;
+            }
         }
         PathBuf::from(format!("/tmp/tinycorgi-{}", current_euid())).join("sock")
     }
@@ -280,7 +288,7 @@ pub mod unix {
         Ok(listener)
     }
 
-    /// Accepts a connection and enforces `peer_uid == geteuid()` via kernel `SO_PEERCRED`.
+    /// Accepts a connection and enforces `peer_uid == geteuid()` using kernel peer credentials.
     pub async fn accept_verified(
         listener: &UnixListener,
     ) -> Result<(UnixStream, PeerIdentity), IpcError> {

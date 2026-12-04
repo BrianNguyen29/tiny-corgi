@@ -72,6 +72,7 @@ pub async fn execute(args: RunArgs) -> anyhow::Result<i32> {
         launch: LaunchMode::Direct,
         #[cfg(any(unix, windows))]
         shim_depth: None,
+        job_dir: None,
     };
     execute_managed_command(req).await
 }

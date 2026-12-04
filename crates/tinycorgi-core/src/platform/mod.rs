@@ -3,6 +3,10 @@
 pub mod fallback;
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::spawn_after_attachment;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
@@ -332,7 +336,9 @@ pub fn current_backend() -> Box<dyn PlatformBackend> {
     let backend = linux::LinuxBackend::new();
     #[cfg(target_os = "windows")]
     let backend = windows::WindowsBackend::new();
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    let backend = macos::MacOsBackend::default();
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     let backend = fallback::FallbackBackend::new();
     Box::new(backend)
 }

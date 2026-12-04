@@ -3,6 +3,7 @@
 mod cmd;
 mod config;
 mod executor;
+mod jobs;
 
 use clap::{Parser, Subcommand};
 
@@ -27,6 +28,24 @@ enum Commands {
     Daemon(cmd::daemon::DaemonArgs),
     /// Executes a command under resource-aware scheduling and OS containment.
     Run(cmd::run::RunArgs),
+    /// Executes a command, optionally detached.
+    #[cfg(any(unix, windows))]
+    Exec(cmd::exec_detached::ExecArgs),
+    /// Submits a detached job and prints its identifier.
+    #[cfg(any(unix, windows))]
+    Submit(cmd::submit::SubmitArgs),
+    /// Waits a bounded time for a detached job.
+    #[cfg(any(unix, windows))]
+    Wait(cmd::wait::WaitArgs),
+    /// Reads the log of a detached job.
+    Logs(cmd::logs::LogsArgs),
+    /// Serves MCP over stdio.
+    #[cfg(any(unix, windows))]
+    Mcp(cmd::mcp::McpArgs),
+    /// Shows host headroom and scheduled jobs.
+    Status(cmd::status::StatusArgs),
+    /// Shows live scheduler status.
+    Top(cmd::top::TopArgs),
     /// Cancels an active lease owned by the current session.
     Cancel(cmd::cancel::CancelArgs),
     /// Reports local platform capabilities, resources, and daemon status.
@@ -35,6 +54,10 @@ enum Commands {
     Preset(cmd::preset::PresetArgs),
     /// Prints the stored diagnosis for a finished job.
     Explain(cmd::explain::ExplainArgs),
+    /// Installs or removes opt-in lifecycle hooks for coding agents.
+    Hook(cmd::hook::HookArgs),
+    /// Generates workspace integration files such as VS Code tasks.
+    Init(cmd::init::InitArgs),
     /// Manages opt-in PATH links for supported runners and entrypoints.
     #[cfg(any(unix, windows))]
     Shim(cmd::shim::ShimArgs),
@@ -78,10 +101,23 @@ async fn run_cli() -> i32 {
     let (command, result) = match cli.command {
         Some(Commands::Daemon(args)) => ("daemon", cmd::daemon::execute(args).await.map(|()| 0)),
         Some(Commands::Run(args)) => ("run", cmd::run::execute(args).await),
+        #[cfg(any(unix, windows))]
+        Some(Commands::Exec(args)) => ("exec", cmd::exec_detached::execute(args).await),
+        #[cfg(any(unix, windows))]
+        Some(Commands::Submit(args)) => ("submit", cmd::submit::execute(args)),
+        #[cfg(any(unix, windows))]
+        Some(Commands::Wait(args)) => ("wait", cmd::wait::execute(args).await),
+        Some(Commands::Logs(args)) => ("logs", cmd::logs::execute(args).await),
+        #[cfg(any(unix, windows))]
+        Some(Commands::Mcp(args)) => ("mcp", cmd::mcp::execute(args).await),
+        Some(Commands::Status(args)) => ("status", cmd::status::execute(args).await),
+        Some(Commands::Top(args)) => ("top", cmd::top::execute(args).await),
         Some(Commands::Cancel(args)) => ("cancel", cmd::cancel::execute(args).await),
         Some(Commands::Doctor(args)) => ("doctor", cmd::doctor::execute(args).await),
         Some(Commands::Preset(args)) => ("preset", cmd::preset::execute(args).await.map(|()| 0)),
         Some(Commands::Explain(args)) => ("explain", cmd::explain::execute(args)),
+        Some(Commands::Hook(args)) => ("hook", cmd::hook::execute(&args).await),
+        Some(Commands::Init(args)) => ("init", cmd::init::execute(&args)),
         #[cfg(any(unix, windows))]
         Some(Commands::Shim(args)) => ("shim", cmd::shim::execute(&args)),
         None => {

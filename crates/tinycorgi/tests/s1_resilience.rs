@@ -626,7 +626,7 @@ async fn cancel_remote_job_terminates_tree_cleanly() {
     let ready = tmp.path().join("ready");
     let slice = format!("tinycorgi_cancel_{}", std::process::id());
     let daemon = start_daemon_with_env(&sock, &slice, &[]).await;
-    let session = "cancel_tree_owner";
+    let session = "cancel_tree_owner_α";
     let mut job = Command::new(tinycorgi_bin())
         .args(["run", "--no-autostart", "--socket"])
         .arg(&sock)
@@ -640,7 +640,8 @@ async fn cancel_remote_job_terminates_tree_cleanly() {
             "fixture",
         ])
         .arg(&ready)
-        .env("TINYCORGI_SESSION_ID", session)
+        .env("TINYCORGI_SESSION", session)
+        .env("TINYCORGI_SESSION_ID", "legacy_session")
         .env("TINYCORGI_SLICE", &slice)
         .env_remove("TINYCORGI_LEASE")
         .kill_on_drop(true)
@@ -657,10 +658,26 @@ async fn cancel_remote_job_terminates_tree_cleanly() {
     assert!(process_alive(root) && process_alive(descendant));
 
     for (requester, expected) in [("different_session", false), (session, true)] {
+        let response = Command::new(tinycorgi_bin())
+            .args(["status", "--session", "--json", "--socket"])
+            .arg(&sock)
+            .env("TINYCORGI_SESSION", requester)
+            .output()
+            .await
+            .expect("session status");
+        assert!(response.status.success());
+        let scoped: HostStatusSnapshot =
+            serde_json::from_slice(&response.stdout).expect("status JSON");
+        assert_eq!(scoped.running.len(), usize::from(expected));
+        assert_eq!(scoped.locks.len(), usize::from(expected));
+        if expected {
+            assert_eq!(scoped.running[0].lease_id.as_str(), *lease);
+            assert_eq!(scoped.running[0].session_id.as_str(), session);
+        }
         let result = Command::new(tinycorgi_bin())
             .args(["cancel", lease, "--socket"])
             .arg(&sock)
-            .env("TINYCORGI_SESSION_ID", requester)
+            .env("TINYCORGI_SESSION", requester)
             .kill_on_drop(true)
             .output()
             .await

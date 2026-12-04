@@ -1561,11 +1561,15 @@ impl DaemonActor {
             .held_locks
             .iter()
             .filter_map(|(lock, lease_id)| {
-                self.state.running.get(lease_id).map(|lease| HeldLockView {
-                    lock: lock.clone(),
-                    lease_id: lease_id.clone(),
-                    session_id: lease.session_id.clone(),
-                })
+                self.state
+                    .running
+                    .get(lease_id)
+                    .filter(|lease| session_filter.is_none_or(|id| lease.session_id.as_str() == id))
+                    .map(|lease| HeldLockView {
+                        lock: lock.clone(),
+                        lease_id: lease_id.clone(),
+                        session_id: lease.session_id.clone(),
+                    })
             })
             .collect();
 
@@ -1867,6 +1871,9 @@ fn compute_daemon_lease_epoch() -> u32 {
 }
 
 fn sanitize_session_id(raw: &str) -> SessionId {
+    if let Ok(session) = SessionId::try_new(raw) {
+        return session;
+    }
     let cleaned: String = raw
         .bytes()
         .take(120)

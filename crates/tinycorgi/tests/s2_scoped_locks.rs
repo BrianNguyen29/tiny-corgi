@@ -437,13 +437,14 @@ fn assert_holder_lock_scopes(fixture: &ScopedFixture, held: &[HeldLockView]) {
 }
 
 fn assert_scoped_contenders(fixture: &ScopedFixture) {
+    // Give each contender a session head so it receives its own lock wait reason.
     let independent = spawn_managed(
         &fixture.sock,
         &fixture.config,
         &fixture.other_repo,
         &["repo:migrations", "worktree:fixtures"],
         &["/bin/sh", "-c", "exit 0"],
-        &[],
+        &[("TINYCORGI_SESSION", "s2_independent")],
     );
     let repo_contender = spawn_managed(
         &fixture.sock,
@@ -451,7 +452,7 @@ fn assert_scoped_contenders(fixture: &ScopedFixture) {
         &fixture.repo,
         &["repo:migrations"],
         &["/bin/sh", "-c", "exit 0"],
-        &[],
+        &[("TINYCORGI_SESSION", "s2_repo_contender")],
     );
     let subdir_contender = spawn_managed(
         &fixture.sock,
@@ -459,7 +460,7 @@ fn assert_scoped_contenders(fixture: &ScopedFixture) {
         &fixture.nested,
         &["worktree:fixtures"],
         &["/bin/sh", "-c", "exit 0"],
-        &[],
+        &[("TINYCORGI_SESSION", "s2_worktree_contender")],
     );
     let host_contender = spawn_managed(
         &fixture.sock,
@@ -467,7 +468,7 @@ fn assert_scoped_contenders(fixture: &ScopedFixture) {
         &fixture.other_repo,
         &["host:port:5432"],
         &["/bin/sh", "-c", "exit 0"],
-        &[],
+        &[("TINYCORGI_SESSION", "s2_host_contender")],
     );
 
     // A distinct repository may still wait for the cold-start probe slot, but it must never be

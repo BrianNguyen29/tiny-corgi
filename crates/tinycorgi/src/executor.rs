@@ -23,11 +23,14 @@ use tinycorgi_core::ipc::{
     IpcError, LocalIpcStream, connect_local_verified, read_frame, send_and_recv, write_frame,
 };
 use tinycorgi_core::locks::normalize_lock_keys;
+#[cfg(target_os = "macos")]
+use tinycorgi_core::platform::PlatformError;
 use tinycorgi_core::platform::{
     ContainedChild, ContainmentSpec, ContainmentStats, ExitStatusSummary, PlatformBackend,
     PreparedCommand, StatsReader, StdioPolicy, current_backend, process_start_time,
 };
 use tinycorgi_core::scheduler::ratchet_reservation_mb;
+use tinycorgi_core::session::resolve_session;
 use tinycorgi_protocol::{
     ClampedProfileHints, ClientMsg, ContainmentHandle, DaemonMsg, DeadlineCpuWindow,
     DiagnosisPayload, Fingerprint, HostConfig, IngressOrigin, LeaseId, LockKey, Priority,
@@ -89,6 +92,8 @@ pub struct ExecutionRequest {
     /// Recursion level for a PATH shim invocation.
     #[cfg(any(unix, windows))]
     pub shim_depth: Option<u8>,
+    /// Detached job registry entry updated by this executor, if present.
+    pub job_dir: Option<PathBuf>,
 }
 
 /// Executes a command under daemon scheduling and containment, failing open on outage.
@@ -186,6 +191,10 @@ async fn handle_daemon_unavailable(
     cfg: &HostConfig,
     req: &ExecutionRequest,
 ) -> anyhow::Result<i32> {
+    if req.job_dir.is_some() {
+        eprintln!("[tinycorgi] detached execution requires a verified daemon lease");
+        return Ok(1);
+    }
     match cfg.policy.on_daemon_unavailable {
         UnavailablePolicy::Run => {
             eprintln!(
@@ -208,20 +217,22 @@ async fn build_lease_meta(
     backend: &dyn PlatformBackend,
 ) -> anyhow::Result<PreparedLeaseMeta> {
     let cwd_owned = req.cwd.clone();
-    let (repo_id, git_tree_hash, clean_tree, hints) = tokio::task::spawn_blocking(move || {
-        let hash = resolve_git_tree_hash(&cwd_owned);
-        let clean = hash
-            .as_ref()
-            .filter(|_| git_worktree_is_clean(&cwd_owned))
-            .map(|tree| (cwd_owned.clone(), tree.clone()));
-        (
-            resolve_repo_id(&cwd_owned),
-            hash,
-            clean,
-            load_repo_hints(&cwd_owned),
-        )
-    })
-    .await?;
+    let (repo_id, git_tree_hash, clean_tree, hints, session_id) =
+        tokio::task::spawn_blocking(move || {
+            let hash = resolve_git_tree_hash(&cwd_owned);
+            let clean = hash
+                .as_ref()
+                .filter(|_| git_worktree_is_clean(&cwd_owned))
+                .map(|tree| (cwd_owned.clone(), tree.clone()));
+            (
+                resolve_repo_id(&cwd_owned),
+                hash,
+                clean,
+                load_repo_hints(&cwd_owned),
+                resolve_session(&cwd_owned),
+            )
+        })
+        .await?;
 
     if let RepoHintsLoad::Invalid { path, error } = &hints {
         eprintln!(
@@ -261,12 +272,6 @@ async fn build_lease_meta(
         &repo_id,
         &req.cwd,
     );
-    let raw_session = std::env::var("TINYCORGI_SESSION_ID")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("cli_{}", std::process::id()));
-    let session_id = normalize_session_id(&raw_session);
-
     let mut raw_command = Vec::with_capacity(1 + req.raw_args.len());
     raw_command.push(req.program.to_string_lossy().into_owned());
     raw_command.extend(req.raw_args.iter().cloned());
@@ -486,7 +491,7 @@ struct RetryRequest<'a> {
     previous_exit: i32,
 }
 
-type SignalWait = Pin<Box<dyn Future<Output = ()> + Send>>;
+type SignalWait<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
 async fn run_managed(
     stream: LocalIpcStream,
@@ -501,7 +506,15 @@ async fn run_managed(
     let caps = probe_adapter_capabilities(req, &inspected).await;
     let trace_path = JobTrace::path_from_env();
 
-    let mut signals: SignalWait = Box::pin(wait_forward_signal());
+    let mut signals: SignalWait<'_> = match req.job_dir.as_deref() {
+        Some(job_dir) => Box::pin(async move {
+            tokio::select! {
+                () = wait_forward_signal() => {},
+                () = crate::jobs::wait_cancel_request(job_dir) => {},
+            }
+        }),
+        None => Box::pin(wait_forward_signal()),
+    };
     let mut trace = trace_path.clone().map(JobTrace::at_path);
     let first = match run_attempt(
         stream,
@@ -619,7 +632,7 @@ async fn run_attempt(
     socket_path: &Path,
     allow_autostart: bool,
     trace: &mut Option<JobTrace>,
-    signals: &mut SignalWait,
+    signals: &mut SignalWait<'_>,
     retry: Option<RetryRequest<'_>>,
 ) -> anyhow::Result<AttemptOutcome> {
     let requested_at = Instant::now();
@@ -633,17 +646,23 @@ async fn run_attempt(
         trace,
         retry.map(|request| request.plan.queue_reserve),
     );
-    let grant = if let Some(retry) = retry {
+    let grant = if retry.is_some() || req.job_dir.is_some() {
+        let cancelled = retry.map_or(crate::jobs::CANCELLED_EXIT_CODE, |retry| {
+            retry.previous_exit
+        });
         tokio::select! {
             biased;
-            () = &mut *signals => return Ok(AttemptOutcome::Finished(retry.previous_exit)),
+            () = &mut *signals => return Ok(AttemptOutcome::Finished(cancelled)),
             grant = negotiation => grant,
         }
     } else {
         negotiation.await
     };
     let granted = match grant {
-        Ok(LeaseNegotiation::Granted(granted)) => granted,
+        Ok(LeaseNegotiation::Granted(granted)) => {
+            crate::jobs::record_grant(req.job_dir.as_deref(), &granted.lease_id);
+            granted
+        }
         Ok(LeaseNegotiation::Rejected {
             reason,
             exit_code_suggestion,
@@ -729,7 +748,7 @@ async fn run_granted_attempt(
     socket_path: &Path,
     allow_autostart: bool,
     trace: &mut Option<JobTrace>,
-    signals: &mut SignalWait,
+    signals: &mut SignalWait<'_>,
     retry: Option<RetryRequest<'_>>,
     granted: GrantedLease,
     mut invocation: PreparedInvocation,
@@ -776,6 +795,9 @@ async fn run_granted_attempt(
         trace.mark_workload_started();
     }
     let handle = child.handle().clone();
+    #[cfg(target_os = "macos")]
+    let mut active_stream = Some(stream);
+    #[cfg(not(target_os = "macos"))]
     let mut active_stream = announce_attachment(stream, &granted.lease_id, &handle).await;
 
     let mut reannounce_ctx = ReannounceContext {
@@ -1039,7 +1061,7 @@ async fn supervise_child(
     ctx: &mut ReannounceContext,
     kill_grace: Duration,
     trace: &mut Option<JobTrace>,
-    signals: &mut SignalWait,
+    signals: &mut SignalWait<'_>,
 ) -> anyhow::Result<((ExitStatusSummary, ContainmentStats), bool, bool)> {
     let stats_reader = child.stats_reader();
     let retry_deadline = ctx.retry_deadline;
@@ -1206,6 +1228,7 @@ async fn try_reconnect_and_reannounce(
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 async fn announce_attachment(
     mut stream: LocalIpcStream,
     lease_id: &LeaseId,
@@ -1222,8 +1245,53 @@ async fn announce_attachment(
     Some(stream)
 }
 
+#[cfg(target_os = "macos")]
+async fn confirm_pre_exec_attachment(
+    stream: &mut LocalIpcStream,
+    lease_id: LeaseId,
+    handle: ContainmentHandle,
+) -> Result<(), PlatformError> {
+    // The daemon dispatches these frames on the same connection in order. A successful
+    // heartbeat confirms the actor processed the preceding attachment for the active lease.
+    let response = timeout(DAEMON_RESPONSE_TIMEOUT, async {
+        write_frame(
+            stream,
+            &ClientMsg::Attached {
+                lease_id: lease_id.clone(),
+                handle,
+            },
+        )
+        .await?;
+        send_and_recv(
+            stream,
+            &ClientMsg::Heartbeat {
+                lease_id,
+                usage_mb: 0,
+                cpu_pct: 0.0,
+            },
+        )
+        .await
+    })
+    .await;
+    match response {
+        Ok(Ok(DaemonMsg::HeartbeatAck {
+            should_cancel: false,
+            ..
+        })) => Ok(()),
+        Ok(Ok(DaemonMsg::HeartbeatAck { cancel_reason, .. })) => {
+            Err(PlatformError::ContainmentSetupFailed(
+                cancel_reason
+                    .unwrap_or_else(|| "lease cancelled before Darwin workload launch".into()),
+            ))
+        }
+        _ => Err(PlatformError::ContainmentSetupFailed(
+            "daemon did not confirm Darwin attachment".into(),
+        )),
+    }
+}
+
 async fn spawn_managed(
-    backend: &dyn PlatformBackend,
+    #[cfg_attr(target_os = "macos", allow(unused_variables))] backend: &dyn PlatformBackend,
     invocation: PreparedInvocation,
     stream: &mut LocalIpcStream,
     trace: &mut Option<JobTrace>,
@@ -1235,6 +1303,15 @@ async fn spawn_managed(
         raw_arg,
     } = invocation;
     let lease_id = spec.lease_id.clone();
+    #[cfg(target_os = "macos")]
+    let spawned = {
+        debug_assert!(raw_arg.is_none());
+        tinycorgi_core::platform::spawn_after_attachment(prepared, spec, |handle| {
+            confirm_pre_exec_attachment(stream, lease_id.clone(), handle)
+        })
+        .await
+    };
+    #[cfg(not(target_os = "macos"))]
     let spawned = match raw_arg {
         Some(raw_arg) => {
             backend
@@ -1390,7 +1467,7 @@ async fn probe_adapter_capabilities(
     AdapterCapabilities::default()
 }
 
-async fn connect_or_autostart(
+pub(crate) async fn connect_or_autostart(
     socket_path: &Path,
     allow_autostart: bool,
     config_path: Option<&Path>,
@@ -1516,21 +1593,6 @@ fn parse_locks(raw_locks: &[String]) -> anyhow::Result<Vec<LockKey>> {
         .iter()
         .map(|s| LockKey::try_new(s.clone()).map_err(anyhow::Error::from))
         .collect()
-}
-
-pub(crate) fn normalize_session_id(raw: &str) -> SessionId {
-    let cleaned: String = raw
-        .bytes()
-        .take(120)
-        .filter(|b| !b.is_ascii_control() && !b.is_ascii_whitespace())
-        .map(char::from)
-        .collect();
-    SessionId::try_new(if cleaned.is_empty() {
-        format!("cli_{}", std::process::id())
-    } else {
-        cleaned
-    })
-    .unwrap_or_else(|_| SessionId::try_new("cli_default").unwrap_or_else(|_| unreachable!()))
 }
 
 fn client_heartbeat_interval() -> Duration {

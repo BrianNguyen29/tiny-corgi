@@ -31,30 +31,39 @@ impl FallbackBackend {
         &self,
         cmd: PreparedCommand,
     ) -> Result<ContainedChild, PlatformError> {
-        tokio::task::spawn_blocking(move || spawn_process_group_sync(&cmd))
-            .await
-            .map_err(|err| {
-                PlatformError::SpawnFailed(format!("spawn_blocking join error: {err}"))
-            })?
+        spawn_process_group_async(build_std_command(&cmd)).await
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) async fn spawn_darwin_process_group(
+        &self,
+        cmd: PreparedCommand,
+        utility: bool,
+    ) -> Result<ContainedChild, PlatformError> {
+        if !utility {
+            return self.spawn_process_group(cmd).await;
+        }
+        let mut command = super::macos::utility_command(&cmd.program);
+        apply_invocation(&mut command, &cmd);
+        spawn_process_group_async(command).await
     }
 }
 
-fn spawn_process_group_sync(cmd: &PreparedCommand) -> Result<ContainedChild, PlatformError> {
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut std_cmd = build_std_command(cmd);
+async fn spawn_process_group_async(
+    command: std::process::Command,
+) -> Result<ContainedChild, PlatformError> {
+    tokio::task::spawn_blocking(move || spawn_process_group_sync(command))
+        .await
+        .map_err(|err| PlatformError::SpawnFailed(format!("spawn_blocking join error: {err}")))?
+}
+
+fn spawn_process_group_sync(
+    #[cfg_attr(not(unix), allow(unused_mut))] mut std_cmd: std::process::Command,
+) -> Result<ContainedChild, PlatformError> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // SAFETY: `libc::setpgid(0, 0)` is async-signal-safe per POSIX.1-2008 and allocates
-        // no memory or locks between `fork` and `execve`.
-        unsafe {
-            std_cmd.pre_exec(|| {
-                if libc::setpgid(0, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        std_cmd.process_group(0);
     }
 
     let mut tokio_cmd = Command::from(std_cmd);
@@ -65,7 +74,18 @@ fn spawn_process_group_sync(cmd: &PreparedCommand) -> Result<ContainedChild, Pla
     let root_pid = child.id().ok_or_else(|| {
         PlatformError::ContainmentSetupFailed("spawned child has no OS PID".to_string())
     })?;
-    let start_time_ticks = read_process_start_time(root_pid);
+    Ok(process_group_child(
+        child,
+        root_pid,
+        read_process_start_time(root_pid),
+    ))
+}
+
+pub(super) fn process_group_child(
+    child: tokio::process::Child,
+    root_pid: u32,
+    start_time_ticks: u64,
+) -> ContainedChild {
     let handle = ContainmentHandle::ProcessGroup {
         pgid: root_pid,
         root_pid,
@@ -74,12 +94,12 @@ fn spawn_process_group_sync(cmd: &PreparedCommand) -> Result<ContainedChild, Pla
 
     let tracker = SysinfoTracker::spawn(root_pid);
     let stats_reader: Arc<dyn StatsReader> = Arc::clone(&tracker) as Arc<dyn StatsReader>;
-    Ok(ContainedChild::new(
+    ContainedChild::new(
         child,
         handle,
         Box::new(SharedSysinfoTracker(tracker)),
         stats_reader,
-    ))
+    )
 }
 
 #[async_trait]
@@ -128,6 +148,11 @@ impl PlatformBackend for FallbackBackend {
 
 pub(crate) fn build_std_command(cmd: &PreparedCommand) -> std::process::Command {
     let mut std_cmd = std::process::Command::new(&cmd.program);
+    apply_invocation(&mut std_cmd, cmd);
+    std_cmd
+}
+
+pub(super) fn apply_invocation(std_cmd: &mut std::process::Command, cmd: &PreparedCommand) {
     std_cmd.args(&cmd.args);
     std_cmd.current_dir(&cmd.cwd);
     for (k, v) in &cmd.env_overrides {
@@ -159,7 +184,6 @@ pub(crate) fn build_std_command(cmd: &PreparedCommand) -> std::process::Command 
                 .stderr(Stdio::piped());
         }
     }
-    std_cmd
 }
 
 pub(crate) fn sample_sysinfo_pressure() -> Result<HostPressureSample, PlatformError> {
@@ -198,16 +222,23 @@ pub(crate) fn read_process_start_time(pid: u32) -> u64 {
         return ticks;
     }
 
-    let Ok(mut sys) = System::new() else {
-        return 0;
-    };
-    let target = Pid::from_u32(pid);
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[target]),
-        false,
-        ProcessRefreshKind::nothing(),
-    );
-    sys.process(target).map_or(0, sysinfo::Process::start_time)
+    #[cfg(target_os = "macos")]
+    {
+        super::macos::process_start_time(pid).unwrap_or(0)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let Ok(mut sys) = System::new() else {
+            return 0;
+        };
+        let target = Pid::from_u32(pid);
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[target]),
+            false,
+            ProcessRefreshKind::nothing(),
+        );
+        sys.process(target).map_or(0, sysinfo::Process::start_time)
+    }
 }
 
 #[cfg_attr(not(unix), allow(clippy::unused_async))]
@@ -217,7 +248,7 @@ pub(crate) async fn terminate_process_group_handle(
 ) -> Result<(), PlatformError> {
     #[cfg(unix)]
     {
-        if let Some(pgid) = signal_process_group(handle, grace, false).await? {
+        if let Some(pgid) = signal_process_group(handle, grace).await? {
             confirm_process_group_empty(pgid).await?;
         }
         Ok(())
@@ -236,7 +267,6 @@ pub(crate) async fn terminate_process_group_handle(
 async fn signal_process_group(
     handle: &ContainmentHandle,
     grace: Duration,
-    verify_after_denied_kill: bool,
 ) -> Result<Option<nix::unistd::Pid>, PlatformError> {
     use nix::errno::Errno;
     use nix::sys::signal::{Signal, killpg};
@@ -278,9 +308,10 @@ async fn signal_process_group(
         }
         match killpg(nix_pgid, signal) {
             Ok(()) | Err(Errno::ESRCH) => Ok(()),
-            // Darwin may deny a signal to a group containing only the unreaped root.
-            // Still require the caller to prove the group is empty after reaping it.
-            Err(Errno::EPERM) if verify_after_denied_kill && signal == Signal::SIGKILL => Ok(()),
+            // Darwin can deny signals to groups containing only zombies. The caller
+            // still verifies that no live group members remain before releasing the lease.
+            #[cfg(target_os = "macos")]
+            Err(Errno::EPERM) => Ok(()),
             Err(err) => Err(PlatformError::TerminateFailed(format!(
                 "killpg {signal} failed for pgid {pgid}: {err}"
             ))),
@@ -315,7 +346,7 @@ pub(super) async fn terminate_process_group_child(
 ) -> Result<std::process::ExitStatus, PlatformError> {
     // Keep the root PID reserved through the final signal. The subsequent probe only
     // observes the group, so the root can be reaped without risking a signal to a reused PGID.
-    let remaining = signal_process_group(child.handle(), grace, true).await?;
+    let remaining = signal_process_group(child.handle(), grace).await?;
     if let Some(pgid) = remaining {
         let (status, ()) =
             tokio::try_join!(child.wait_for_exit(), confirm_process_group_empty(pgid))?;
@@ -345,6 +376,13 @@ async fn wait_for_empty_process_group(
         // Linux still reports a group containing only unreaped zombies as present.
         #[cfg(target_os = "linux")]
         if !tokio::task::spawn_blocking(move || linux_group_has_live_members(pgid.as_raw()))
+            .await
+            .map_err(|err| PlatformError::TerminateFailed(err.to_string()))??
+        {
+            return Ok(true);
+        }
+        #[cfg(target_os = "macos")]
+        if !tokio::task::spawn_blocking(move || super::macos::group_has_live_members(pgid.as_raw()))
             .await
             .map_err(|err| PlatformError::TerminateFailed(err.to_string()))??
         {
@@ -404,31 +442,28 @@ impl SysinfoTracker {
 
         let cloned = Arc::clone(&tracker);
         let worker = tokio::task::spawn_blocking(move || {
+            #[cfg(not(target_os = "macos"))]
             let Ok(mut sys) = System::new() else {
                 return;
             };
-            let target = Pid::from_u32(root_pid);
             loop {
-                sys.refresh_processes_specifics(
-                    ProcessesToUpdate::All,
-                    true,
-                    ProcessRefreshKind::nothing().with_memory(),
-                );
-                let bytes: u64 = sys
-                    .processes()
-                    .values()
-                    .filter(|proc_info| {
-                        proc_info.pid() == target || proc_info.parent() == Some(target)
-                    })
-                    .map(sysinfo::Process::memory)
-                    .sum();
-                let mb = bytes.div_ceil(1024 * 1024);
-                if let Ok(mut guard) = cloned.stats.lock() {
+                #[cfg(target_os = "macos")]
+                let bytes = super::macos::group_footprint_bytes(root_pid);
+                #[cfg(not(target_os = "macos"))]
+                let bytes = Some(sample_process_memory(&mut sys, root_pid));
+                if let Some(bytes) = bytes
+                    && let Ok(mut guard) = cloned.stats.lock()
+                {
+                    let mb = bytes.div_ceil(1024 * 1024);
                     guard.current_mb = mb;
                     guard.peak_mb = Some(guard.peak_mb.unwrap_or(0).max(mb));
                 }
+                #[cfg(target_os = "macos")]
+                let interval = Duration::from_secs(1);
+                #[cfg(not(target_os = "macos"))]
+                let interval = Duration::from_millis(250);
                 if !matches!(
-                    stop_rx.recv_timeout(Duration::from_millis(250)),
+                    stop_rx.recv_timeout(interval),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout)
                 ) {
                     break;
@@ -440,6 +475,21 @@ impl SysinfoTracker {
         }
         tracker
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sample_process_memory(sys: &mut System, root_pid: u32) -> u64 {
+    let target = Pid::from_u32(root_pid);
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_memory(),
+    );
+    sys.processes()
+        .values()
+        .filter(|proc_info| proc_info.pid() == target || proc_info.parent() == Some(target))
+        .map(sysinfo::Process::memory)
+        .sum()
 }
 
 impl StatsReader for SysinfoTracker {
