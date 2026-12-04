@@ -280,12 +280,17 @@ fn available_memory_mb() -> Result<u64, PlatformError> {
         mach_port_deallocate(libc::mach_task_self(), host);
         (result, libc::sysconf(libc::_SC_PAGESIZE))
     };
-    if result != libc::KERN_SUCCESS || count < libc::HOST_VM_INFO64_COUNT || page_size <= 0 {
+    // A kernel can return an older revision than libc's buffer. The counts we consume
+    // are in the common prefix; `count` is expressed in Mach integer-sized words.
+    const REQUIRED_BYTES: usize = std::mem::offset_of!(libc::vm_statistics64, inactive_count)
+        + size_of::<libc::natural_t>();
+    let returned_bytes = count as usize * size_of::<libc::integer_t>();
+    if result != libc::KERN_SUCCESS || returned_bytes < REQUIRED_BYTES || page_size <= 0 {
         return Err(PlatformError::PressureProbeFailed(format!(
-            "Darwin VM statistics unavailable ({result})"
+            "Darwin VM statistics unavailable ({result}, {count} words, page size {page_size})"
         )));
     }
-    // SAFETY: host_statistics64 succeeded and returned the complete zero-initialized structure.
+    // SAFETY: The buffer was zero-initialized and the kernel returned the fields read below.
     let stats = unsafe { stats.assume_init() };
     // Free already includes speculative pages. Inactive pages can be reclaimed under pressure.
     let pages = u64::from(stats.free_count) + u64::from(stats.inactive_count);
