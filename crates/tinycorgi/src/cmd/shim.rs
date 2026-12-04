@@ -217,12 +217,15 @@ pub(crate) fn first_runner_on_path(name: &str, directories: &[PathBuf]) -> Optio
         let suffixes = cmd_policy::pathext_suffixes(std::env::var_os("PATHEXT").as_deref());
         cmd_policy::pathext_candidates(name, &suffixes)
     };
-    directories.iter().find_map(|directory| {
+    let runner = directories.iter().find_map(|directory| {
         candidates
             .iter()
             .map(|name| directory.join(name))
             .find(|path| is_executable_file(path))
-    })
+    });
+    #[cfg(windows)]
+    let runner = runner.map(imp::with_runner_filename_case);
+    runner
 }
 
 /// Whether `path` is a shim link owned by the tinycorgi binary running this process.

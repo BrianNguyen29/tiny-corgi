@@ -81,7 +81,7 @@ pub(super) fn locate_real_runner(name: &str, executable: &Path) -> anyhow::Resul
 }
 
 /// Keeps the spelling a direct launch uses, including the suffix passed in argv[0].
-fn with_runner_filename_case(mut path: PathBuf) -> PathBuf {
+pub(super) fn with_runner_filename_case(mut path: PathBuf) -> PathBuf {
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut data = WIN32_FIND_DATAW::default();
     // SAFETY: `wide` is NUL-terminated and `data` is valid writable storage.
