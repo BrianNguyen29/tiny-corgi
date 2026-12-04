@@ -1,0 +1,30 @@
+name: macOS L2 validation
+
+on:
+  push:
+    branches: [validation/m3-darwin-ev050]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  darwin:
+    runs-on: macos-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Record the runner and source revision
+        run: |
+          sw_vers
+          uname -m
+          git rev-parse HEAD
+          rustc -Vv
+      - name: Run the native L2 capability, QoS, IPC, and process-group tests
+        run: cargo test --locked --package tinycorgi-core macos_ -- --nocapture --test-threads=1
+      - name: Kill a client before the attachment acknowledgement
+        run: cargo test --locked --package tinycorgi --test macos_launch_gate -- --nocapture
+      - name: Check actual daemon admission and run
+        run: cargo test --locked --package tinycorgi --test cli_e2e e2e_run_cargo_pytest_vitest_under_daemon -- --exact --nocapture
+      - name: Check Codex and Cursor shell hooks with real shims
+        run: cargo test --locked --package tinycorgi --test s3_hooks -- --test-threads=1
