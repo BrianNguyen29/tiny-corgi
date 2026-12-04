@@ -164,26 +164,11 @@ fn test_slice(sock_path: &Path) -> String {
 }
 
 #[cfg(unix)]
-async fn start_test_daemon(sock_path: &Path) -> tokio::process::Child {
-    start_test_daemon_with_config(sock_path, None).await
-}
-
-#[cfg(unix)]
-async fn start_test_daemon_with_config(
-    sock_path: &Path,
-    config: Option<&Path>,
-) -> tokio::process::Child {
-    let mut command = tokio::process::Command::new(tinycorgi_bin());
-    if let Some(config) = config {
-        command
-            .arg("daemon")
-            .arg("--config")
-            .arg(config)
-            .arg("--socket");
-    } else {
-        command.args(["daemon", "--socket"]);
-    }
-    let daemon_child = command
+async fn start_test_daemon_with_config(sock_path: &Path, config: &Path) -> tokio::process::Child {
+    let daemon_child = tokio::process::Command::new(tinycorgi_bin())
+        .args(["daemon", "--config"])
+        .arg(config)
+        .arg("--socket")
         .arg(sock_path)
         .env("TINYCORGI_DB", sock_path.with_extension("db"))
         .env("TINYCORGI_SLICE", test_slice(sock_path))
@@ -252,7 +237,7 @@ async fn explain_json_matches_schema_contract() {
         "[host]\nmemory_reserve_mb = 256\nunknown_job_mb = 256\n",
     )
     .expect("write isolated test config");
-    let daemon = start_test_daemon_with_config(&socket, Some(&config)).await;
+    let daemon = start_test_daemon_with_config(&socket, &config).await;
     let workload = timeout_output(tokio::process::Command::new(tinycorgi_bin())
         .args(["run", "--max-workers", "1", "--no-autostart", "--socket"])
         .arg(&socket)
@@ -314,7 +299,7 @@ async fn failed_contained_launch_is_explainable_after_owner_exits() {
         "[host]\nmemory_reserve_mb = 256\nunknown_job_mb = 256\n",
     )
     .expect("write isolated host config");
-    let daemon = start_test_daemon_with_config(&socket, Some(&config)).await;
+    let daemon = start_test_daemon_with_config(&socket, &config).await;
     let workload = timeout_output(
         tokio::process::Command::new(tinycorgi_bin())
             .args(["run", "--no-autostart", "--socket"])
@@ -388,7 +373,7 @@ async fn shim_manages_cargo_and_preserves_explicit_workers() {
             .status
             .success()
     );
-    let daemon = start_test_daemon_with_config(&socket, Some(&config)).await;
+    let daemon = start_test_daemon_with_config(&socket, &config).await;
     let path = std::env::join_paths([shims.clone(), real]).expect("fixture PATH");
     let output = timeout_output(
         tokio::process::Command::new(shims.join("cargo"))
@@ -571,8 +556,14 @@ async fn verify_pytest_and_vitest_runs(tmp: &Path, sock_path: &Path) {
 async fn e2e_run_cargo_pytest_vitest_under_daemon() {
     let tmp = TempDir::new().expect("tempdir");
     let sock_path = tmp.path().join("run").join("sock");
-
-    let daemon_child = start_test_daemon(&sock_path).await;
+    let config = tmp.path().join("host.toml");
+    // Give the tiny compiler fixture room on small hosted VMs without changing host defaults.
+    fs::write(
+        &config,
+        "[host]\nmemory_reserve_mb = 256\nunknown_job_mb = 256\n",
+    )
+    .expect("write isolated host policy");
+    let daemon_child = start_test_daemon_with_config(&sock_path, &config).await;
     verify_cargo_run(tmp.path(), &sock_path).await;
     verify_pytest_and_vitest_runs(tmp.path(), &sock_path).await;
 
