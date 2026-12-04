@@ -23,6 +23,7 @@ const CONSOLE_READY: &str = "TINYCORGI_WINDOWS_SHIM_CONSOLE_READY";
 const BATCH_FIXTURE: &str = "TINYCORGI_WINDOWS_BATCH_FIXTURE";
 const BATCH_MARKER: &str = "TINYCORGI_WINDOWS_BATCH_MARKER";
 const BATCH_RELEASE: &str = "TINYCORGI_WINDOWS_BATCH_RELEASE";
+const ARGV0_FIXTURE: &str = "TINYCORGI_WINDOWS_ARGV0_FIXTURE";
 
 fn tinycorgi() -> Command {
     Command::new(env!("CARGO_BIN_EXE_tinycorgi"))
@@ -129,6 +130,47 @@ async fn exercise_console_passthrough(test_exe: &Path) {
         .expect("shim returned within a second")
         .expect("wait for shim");
     assert_eq!(status.code(), Some(42));
+}
+
+#[test]
+fn shim_windows_preserves_runner_filename_case() {
+    if std::env::var_os(ARGV0_FIXTURE).is_some() {
+        let argv0 = std::env::args_os().next().expect("argv0");
+        assert_eq!(
+            Path::new(&argv0).file_name().and_then(|name| name.to_str()),
+            Some("Pytest.eXe")
+        );
+        return;
+    }
+
+    let sandbox = tempdir();
+    let shims = sandbox.path().join("shims");
+    let real = sandbox.path().join("real");
+    fs::create_dir(&real).expect("runner directory");
+    fs::copy(
+        std::env::current_exe().expect("test binary"),
+        real.join("Pytest.eXe"),
+    )
+    .expect("runner binary");
+    install(&shims);
+
+    let output = Command::new(shim(&shims, "pytest"))
+        .args(["--exact", "shim_windows_preserves_runner_filename_case"])
+        .env(
+            "PATH",
+            std::env::join_paths([&shims, &real]).expect("fixture PATH"),
+        )
+        .env("PATHEXT", ".EXE;.CMD")
+        .env("TINYCORGI_LEASE", "tc_filename_fixture")
+        .env_remove("TINYCORGI_SHIM_DEPTH")
+        .env(ARGV0_FIXTURE, "1")
+        .output()
+        .expect("launch runner via shim");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
 }
 
 fn install(dir: &Path) {
