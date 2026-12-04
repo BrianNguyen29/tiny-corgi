@@ -8,12 +8,13 @@ on:
 permissions:
   contents: read
 
+env:
+  SOURCE_REF: 3d2d44b35f9ac14929bda746b93041668522383c
+
 jobs:
   linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    env:
-      SOURCE_REF: d26630e281585f29e9cb5aa8e98617b48c52643e
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -43,8 +44,6 @@ jobs:
   windows:
     runs-on: windows-2025
     timeout-minutes: 24
-    env:
-      SOURCE_REF: d26630e281585f29e9cb5aa8e98617b48c52643e
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
