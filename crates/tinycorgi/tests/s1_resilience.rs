@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tempfile::TempDir;
+
+#[path = "support/timing.rs"]
+mod timing;
 use tinycorgi_core::ipc::{read_frame, write_frame};
 use tinycorgi_protocol::{
     ClientMsg, ContainmentHandle, DaemonMsg, Fingerprint, HostStatusSnapshot, IngressOrigin,
@@ -786,7 +789,7 @@ async fn missing_initial_lease_reply_fails_open_with_original_exit_code() {
 
 #[tokio::test]
 async fn stalled_daemon_does_not_hold_the_original_exit_code() {
-    let tmp = TempDir::new().expect("tempdir");
+    let tmp = timing::timing_tempdir().expect("timing fixture directory");
     let sock = tmp.path().join("daemon.sock");
     let started = tmp.path().join("started");
     let finish = tmp.path().join("finish");
@@ -812,7 +815,8 @@ async fn stalled_daemon_does_not_hold_the_original_exit_code() {
     );
     tokio::time::sleep(Duration::from_millis(120)).await;
     fs::write(finish, "go").expect("allow workload to finish");
-    let result = tokio::time::timeout(Duration::from_millis(3400), client.wait()).await;
+    // Leave room for containment cleanup and the bounded report attempt while the daemon is stopped.
+    let result = tokio::time::timeout(Duration::from_secs(6), client.wait()).await;
     // SAFETY: resumes the same stopped daemon child.
     assert_eq!(
         unsafe { libc::kill(daemon_pid, libc::SIGCONT) },

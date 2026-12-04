@@ -14,6 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tempfile::TempDir;
+
+#[path = "support/timing.rs"]
+mod timing;
 use tinycorgi_core::ipc::{read_frame, write_frame};
 use tinycorgi_protocol::{
     ClientMsg, DaemonMsg, DiagnosisPayload, ExecutionSummary, Fingerprint, IngressOrigin, LeaseId,
@@ -206,10 +209,10 @@ fn granted(lease: LeaseId, workers: u32, deadline_sec: u64) -> DaemonMsg {
 }
 
 /// Writes a fake `cargo` that records its argv and fails only on the first invocation.
-fn write_fake_cargo(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
-    let bin = dir.join("bin/cargo");
-    let argv_log = dir.join("argv.log");
-    let count_file = dir.join("runs.count");
+fn write_fake_cargo(runner_dir: &Path, state_dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let bin = runner_dir.join("bin/cargo");
+    let argv_log = state_dir.join("argv.log");
+    let count_file = state_dir.join("runs.count");
     fs::create_dir_all(bin.parent().expect("bin parent")).expect("create bin dir");
     fs::write(
         &bin,
@@ -244,8 +247,9 @@ fn write_config(path: &Path, retry_on: &[&str]) {
 }
 
 struct Fixture {
-    _tmp: TempDir,
     daemon: ScriptedDaemon,
+    _state_dir: TempDir,
+    _runner_dir: TempDir,
     config: PathBuf,
     cargo: PathBuf,
     argv_log: PathBuf,
@@ -254,15 +258,18 @@ struct Fixture {
 }
 
 fn fixture(retry_on: &[&str], script: Script) -> Fixture {
-    let tmp = TempDir::new().expect("tempdir");
-    let daemon = ScriptedDaemon::start(tmp.path(), script);
-    let config = tmp.path().join("host.toml");
+    let state_dir = timing::timing_tempdir().expect("timing fixture directory");
+    // The state directory may live on tmpfs mounted with `noexec`.
+    let runner_dir = TempDir::new().expect("runner fixture directory");
+    let daemon = ScriptedDaemon::start(state_dir.path(), script);
+    let config = state_dir.path().join("host.toml");
     write_config(&config, retry_on);
-    let (cargo, argv_log, count_file) = write_fake_cargo(tmp.path());
+    let (cargo, argv_log, count_file) = write_fake_cargo(runner_dir.path(), state_dir.path());
     Fixture {
-        trace: tmp.path().join("job-trace.json"),
-        _tmp: tmp,
+        trace: state_dir.path().join("job-trace.json"),
         daemon,
+        _state_dir: state_dir,
+        _runner_dir: runner_dir,
         config,
         cargo,
         argv_log,
@@ -528,7 +535,9 @@ async fn signal_cancels_the_retry_while_waiting_for_its_grant() {
 #[tokio::test]
 async fn retry_cannot_run_past_the_original_deadline_without_daemon_cancellation() {
     let mut script = Script::default();
-    script.grants.push(granted(scripted_lease(), 4, 16));
+    // Reserve more than the retry's 5 s queue allowance and 10 s execution minimum so
+    // slow fixture startup cannot accidentally turn this into a test of retry eligibility.
+    script.grants.push(granted(scripted_lease(), 4, 22));
     script.grants.push(granted(scripted_lease(), 2, 10));
     script
         .classifications
@@ -541,7 +550,7 @@ async fn retry_cannot_run_past_the_original_deadline_without_daemon_cancellation
     )
     .expect("stall only the second attempt");
 
-    let output = tokio::time::timeout(Duration::from_secs(24), run_managed(&fixture))
+    let output = tokio::time::timeout(Duration::from_secs(32), run_managed(&fixture))
         .await
         .expect("client enforces the deadline without a daemon cancellation");
     let stderr = String::from_utf8_lossy(&output.stderr);

@@ -1847,8 +1847,20 @@ fn recommend_for_outcome(outcome: OutcomeClass, workers: u32) -> RecommendedActi
             message: "Memory peak exceeded 1.5x historical p90; inspect recent memory allocations."
                 .to_string(),
         },
+        OutcomeClass::OomKilledEnvironmentalPressure if workers <= 1 => RecommendedAction {
+            action_type: RecommendedActionType::None,
+            suggested_workers: None,
+            suggested_locks: Vec::new(),
+            message: "The workload is already at the minimum worker count. Wait for memory pressure to ease or check the effective memory limit before retrying.".into(),
+        },
+        OutcomeClass::OomKilledUnknown if workers <= 1 => RecommendedAction {
+            action_type: RecommendedActionType::None,
+            suggested_workers: None,
+            suggested_locks: Vec::new(),
+            message: "The workload is already at the minimum worker count. Review the OOM evidence and compare it with prior runs before retrying.".into(),
+        },
         OutcomeClass::OomKilledEnvironmentalPressure | OutcomeClass::OomKilledUnknown => {
-            let reduced = (workers / 2).max(1);
+            let reduced = workers / 2;
             RecommendedAction {
                 action_type: RecommendedActionType::RetryWithFewerWorkers,
                 suggested_workers: Some(reduced),
@@ -2145,8 +2157,8 @@ fn unix_timestamp_secs() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{OutcomeClass, classify_oom, deadline_cpu_guidance};
-    use tinycorgi_protocol::DeadlineCpuWindow;
+    use super::{OutcomeClass, classify_oom, deadline_cpu_guidance, recommend_for_outcome};
+    use tinycorgi_protocol::{DeadlineCpuWindow, RecommendedActionType};
 
     #[test]
     fn timeout_guidance_requires_cpu_evidence_for_its_specific_claim() {
@@ -2181,6 +2193,32 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn oom_worker_recommendation_requires_a_smaller_allocation() {
+        for (outcome, guidance) in [
+            (
+                OutcomeClass::OomKilledEnvironmentalPressure,
+                "effective memory limit",
+            ),
+            (OutcomeClass::OomKilledUnknown, "OOM evidence"),
+        ] {
+            for workers in [0, 1] {
+                let action = recommend_for_outcome(outcome, workers);
+                assert_eq!(action.action_type, RecommendedActionType::None);
+                assert_eq!(action.suggested_workers, None);
+                assert!(action.message.contains(guidance));
+            }
+            for workers in [2, 3, 4, u32::MAX] {
+                let action = recommend_for_outcome(outcome, workers);
+                assert_eq!(
+                    action.action_type,
+                    RecommendedActionType::RetryWithFewerWorkers
+                );
+                assert_eq!(action.suggested_workers, Some(workers / 2));
+            }
+        }
     }
 
     #[test]
