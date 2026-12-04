@@ -336,11 +336,12 @@ fn process_info(pid: libc::pid_t) -> io::Result<libc::proc_bsdinfo> {
     let mut info = MaybeUninit::<libc::proc_bsdinfo>::zeroed();
     let size = i32::try_from(size_of::<libc::proc_bsdinfo>()).map_err(io::Error::other)?;
     // SAFETY: The output is writable for the exact buffer size passed to libproc.
+    // A nonzero argument includes zombies, whose PIDs remain reserved until reaped.
     let read = unsafe {
         libc::proc_pidinfo(
             pid,
             libc::PROC_PIDTBSDINFO,
-            0,
+            1,
             info.as_mut_ptr().cast(),
             size,
         )
@@ -501,7 +502,8 @@ mod tests {
         command
             .args
             .extend(["darwin-fixture".into(), marker.display().to_string()]);
-        let mut child = spawn_after_attachment(command, spec, |handle| async {
+        let marker_path = &marker;
+        let mut child = spawn_after_attachment(command, spec, |handle| async move {
             let ContainmentHandle::ProcessGroup {
                 root_pid,
                 start_time_ticks,
@@ -511,7 +513,7 @@ mod tests {
                 panic!("expected Darwin group handle");
             };
             assert_eq!(process_start_time(root_pid), Some(start_time_ticks));
-            assert!(!marker.exists());
+            assert!(!marker_path.exists());
             Ok(())
         })
         .await

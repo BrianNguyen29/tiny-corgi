@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+use sysinfo::System;
+#[cfg(not(target_os = "macos"))]
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate};
 use tinycorgi_protocol::{CapabilityLevel, ContainmentHandle, PlatformCapabilities};
 use tokio::process::Command;
 
