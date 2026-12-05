@@ -54,7 +54,8 @@ ssh-keygen -q -t ed25519 -N '' -f "$vm/guest"
 printf 'instance-id: tc-ev058\nlocal-hostname: tc-ev058\n' > "$vm/meta-data"
 genisoimage -quiet -output "$vm/seed.iso" -volid cidata -joliet -rock "$vm/user-data" "$vm/meta-data"
 qemu-img create -f qcow2 -F qcow2 -b "$vm/$image" "$vm/guest.qcow2" 8G
-sudo -n qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 2 -m 3584 \
+sudo -n chgrp "$(id -gn)" /dev/kvm
+qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 2 -m 3584 \
     -display none -vga none -smbios type=1,serial=ds=nocloud \
     -drive "file=$vm/guest.qcow2,if=virtio,format=qcow2" \
     -drive "file=$vm/seed.iso,if=virtio,format=raw,readonly=on" \
@@ -68,9 +69,8 @@ guest=(ssh -T -p "$port" "${opts[@]}" pressure@127.0.0.1)
 cleanup() {
     if [[ -f "$vm/qemu.pid" ]]; then
         timeout 10 "${guest[@]}" 'sudo -n systemctl poweroff' || true
-        if [[ -f "$vm/qemu.pid" ]]; then sudo -n kill -TERM "$(<"$vm/qemu.pid")" 2>/dev/null || true; fi
+        if [[ -f "$vm/qemu.pid" ]]; then kill -TERM "$(<"$vm/qemu.pid")" 2>/dev/null || true; fi
     fi
-    if [[ -f "$out/serial.log" ]]; then sudo -n chown "$(id -u):$(id -g)" "$out/serial.log"; fi
 }
 trap cleanup EXIT
 ready=0
@@ -91,7 +91,7 @@ for arm in control host-oom; do
     timeout 210 "${guest[@]}" "cd ~/ev058 && PATH=\"\$PWD/bin:\$PATH\" python3 reference.py ./tinycorgi --out $arm $flag" | tee "$out/$arm.console.log" || code=$?
     printf '%s\n' "$code" > "$out/$arm.exit"
     mkdir -m 700 "$out/$arm"
-    timeout 15 "${guest[@]}" "cd ~/ev058/$arm && tar --ignore-failed-read -cf - timeline.jsonl host.toml baseline.json victim.py victim-diagnosis.json history.db daemon.log" | tar -xf - -C "$out/$arm" || true
+    timeout 15 "${guest[@]}" "cd ~/ev058/$arm && tar --ignore-failed-read -cf - timeline.jsonl host.toml baseline.json victim.py victim-diagnosis.json history.db history.db-wal history.db-shm daemon.log" | tar -xf - -C "$out/$arm" || true
     if [[ $code != 0 ]]; then
         tail -40 "$out/serial.log" || true
         exit "$code"

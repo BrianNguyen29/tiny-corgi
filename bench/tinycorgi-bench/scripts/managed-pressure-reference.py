@@ -301,7 +301,21 @@ while time.monotonic() < deadline:
         'receipts': receipts, 'memory_current': (slice_path / 'memory.current').read_text().strip(),
         'victim_slabs': (work / 'victim.progress').read_text().strip() if (work / 'victim.progress').exists() else None,
     }
-    diagnosis = next(job for job in diagnoses() if job['job_id'] == receipts[-1]['lease'])
+    deadline = time.monotonic() + 15
+    while True:
+        recorded = diagnoses()
+        diagnosis = next((job for job in recorded if job['job_id'] == victim_receipt['lease']), None)
+        if diagnosis is not None:
+            break
+        if time.monotonic() >= deadline or daemon.poll() is not None:
+            try:
+                snapshot = json.loads(command(binary, 'status', '--socket', sock, '--json', env=env, timeout=3))
+            except (subprocess.SubprocessError, ValueError):
+                snapshot = None
+            record('victim_diagnosis_missing', daemon_exit=daemon.poll(), snapshot=snapshot,
+                   recorded_leases=[job['job_id'] for job in recorded])
+            raise RuntimeError(f'no stored diagnosis for {victim_receipt["lease"]}')
+        time.sleep(.15)
     evidence = {row['kind']: row for row in diagnosis['evidence']}
     host = evidence.get('HostPressureAtFailure', {})
     ratio = evidence.get('HistoricalComparison', {}).get('ratio_to_p90')
