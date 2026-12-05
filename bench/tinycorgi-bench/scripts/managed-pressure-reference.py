@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test a shared memory limit with three real TinyCorgi leases on a disposable CI VM."""
+"""Record a shared-limit control or a host-pressure trial on a disposable Linux VM."""
 import argparse
 from contextlib import ExitStack, closing
 import json
@@ -7,11 +7,25 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
-import tempfile
+import threading
 import time
+import tomllib
 
 ROOT = Path('/sys/fs/cgroup')
-SOURCE = '''import json, os, sys, time
+VM_MARKER = Path('/etc/tinycorgi-ev057-disposable')
+CONF = '''[host]
+memory_reserve_mb = 256
+unknown_job_mb = 512
+default_max_workers = 1
+[pressure]
+linux_psi_memory_some_high = 10.0
+linux_psi_memory_full_high = 3.0
+[policy]
+default_deadline_sec = 140
+kill_grace_sec = 1
+on_daemon_unavailable = "fail"
+'''
+SOURCE = '''import json, mmap, os, sys, time
 from pathlib import Path
 
 role = sys.argv[1]
@@ -23,8 +37,12 @@ scope = Path('/sys/fs/cgroup') / relative.lstrip('/')
 shared = next(path for path in scope.parents if path.name == os.environ['TINYCORGI_SLICE'])
 shared_limit = (shared / 'memory.max').read_text().strip()
 assert shared_limit == os.environ['TC_TEST_EXPECTED_SLICE_LIMIT'], (relative, shared_limit)
-(root / (role + '.ready')).write_text(json.dumps({
-    'lease': lease, 'peak_limit': (scope / 'memory.max').read_text().strip()}))
+receipt = {'lease': lease, 'pid': os.getpid(), 'scope': str(scope),
+           'peak_limit': (scope / 'memory.max').read_text().strip()}
+marker = root / (role + '.ready')
+pending = marker.with_suffix('.pending')
+pending.write_text(json.dumps(receipt))
+pending.replace(marker)
 
 if role == 'victim':
     Path('/proc/self/oom_score_adj').write_text('1000')
@@ -34,14 +52,12 @@ if role == 'victim':
 slabs = []
 size = 4 * 1024 * 1024
 for _ in range(132 if role == 'victim' else 71):
-    slab = bytearray(size)
-    for offset in range(0, size, 4096):
-        slab[offset] = 1
+    slab = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    slab[0] = 1
+    slab.madvise(getattr(mmap, 'MADV_POPULATE_WRITE', 23))
     slabs.append(slab)
-    if role == 'victim':
-        if len(slabs) % 16 == 0:
-            (root / 'victim.progress').write_text(str(len(slabs)))
-        time.sleep(.08)
+    if role == 'victim' and len(slabs) % 16 == 0:
+        (root / 'victim.progress').write_text(str(len(slabs)))
 
 if role != 'victim':
     (root / (role + '.resident')).touch()
@@ -64,18 +80,49 @@ def sample():
     return {'available_mb': int(mem.split()[1]) // 1024, **pressure}
 
 
-def fixture(binary, work, stack, host_oom):
-    unit = f'tinycorgi_ev056_{os.getpid()}.slice'
+def high_pressure(host, cfg):
+    thresholds = cfg['pressure']
+    some = host.get('psi_memory_some_avg10')
+    full = host.get('psi_memory_full_avg10')
+    available = host.get('mem_available_mb')
+    return ((some is not None and some >= thresholds['linux_psi_memory_some_high'])
+            or (full is not None and full >= thresholds['linux_psi_memory_full_high'])
+            or (available is not None and available < cfg['host']['memory_reserve_mb']))
+
+
+def kernel_oom_for_victim(line, victim):
+    return ('oom-kill:constraint=CONSTRAINT_NONE,' in line
+            and f'task_memcg={victim["scope"].removeprefix(str(ROOT))},' in line
+            and f',pid={victim["pid"]},' in line)
+
+
+def timeline(file):
+    lock = threading.Lock()
+
+    def record(event, **fields):
+        with lock:
+            entry = json.dumps({'event': event, 'monotonic_ns': time.monotonic_ns(), **fields})
+            print(entry, file=file, flush=True)
+            print(entry, flush=True)
+            if event != 'host_sample':
+                os.fsync(file.fileno())
+    return record
+
+
+def fixture(binary, work, stack, host_oom, record):
+    unit = f'tinycorgi_ev057_{os.getpid()}.slice'
     env = {k: v for k, v in os.environ.items() if not k.startswith('TINYCORGI_')}
     sock, database = work / 'sock', work / 'history.db'
     conf = work / 'host.toml'
-    conf.write_text('[host]\nmemory_reserve_mb=256\nunknown_job_mb=512\ndefault_max_workers=1\n'
-                    '[policy]\ndefault_deadline_sec=100\nkill_grace_sec=1\non_daemon_unavailable="fail"\n')
+    conf.write_text(CONF)
+    cfg = tomllib.loads(CONF)
+    record('configuration', host_oom=host_oom, config=cfg, kernel=os.uname().release,
+           boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip())
     xdg = work / 'xdg/tinycorgi'
     xdg.mkdir(parents=True)
     (xdg / 'config.toml').write_text(conf.read_text())
     env.update(TINYCORGI_SOCKET=str(sock), TINYCORGI_DB=str(database), TINYCORGI_SLICE=unit,
-               TINYCORGI_DISABLE_AUTOSTART='1', XDG_CONFIG_HOME=str(xdg.parent), RUST_LOG='warn')
+               TINYCORGI_DISABLE_AUTOSTART='1', XDG_CONFIG_HOME=str(xdg.parent), RUST_LOG='info')
     env['TC_TEST_EXPECTED_SLICE_LIMIT'] = 'max' if host_oom else str(1024 * 1024 * 1024)
     command('systemctl', '--user', 'start', unit)
     stack.callback(subprocess.run, ['systemctl', '--user', 'stop', unit], timeout=8, check=False)
@@ -97,7 +144,10 @@ def fixture(binary, work, stack, host_oom):
     for name in ('victim', 'background'):
         (work / f'{name}.py').write_text(SOURCE)
     command('git', 'init', '-q', str(work))
-    daemon = subprocess.Popen([binary, 'daemon', '--config', conf], env=env, cwd=work, stdout=subprocess.DEVNULL)
+    command('git', '-C', work, 'add', 'victim.py')
+    daemon_log = stack.enter_context((work / 'daemon.log').open('w'))
+    daemon = subprocess.Popen([binary, 'daemon', '--config', conf], env=env, cwd=work,
+                              stdout=daemon_log, stderr=daemon_log)
 
     def stop(process):
         if process.poll() is None:
@@ -110,16 +160,16 @@ def fixture(binary, work, stack, host_oom):
 
     stack.callback(stop, daemon)
 
-    def wait_for(predicate, timeout):
+    def wait_for(phase, predicate, timeout):
         deadline = time.monotonic() + timeout
         while not predicate():
             if time.monotonic() >= deadline or daemon.poll() is not None:
-                raise RuntimeError('fixture timed out before reaching the expected phase')
+                raise RuntimeError(f'fixture timed out during {phase}; daemon exit={daemon.poll()}')
             time.sleep(.05)
 
     def launch(role):
         filename = 'victim.py' if role == 'victim' else 'background.py'
-        subprocess_env = env | {'TINYCORGI_SESSION': f'ev056-{role}'}
+        subprocess_env = env | {'TINYCORGI_SESSION': f'ev057-{role}'}
         process = subprocess.Popen([binary, 'run', '--max-workers', '1', '--', '/usr/bin/python3', filename, role],
                                    cwd=work, env=subprocess_env, stdout=subprocess.DEVNULL)
         stack.callback(stop, process)
@@ -132,25 +182,34 @@ def fixture(binary, work, stack, host_oom):
     def events():
         return {key: int(value) for key, value in (line.split() for line in (slice_path / 'memory.events').read_text().splitlines())}
 
-    wait_for(sock.is_socket, 20)
+    wait_for('daemon startup', sock.is_socket, 25)
+    record('daemon_ready')
     start_marker = work / 'release-victim'
     start_marker.touch()
-    for _ in range(3):
-        assert launch('victim').wait(timeout=40) == 0
+    baseline_receipts = []
+    for attempt in range(1, 4):
+        assert launch('victim').wait(timeout=45) == 0
+        receipt = json.loads((work / 'victim.ready').read_text())
+        baseline_receipts.append(receipt)
+        record('baseline_pass', attempt=attempt, receipt=receipt, sample=sample())
     baseline = diagnoses()
+    (work / 'baseline.json').write_text(json.dumps(baseline, indent=2))
     assert len(baseline) == 3 and all(job['classification'] == 'Passed' for job in baseline)
-    baseline_limit = json.loads((work / 'victim.ready').read_text())['peak_limit']
     start_marker.unlink()
     (work / 'victim.ready').unlink()
     before = events()
     peers = [launch(role) for role in ('bg1', 'bg2')]
-    wait_for(lambda: all((work / (role + '.resident')).exists() for role in ('bg1', 'bg2')), 30)
+    wait_for('background residency', lambda: all((work / (role + '.resident')).exists() for role in ('bg1', 'bg2')), 50)
     victim = launch('victim')
-    wait_for((work / 'victim.ready').is_file, 20)
+    wait_for('victim scope', (work / 'victim.ready').is_file, 25)
     receipts = [json.loads((work / f'{role}.ready').read_text()) for role in ('bg1', 'bg2', 'victim')]
     active = json.loads(command(binary, 'status', '--socket', sock, '--json', env=env))['running']
     assert {job['lease_id'] for job in active} == {receipt['lease'] for receipt in receipts}
+    record('three_leases_active', leases=active, receipts=receipts)
+    victim_receipt = receipts[-1]
     balloon = None
+    kernel_lines = []
+    collector = None
     if host_oom:
         def ancestor_caps():
             for path in (slice_path, *slice_path.parents):
@@ -159,26 +218,36 @@ def fixture(binary, work, stack, host_oom):
                     assert limit.read_text().strip() == 'max', path
 
         ancestor_caps()
+        initial_kernel_log = command('sudo', '-n', 'dmesg', '--color=never')
+        monitor = subprocess.Popen(['sudo', '-n', 'dmesg', '--follow-new', '--color=never'],
+                                   text=True, stdout=subprocess.PIPE)
+        stack.callback(stop, monitor)
+
+        def stream_kernel():
+            with monitor.stdout as lines:
+                for line in lines:
+                    if 'oom-kill:' in line:
+                        kernel_lines.append(line.strip())
+                        record('kernel_oom', line=line.strip())
+
+        collector = threading.Thread(target=stream_kernel, daemon=True)
+        collector.start()
         (work / 'victim.progress').unlink(missing_ok=True)
         assert Path('/proc/swaps').read_text().count('\n') == 1, 'disable swap on the disposable VM'
         ballast_script = '''import mmap, time
 from pathlib import Path
 slabs = []
-ballast_deadline = time.monotonic() + 25
+ballast_deadline = time.monotonic() + 40
 for _ in range(2400):
     if time.monotonic() >= ballast_deadline:
         break
     available = next(line for line in Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemAvailable:'))
     available_kib = int(available.split()[1])
-    if available_kib < 435 * 1024 and not Path('ballast-ready').exists():
+    if available_kib < 225 * 1024:
         Path('ballast-ready').touch()
-        while not Path('victim.progress').exists() and time.monotonic() < ballast_deadline:
-            time.sleep(.03)
-    if available_kib < 160 * 1024:
         break
     slab = mmap.mmap(-1, 8 * 1024 * 1024, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
-    for offset in range(0, len(slab), 4096):
-        slab[offset] = 1
+    slab.madvise(getattr(mmap, 'MADV_POPULATE_WRITE', 23))
     slabs.append(slab)
 deadline = time.monotonic() + 55
 while time.monotonic() < deadline:
@@ -188,44 +257,62 @@ while time.monotonic() < deadline:
         ballast_path.write_text(ballast_script)
         balloon = subprocess.Popen(['/usr/bin/python3', ballast_path], cwd=work, env=env)
         stack.callback(stop, balloon)
-        wait_for((work / 'ballast-ready').is_file, 35)
+        deadline = time.monotonic() + 45
+        while not (work / 'ballast-ready').is_file():
+            record('host_sample', phase='ballast', **sample())
+            if balloon.poll() is not None or victim.poll() is not None or time.monotonic() >= deadline:
+                raise RuntimeError('pressure trigger missing before workload release')
+            time.sleep(.5)
+        time.sleep(2)
+    record('victim_released', **sample())
     start_marker.touch()
     samples = []
     deadline = time.monotonic() + 65
     while victim.poll() is None and time.monotonic() < deadline:
-        samples.append(sample())
+        current = sample()
+        scope = Path(victim_receipt['scope'])
+        try:
+            current['victim_memory_events_local'] = dict(line.split() for line in
+                                                         (scope / 'memory.events.local').read_text().splitlines())
+        except FileNotFoundError:
+            current['victim_memory_events_local'] = None
+        samples.append(current)
+        record('host_sample', phase='victim', **current)
         time.sleep(.25)
     after = events()
+    record('victim_finished', exit=victim.poll(), peer_exits=[peer.poll() for peer in peers], **sample())
     if balloon is not None:
         balloon_running = balloon.poll() is None
         stop(balloon)
-        print({'balloon_survived_until_victim_exit': balloon_running}, flush=True)
+        record('ballast_stopped', was_alive=balloon_running)
         kernel_log = command('sudo', '-n', 'dmesg', '--color=never')
-        context = [line for line in kernel_log.splitlines()
-                   if 'oom-kill:' in line and receipts[-1]['lease'] in line]
-        for line in context:
-            print(line, flush=True)
-        global_oom = any('CONSTRAINT_NONE' in line and receipts[-1]['lease'] in line for line in context)
+        previous = set(initial_kernel_log.splitlines())
+        fresh = [line for line in kernel_log.splitlines()
+                 if line not in previous and kernel_oom_for_victim(line, victim_receipt)]
+        for line in fresh:
+            record('kernel_victim_match', line=line)
+        global_oom = bool(fresh or any(kernel_oom_for_victim(line, victim_receipt) for line in kernel_lines))
+        stop(monitor)
+        collector.join(timeout=2)
     else:
         global_oom = False
     assert victim.poll() is not None and all(peer.poll() is None for peer in peers), {
         'victim': victim.poll(), 'peers': [peer.poll() for peer in peers], 'events': after,
         'receipts': receipts, 'memory_current': (slice_path / 'memory.current').read_text().strip(),
-        'victim_slabs': (work / 'victim.progress').read_text().strip(),
+        'victim_slabs': (work / 'victim.progress').read_text().strip() if (work / 'victim.progress').exists() else None,
     }
     diagnosis = next(job for job in diagnoses() if job['job_id'] == receipts[-1]['lease'])
     evidence = {row['kind']: row for row in diagnosis['evidence']}
     host = evidence.get('HostPressureAtFailure', {})
     ratio = evidence.get('HistoricalComparison', {}).get('ratio_to_p90')
-    confirmed_high = bool((host.get('psi_memory_some_avg10') or 0) >= 10
-                          or (host.get('psi_memory_full_avg10') or 0) >= 3
-                          or (host.get('mem_available_mb') or 999999) <= 256)
+    confirmed_high = high_pressure(host, cfg)
+    (work / 'victim-diagnosis.json').write_text(json.dumps(diagnosis, indent=2))
     result = {'kernel': os.uname().release, 'baseline_passes': len(baseline), 'coexisting_leases': len(active),
               'victim_exit': victim.returncode, 'outcome': diagnosis['classification'], 'ratio_to_p90': ratio,
               'w1': all(job['execution']['allocated_workers'] == 1 and job['fingerprint'] == diagnosis['fingerprint']
                         for job in (*baseline, diagnosis)),
               'inherited_cap_mib': None if host_oom else 1024, 'global_kernel_oom': global_oom,
-              'victim_last_baseline_limit': baseline_limit,
+              'victim_baseline_limits': [entry['peak_limit'] for entry in baseline_receipts],
               'victim_limit': receipts[-1]['peak_limit'], 'ancestor_event_delta': {k: after[k] - before[k] for k in after},
               'kernel_victim_oom': evidence.get('CgroupOomKill', {}).get('count', 0), 'host_at_report': host,
               'host_sample_peaks': {key: max(row[key] for row in samples) for key in ('some', 'full')},
@@ -236,7 +323,7 @@ while time.monotonic() < deadline:
                                          and (host.get('concurrent_managed_jobs') or 0) >= 3
                                          and ratio is not None and ratio < 1.5 and confirmed_high)
     result['host_oom_pass'] = result['aggregate_pressure_pass'] and global_oom
-    print(json.dumps(result, indent=2), flush=True)
+    record('result', **result)
     (work / 'finish-background').touch()
     assert all(peer.wait(timeout=10) == 0 for peer in peers)
     if host_oom:
@@ -251,11 +338,23 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('binary', type=Path)
     parser.add_argument('--host-oom', action='store_true')
+    parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
-    if (os.environ.get('GITHUB_ACTIONS'), os.environ.get('RUNNER_ENVIRONMENT')) != ('true', 'github-hosted'):
-        raise SystemExit('This workload requires a disposable GitHub-hosted Linux VM')
-    with tempfile.TemporaryDirectory(prefix='tc-env.') as directory, ExitStack() as stack:
-        fixture(args.binary.resolve(strict=True), Path(directory), stack, args.host_oom)
+    hosted = (os.environ.get('GITHUB_ACTIONS'), os.environ.get('RUNNER_ENVIRONMENT')) == ('true', 'github-hosted')
+    if not hosted:
+        hypervisor = subprocess.run(['systemd-detect-virt', '--vm'], text=True,
+                                    capture_output=True, timeout=10).stdout.strip()
+        if hypervisor not in {'qemu', 'kvm', 'microsoft'} or not VM_MARKER.is_file() or VM_MARKER.stat().st_uid != 0:
+            raise SystemExit('This workload requires a disposable provisioned Linux VM')
+    out = args.out.resolve()
+    out.mkdir(mode=0o700)
+    with (out / 'timeline.jsonl').open('w') as stream, ExitStack() as stack:
+        record = timeline(stream)
+        try:
+            fixture(args.binary.resolve(strict=True), out, stack, args.host_oom, record)
+        except BaseException as error:
+            record('fixture_interrupted', exception=type(error).__name__, detail=str(error))
+            raise
 
 
 if __name__ == '__main__':

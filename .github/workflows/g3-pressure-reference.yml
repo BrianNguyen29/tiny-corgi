@@ -3,12 +3,11 @@ name: G3 shared-memory reference
 on:
   push:
     branches: [validation/m3-managed-pressure]
+    paths:
+      - .github/workflows/g3-pressure-reference.yml
+      - bench/tinycorgi-bench/scripts/managed-pressure-reference.py
+      - bench/tinycorgi-bench/scripts/accelerated-pressure-reference.sh
   workflow_dispatch:
-    inputs:
-      host_oom:
-        description: Also attempt a global OOM on the disposable VM
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -16,21 +15,17 @@ permissions:
 jobs:
   pressure:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal
-      - name: Start the user systemd manager
-        run: |
-          sudo loginctl enable-linger "$USER"
-          sudo systemctl start "user@$(id -u).service"
-          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
-          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
-      - run: cargo +stable build --release --locked -p tinycorgi -j 2
-      - name: Observe three leases under a fixed shared cgroup budget
-        run: python3 bench/tinycorgi-bench/scripts/managed-pressure-reference.py target/release/tinycorgi
-      - name: Observe three leases during global OOM on the disposable runner
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.host_oom }}
-        run: |
-          sudo swapoff -a
-          python3 bench/tinycorgi-bench/scripts/managed-pressure-reference.py target/release/tinycorgi --host-oom
+      - run: rustup toolchain install 1.100.0 --profile minimal
+      - run: cargo +1.100.0 build --release --locked -p tinycorgi -j 2
+      - name: Run the shared-limit and whole-guest controls
+        run: bash bench/tinycorgi-bench/scripts/accelerated-pressure-reference.sh target/release/tinycorgi "$RUNNER_TEMP/ev058-evidence"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ev058-synthetic-evidence
+          path: ${{ runner.temp }}/ev058-evidence/
+          if-no-files-found: error
+          retention-days: 3
