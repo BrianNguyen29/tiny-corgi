@@ -4,6 +4,11 @@ on:
   push:
     branches: [validation/m3-managed-pressure]
   workflow_dispatch:
+    inputs:
+      host_oom:
+        description: Also attempt a global OOM on the disposable VM
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -25,6 +30,7 @@ jobs:
       - name: Observe three leases under a fixed shared cgroup budget
         run: python3 bench/tinycorgi-bench/scripts/managed-pressure-reference.py target/release/tinycorgi
       - name: Observe three leases during global OOM on the disposable runner
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.host_oom }}
         run: |
           sudo swapoff -a
           python3 bench/tinycorgi-bench/scripts/managed-pressure-reference.py target/release/tinycorgi --host-oom
