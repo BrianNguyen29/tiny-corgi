@@ -159,6 +159,7 @@ def fixture(binary, work, stack, host_oom):
                     assert limit.read_text().strip() == 'max', path
 
         ancestor_caps()
+        (work / 'victim.progress').unlink(missing_ok=True)
         assert Path('/proc/swaps').read_text().count('\n') == 1, 'disable swap on the disposable VM'
         ballast_script = '''import mmap, time
 from pathlib import Path
@@ -168,8 +169,12 @@ for _ in range(2400):
     if time.monotonic() >= ballast_deadline:
         break
     available = next(line for line in Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemAvailable:'))
-    if int(available.split()[1]) < 435 * 1024:
+    available_kib = int(available.split()[1])
+    if available_kib < 435 * 1024 and not Path('ballast-ready').exists():
         Path('ballast-ready').touch()
+        while not Path('victim.progress').exists() and time.monotonic() < ballast_deadline:
+            time.sleep(.03)
+    if available_kib < 160 * 1024:
         break
     slab = mmap.mmap(-1, 8 * 1024 * 1024, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
     for offset in range(0, len(slab), 4096):
@@ -197,8 +202,8 @@ while time.monotonic() < deadline:
         print({'balloon_survived_until_victim_exit': balloon_running}, flush=True)
         kernel_log = command('sudo', '-n', 'dmesg', '--color=never')
         context = [line for line in kernel_log.splitlines()
-                   if ('oom-kill:' in line or 'Killed process' in line) and ('python' in line or 'CONSTRAINT' in line)]
-        for line in context[-6:]:
+                   if 'oom-kill:' in line and receipts[-1]['lease'] in line]
+        for line in context:
             print(line, flush=True)
         global_oom = any('CONSTRAINT_NONE' in line and receipts[-1]['lease'] in line for line in context)
     else:
@@ -224,6 +229,7 @@ while time.monotonic() < deadline:
               'victim_limit': receipts[-1]['peak_limit'], 'ancestor_event_delta': {k: after[k] - before[k] for k in after},
               'kernel_victim_oom': evidence.get('CgroupOomKill', {}).get('count', 0), 'host_at_report': host,
               'host_sample_peaks': {key: max(row[key] for row in samples) for key in ('some', 'full')},
+              'host_sample_min_available_mb': min(row['available_mb'] for row in samples),
               'host_high_at_report': confirmed_high, 'agent_response_measured': False}
     result['aggregate_pressure_pass'] = (result['outcome'] == 'OomKilled.EnvironmentalPressure' and result['w1']
                                          and result['victim_exit'] == 137 and result['kernel_victim_oom'] > 0
