@@ -22,12 +22,12 @@ assert os.environ['TINYCORGI_SLICE'] in relative and lease in relative
 scope = Path('/sys/fs/cgroup') / relative.lstrip('/')
 shared = next(path for path in scope.parents if path.name == os.environ['TINYCORGI_SLICE'])
 shared_limit = (shared / 'memory.max').read_text().strip()
-assert shared_limit == str(1024 * 1024 * 1024), (relative, shared_limit)
+assert shared_limit == os.environ['TC_TEST_EXPECTED_SLICE_LIMIT'], (relative, shared_limit)
 (root / (role + '.ready')).write_text(json.dumps({
     'lease': lease, 'peak_limit': (scope / 'memory.max').read_text().strip()}))
 
 if role == 'victim':
-    Path('/proc/self/oom_score_adj').write_text('900')
+    Path('/proc/self/oom_score_adj').write_text('1000')
     while not (root / 'release-victim').exists():
         time.sleep(.03)
 
@@ -64,7 +64,7 @@ def sample():
     return {'available_mb': int(mem.split()[1]) // 1024, **pressure}
 
 
-def fixture(binary, work, stack):
+def fixture(binary, work, stack, host_oom):
     unit = f'tinycorgi_ev056_{os.getpid()}.slice'
     env = {k: v for k, v in os.environ.items() if not k.startswith('TINYCORGI_')}
     sock, database = work / 'sock', work / 'history.db'
@@ -76,17 +76,21 @@ def fixture(binary, work, stack):
     (xdg / 'config.toml').write_text(conf.read_text())
     env.update(TINYCORGI_SOCKET=str(sock), TINYCORGI_DB=str(database), TINYCORGI_SLICE=unit,
                TINYCORGI_DISABLE_AUTOSTART='1', XDG_CONFIG_HOME=str(xdg.parent), RUST_LOG='warn')
+    env['TC_TEST_EXPECTED_SLICE_LIMIT'] = 'max' if host_oom else str(1024 * 1024 * 1024)
     command('systemctl', '--user', 'start', unit)
     stack.callback(subprocess.run, ['systemctl', '--user', 'stop', unit], timeout=8, check=False)
-    command('systemctl', '--user', 'set-property', '--runtime', unit, 'MemoryMax=1024M', 'MemoryHigh=1010M', 'MemorySwapMax=0')
+    max_setting = 'infinity' if host_oom else '1024M'
+    high_setting = 'infinity' if host_oom else '1010M'
+    command('systemctl', '--user', 'set-property', '--runtime', unit,
+            f'MemoryMax={max_setting}', f'MemoryHigh={high_setting}', 'MemorySwapMax=0')
     slice_path = ROOT / command('systemctl', '--user', 'show', '-p', 'ControlGroup', '--value', unit).strip().lstrip('/')
     print(command('systemctl', '--user', 'show', '-p', 'ControlGroup', '-p', 'MemoryMax',
                   '-p', 'EffectiveMemoryMax', '-p', 'MemoryHigh', unit), flush=True)
     limits = {key: (slice_path / key).read_text().strip()
               for key in ('memory.max', 'memory.high', 'memory.swap.max')}
     print(limits, flush=True)
-    if limits != {'memory.max': str(1024 * 1024 * 1024),
-                  'memory.high': str(1010 * 1024 * 1024), 'memory.swap.max': '0'}:
+    if limits != {'memory.max': env['TC_TEST_EXPECTED_SLICE_LIMIT'],
+                  'memory.high': 'max' if host_oom else str(1010 * 1024 * 1024), 'memory.swap.max': '0'}:
         raise RuntimeError('systemd did not apply the shared pressure fixture limits')
     stack.callback(subprocess.run, ['systemctl', '--user', 'set-property', '--runtime', unit,
                                    'MemoryMax=infinity', 'MemoryHigh=infinity', 'MemorySwapMax=infinity'], timeout=8, check=False)
@@ -146,6 +150,40 @@ def fixture(binary, work, stack):
     receipts = [json.loads((work / f'{role}.ready').read_text()) for role in ('bg1', 'bg2', 'victim')]
     active = json.loads(command(binary, 'status', '--socket', sock, '--json', env=env))['running']
     assert {job['lease_id'] for job in active} == {receipt['lease'] for receipt in receipts}
+    balloon = None
+    if host_oom:
+        def ancestor_caps():
+            for path in (slice_path, *slice_path.parents):
+                limit = path / 'memory.max'
+                if limit.exists():
+                    assert limit.read_text().strip() == 'max', path
+
+        ancestor_caps()
+        assert Path('/proc/swaps').read_text().count('\n') == 1, 'disable swap on the disposable VM'
+        ballast_script = '''import mmap, time
+from pathlib import Path
+slabs = []
+ballast_deadline = time.monotonic() + 25
+for _ in range(2400):
+    if time.monotonic() >= ballast_deadline:
+        break
+    available = next(line for line in Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemAvailable:'))
+    if int(available.split()[1]) < 435 * 1024:
+        Path('ballast-ready').touch()
+        break
+    slab = mmap.mmap(-1, 8 * 1024 * 1024, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    for offset in range(0, len(slab), 4096):
+        slab[offset] = 1
+    slabs.append(slab)
+deadline = time.monotonic() + 55
+while time.monotonic() < deadline:
+    time.sleep(.1)
+'''
+        ballast_path = work / 'ballast.py'
+        ballast_path.write_text(ballast_script)
+        balloon = subprocess.Popen(['/usr/bin/python3', ballast_path], cwd=work, env=env)
+        stack.callback(stop, balloon)
+        wait_for((work / 'ballast-ready').is_file, 35)
     start_marker.touch()
     samples = []
     deadline = time.monotonic() + 65
@@ -153,6 +191,18 @@ def fixture(binary, work, stack):
         samples.append(sample())
         time.sleep(.25)
     after = events()
+    if balloon is not None:
+        balloon_running = balloon.poll() is None
+        stop(balloon)
+        print({'balloon_survived_until_victim_exit': balloon_running}, flush=True)
+        kernel_log = command('sudo', '-n', 'dmesg', '--color=never')
+        context = [line for line in kernel_log.splitlines()
+                   if ('oom-kill:' in line or 'Killed process' in line) and ('python' in line or 'CONSTRAINT' in line)]
+        for line in context[-6:]:
+            print(line, flush=True)
+        global_oom = any('CONSTRAINT_NONE' in line and receipts[-1]['lease'] in line for line in context)
+    else:
+        global_oom = False
     assert victim.poll() is not None and all(peer.poll() is None for peer in peers), {
         'victim': victim.poll(), 'peers': [peer.poll() for peer in peers], 'events': after,
         'receipts': receipts, 'memory_current': (slice_path / 'memory.current').read_text().strip(),
@@ -169,7 +219,8 @@ def fixture(binary, work, stack):
               'victim_exit': victim.returncode, 'outcome': diagnosis['classification'], 'ratio_to_p90': ratio,
               'w1': all(job['execution']['allocated_workers'] == 1 and job['fingerprint'] == diagnosis['fingerprint']
                         for job in (*baseline, diagnosis)),
-              'inherited_cap_mib': 1024, 'victim_last_baseline_limit': baseline_limit,
+              'inherited_cap_mib': None if host_oom else 1024, 'global_kernel_oom': global_oom,
+              'victim_last_baseline_limit': baseline_limit,
               'victim_limit': receipts[-1]['peak_limit'], 'ancestor_event_delta': {k: after[k] - before[k] for k in after},
               'kernel_victim_oom': evidence.get('CgroupOomKill', {}).get('count', 0), 'host_at_report': host,
               'host_sample_peaks': {key: max(row[key] for row in samples) for key in ('some', 'full')},
@@ -178,19 +229,27 @@ def fixture(binary, work, stack):
                                          and result['victim_exit'] == 137 and result['kernel_victim_oom'] > 0
                                          and (host.get('concurrent_managed_jobs') or 0) >= 3
                                          and ratio is not None and ratio < 1.5 and confirmed_high)
+    result['host_oom_pass'] = result['aggregate_pressure_pass'] and global_oom
     print(json.dumps(result, indent=2), flush=True)
     (work / 'finish-background').touch()
     assert all(peer.wait(timeout=10) == 0 for peer in peers)
+    if host_oom:
+        assert result['host_oom_pass']
+    else:
+        assert (result['outcome'] == 'OomKilled.EnvironmentalPressure' and result['w1']
+                and result['kernel_victim_oom'] > 0 and result['victim_exit'] == 137
+                and result['ancestor_event_delta']['oom'] > 0 and ratio is not None and ratio < 1.5)
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('binary', type=Path)
+    parser.add_argument('--host-oom', action='store_true')
     args = parser.parse_args()
     if (os.environ.get('GITHUB_ACTIONS'), os.environ.get('RUNNER_ENVIRONMENT')) != ('true', 'github-hosted'):
         raise SystemExit('This workload requires a disposable GitHub-hosted Linux VM')
     with tempfile.TemporaryDirectory(prefix='tc-env.') as directory, ExitStack() as stack:
-        fixture(args.binary.resolve(strict=True), Path(directory), stack)
+        fixture(args.binary.resolve(strict=True), Path(directory), stack, args.host_oom)
 
 
 if __name__ == '__main__':

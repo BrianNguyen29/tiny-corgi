@@ -24,3 +24,7 @@ jobs:
       - run: cargo +stable build --release --locked -p tinycorgi -j 2
       - name: Observe three leases under a fixed shared cgroup budget
         run: python3 bench/tinycorgi-bench/scripts/managed-pressure-reference.py target/release/tinycorgi
+      - name: Observe three leases during global OOM on the disposable runner
+        run: |
+          sudo swapoff -a
+          python3 bench/tinycorgi-bench/scripts/managed-pressure-reference.py target/release/tinycorgi --host-oom
