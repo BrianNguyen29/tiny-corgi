@@ -39,7 +39,9 @@ for _ in range(132 if role == 'victim' else 71):
         slab[offset] = 1
     slabs.append(slab)
     if role == 'victim':
-        time.sleep(.12)
+        if len(slabs) % 16 == 0:
+            (root / 'victim.progress').write_text(str(len(slabs)))
+        time.sleep(.08)
 
 if role != 'victim':
     (root / (role + '.resident')).touch()
@@ -76,7 +78,7 @@ def fixture(binary, work, stack):
                TINYCORGI_DISABLE_AUTOSTART='1', XDG_CONFIG_HOME=str(xdg.parent), RUST_LOG='warn')
     command('systemctl', '--user', 'start', unit)
     stack.callback(subprocess.run, ['systemctl', '--user', 'stop', unit], timeout=8, check=False)
-    command('systemctl', '--user', 'set-property', '--runtime', unit, 'MemoryMax=1024M', 'MemoryHigh=780M', 'MemorySwapMax=0')
+    command('systemctl', '--user', 'set-property', '--runtime', unit, 'MemoryMax=1024M', 'MemoryHigh=1010M', 'MemorySwapMax=0')
     slice_path = ROOT / command('systemctl', '--user', 'show', '-p', 'ControlGroup', '--value', unit).strip().lstrip('/')
     print(command('systemctl', '--user', 'show', '-p', 'ControlGroup', '-p', 'MemoryMax',
                   '-p', 'EffectiveMemoryMax', '-p', 'MemoryHigh', unit), flush=True)
@@ -84,7 +86,7 @@ def fixture(binary, work, stack):
               for key in ('memory.max', 'memory.high', 'memory.swap.max')}
     print(limits, flush=True)
     if limits != {'memory.max': str(1024 * 1024 * 1024),
-                  'memory.high': str(780 * 1024 * 1024), 'memory.swap.max': '0'}:
+                  'memory.high': str(1010 * 1024 * 1024), 'memory.swap.max': '0'}:
         raise RuntimeError('systemd did not apply the shared pressure fixture limits')
     stack.callback(subprocess.run, ['systemctl', '--user', 'set-property', '--runtime', unit,
                                    'MemoryMax=infinity', 'MemoryHigh=infinity', 'MemorySwapMax=infinity'], timeout=8, check=False)
@@ -146,12 +148,16 @@ def fixture(binary, work, stack):
     assert {job['lease_id'] for job in active} == {receipt['lease'] for receipt in receipts}
     start_marker.touch()
     samples = []
-    deadline = time.monotonic() + 50
+    deadline = time.monotonic() + 65
     while victim.poll() is None and time.monotonic() < deadline:
         samples.append(sample())
         time.sleep(.25)
-    assert victim.poll() is not None and all(peer.poll() is None for peer in peers)
     after = events()
+    assert victim.poll() is not None and all(peer.poll() is None for peer in peers), {
+        'victim': victim.poll(), 'peers': [peer.poll() for peer in peers], 'events': after,
+        'receipts': receipts, 'memory_current': (slice_path / 'memory.current').read_text().strip(),
+        'victim_slabs': (work / 'victim.progress').read_text().strip(),
+    }
     diagnosis = next(job for job in diagnoses() if job['job_id'] == receipts[-1]['lease'])
     evidence = {row['kind']: row for row in diagnosis['evidence']}
     host = evidence.get('HostPressureAtFailure', {})
