@@ -40,7 +40,7 @@ sudo -n apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ge
     cd "$vm"
     curl -fLsS --retry 2 --max-time 120 -O "$repository/$image"
     curl -fLsS --retry 2 --max-time 25 -O "$repository/SHA256SUMS"
-    rg "[ *]$image\$" SHA256SUMS | sha256sum -c
+    awk -v image="$image" '$2 == "*" image || $2 == image' SHA256SUMS | sha256sum -c
 ) | tee "$out/guest-image-check.log"
 ssh-keygen -q -t ed25519 -N '' -f "$vm/guest"
 {
