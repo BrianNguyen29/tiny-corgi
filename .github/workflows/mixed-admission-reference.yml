@@ -9,6 +9,9 @@ on:
       comparison:
         type: string
         default: mixed
+      stagger_ms:
+        type: string
+        default: '3000'
   workflow_dispatch:
     inputs:
       mode:
@@ -21,6 +24,10 @@ on:
         type: choice
         default: mixed
         options: [mixed, interactive-batch, interactive-delayed, interactive-stagger-cargo-first, interactive-stagger-interactive-first]
+      stagger_ms:
+        description: Delay in milliseconds for the micro-stagger treatment
+        type: string
+        default: '3000'
 
 permissions:
   contents: read
@@ -34,6 +41,7 @@ jobs:
       TINYCORGI_SLICE: tinycorgi_mixed_reference.slice
       BENCH_MODE: ${{ inputs.mode }}
       BENCH_COMPARISON: ${{ inputs.comparison }}
+      STAGGER_MS: ${{ inputs.stagger_ms }}
       PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
       RUSTUP_TOOLCHAIN: '1.100.0'
       CARGO_INCREMENTAL: '0'
@@ -150,10 +158,12 @@ jobs:
                       variants=(control micro-stagger)
                       if ((round % 2 == 0)); then variants=(micro-stagger control); fi
                       for variant in "${variants[@]}"; do
+                          delay=()
+                          if [[ "$variant" == micro-stagger ]]; then delay=(--micro-stagger-delay-ms "$STAGGER_MS"); fi
                           scratch=$(mktemp -d "$base/stagger-r$round-$variant.XXXXXX")
                           "${command[@]}" --out "$out/r$round-$variant" --scratch-dir "$scratch" \
                               --repeat 1 --first-round "$round" --interactive-admission \
-                              --interactive-probe-variant "$variant" --dispatch-plan "$dispatch" --ordered-lead-ms 250
+                              --interactive-probe-variant "$variant" --dispatch-plan "$dispatch" --ordered-lead-ms 250 "${delay[@]}"
                           rm -rf -- "$scratch"
                       done
                   done

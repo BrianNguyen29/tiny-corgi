@@ -988,7 +988,7 @@ dependencies = [
 
 [[package]]
 name = "tinycorgi"
-version = "0.1.0"
+version = "0.3.0-beta"
 dependencies = [
  "anyhow",
  "clap",
@@ -1007,7 +1007,7 @@ dependencies = [
 
 [[package]]
 name = "tinycorgi-bench"
-version = "0.1.0"
+version = "0.3.0-beta"
 dependencies = [
  "anyhow",
  "clap",
@@ -1024,7 +1024,7 @@ dependencies = [
 
 [[package]]
 name = "tinycorgi-core"
-version = "0.1.0"
+version = "0.3.0-beta"
 dependencies = [
  "async-trait",
  "libc",
@@ -1047,7 +1047,7 @@ dependencies = [
 
 [[package]]
 name = "tinycorgi-protocol"
-version = "0.1.0"
+version = "0.3.0-beta"
 dependencies = [
  "serde",
  "serde_json",

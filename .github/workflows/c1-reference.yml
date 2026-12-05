@@ -7,12 +7,16 @@ on:
         description: Run C1, mixed workloads, interactive probes, or adaptive slots
         type: choice
         default: c1
-        options: [c1, mixed, interactive-batch, interactive-delayed, interactive-stagger-cargo-first, interactive-stagger-interactive-first, adaptive-slots, kernel-controls, sched-ext]
+        options: [c1, mixed, interactive-batch, interactive-delayed, interactive-stagger-cargo-first, interactive-stagger-interactive-first, adaptive-slots, kernel-controls, sched-ext, reservation-shadow, real-io, real-io-fio]
       mode:
         description: Workload scale
         type: choice
         default: reference
         options: [smoke, reference]
+      stagger_ms:
+        description: Delay in milliseconds for the micro-stagger treatment
+        type: string
+        default: '3000'
       round:
         description: Reference order to repeat (0 runs all six)
         type: number
@@ -22,6 +26,14 @@ permissions:
   contents: read
 
 jobs:
+  real-io:
+    if: inputs.comparison == 'real-io' || inputs.comparison == 'real-io-fio'
+    uses: ./.github/workflows/real-io-reference.yml
+    with:
+      backgrounds: ${{ inputs.comparison == 'real-io-fio' && '["fio"]' || '["cargo","fio"]' }}
+  reservation-shadow:
+    if: inputs.comparison == 'reservation-shadow'
+    uses: ./.github/workflows/reservation-shadow-reference.yml
   sched-ext:
     if: inputs.comparison == 'sched-ext'
     uses: ./.github/workflows/sched-ext-reference.yml
@@ -39,6 +51,7 @@ jobs:
     with:
       mode: ${{ inputs.mode }}
       comparison: ${{ inputs.comparison }}
+      stagger_ms: ${{ inputs.stagger_ms }}
   compare:
     if: inputs.comparison == 'c1'
     runs-on: ubuntu-24.04

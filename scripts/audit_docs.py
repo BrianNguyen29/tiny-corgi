@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Verify internal links, heading anchors, Mermaid label syntax, and stale terms across docs."""
 
-import glob
 import os
 import re
+import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -16,16 +16,37 @@ def slugify_gh(title: str) -> str:
     return "".join(out).replace(" ", "-")
 
 
+def markdown_files(root: str) -> list[str]:
+    if os.path.exists(os.path.join(root, ".git")):
+        listing = subprocess.check_output(
+            ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "*.md"],
+            cwd=root,
+        )
+        paths = {os.path.join(root, os.fsdecode(entry)) for entry in listing.split(b"\0") if entry}
+    else:
+        paths = set()
+        for directory, children, files in os.walk(root):
+            children[:] = [name for name in children if name not in {".git", "target", "node_modules"}]
+            paths.update(os.path.join(directory, name) for name in files if name.endswith(".md"))
+    return sorted(path for path in paths if os.path.isfile(path) and not os.path.islink(path))
+
+
 def main() -> int:
-    files = sorted(glob.glob(os.path.join(ROOT, "**", "*.md"), recursive=True))
+    files = markdown_files(ROOT)
     cjk_cyrillic = re.compile(r"[\u0400-\u04FF\u4E00-\u9FFF\u3040-\u30FF]")
     link_re = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
     heading_re = re.compile(r"^#{1,6}\s+(.*)$")
 
+    lines_by_file: dict[str, list[str]] = {}
     headings_by_file: dict[str, set[str]] = {}
     for path in files:
-        with open(path, "r", encoding="utf-8") as fh:
-            lines = fh.read().splitlines()
+        try:
+            with open(path, encoding="utf-8") as fh:
+                lines = fh.read().splitlines()
+        except (OSError, UnicodeError) as error:
+            print(f"[READ-ERROR] {os.path.relpath(path, ROOT)}: {error}", file=sys.stderr)
+            return 1
+        lines_by_file[path] = lines
         slugs: set[str] = set()
         in_code = False
         for line in lines:
@@ -53,11 +74,8 @@ def main() -> int:
     ]
 
     issues = 0
-    for path in files:
+    for path, lines in lines_by_file.items():
         rel = os.path.relpath(path, ROOT)
-        with open(path, "r", encoding="utf-8") as fh:
-            lines = fh.read().splitlines()
-
         in_code = False
         code_lang = ""
         mermaid_lines: list[tuple[int, str]] = []
@@ -117,10 +135,9 @@ def main() -> int:
                         continue
                 else:
                     resolved = os.path.normpath(path)
-                if anchor and resolved in headings_by_file:
-                    if anchor not in headings_by_file[resolved]:
-                        print(f"[BROKEN-ANCHOR] {rel}:{idx}: [{label}]({target})")
-                        issues += 1
+                if anchor and resolved in headings_by_file and anchor not in headings_by_file[resolved]:
+                    print(f"[BROKEN-ANCHOR] {rel}:{idx}: [{label}]({target})")
+                    issues += 1
 
     print(f"Verified {len(files)} markdown files; issues={issues}")
     return 1 if issues else 0

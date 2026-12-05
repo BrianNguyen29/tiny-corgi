@@ -10,13 +10,13 @@ resolver = "2"
 [workspace.package]
 edition = "2024"
 rust-version = "1.95"
-version = "0.1.0"
+version = "0.3.0-beta"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/BrianNguyen29/tiny-corgi"
 
 [workspace.dependencies]
-tinycorgi-protocol = { version = "0.1.0", path = "crates/tinycorgi-protocol" }
-tinycorgi-core = { version = "0.1.0", path = "crates/tinycorgi-core" }
+tinycorgi-protocol = { version = "0.3.0-beta", path = "crates/tinycorgi-protocol" }
+tinycorgi-core = { version = "0.3.0-beta", path = "crates/tinycorgi-core" }
 
 anyhow = "1"
 async-trait = "0.1"

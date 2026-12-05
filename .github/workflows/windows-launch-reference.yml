@@ -1,0 +1,80 @@
+name: Windows shim launch controls
+
+on:
+  push:
+    branches: [bench/windows-launch-control]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  launch:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Build release shim and launcher control
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +1.100.0 build --release --locked -p tinycorgi
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $out = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\windows-launch"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'No Visual Studio C compiler found' }
+          $src = Join-Path (Get-Location) 'bench\tinycorgi-bench\scripts\windows-launch-control.c'
+          $build = Join-Path $out.FullName 'build.cmd'
+          @"
+          @echo off
+          call "$vs\Common7\Tools\VsDevCmd.bat" -arch=amd64 -host_arch=amd64
+          if errorlevel 1 exit /b %errorlevel%
+          cd /d "%~dp0"
+          cl.exe /nologo /O2 /W4 /WX "$src" /Fe:launch.exe
+          exit /b %errorlevel%
+          "@ | Set-Content -Encoding ascii $build
+          cmd.exe /d /c $build
+      - name: Match direct, minimal launcher and shim on four registered entrypoints
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check --no-cache-dir uv==0.10.9
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (!(Get-Command make.exe -ErrorAction SilentlyContinue)) {
+            choco install make -y --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          $out = "$env:RUNNER_TEMP\windows-launch"
+          $shims = Join-Path (Get-Location) 'target\release\shims-windows-launch'
+          & .\target\release\tinycorgi.exe shim install --dir $shims
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $cases = @(
+            @{runner='cargo'; app='cargo.exe'; ecosystem='rust'},
+            @{runner='npm'; app='npm.cmd'; ecosystem='typescript'},
+            @{runner='uv'; app='uv.exe'; ecosystem='python'},
+            @{runner='make'; app='make.exe'; ecosystem='make'}
+          ) | ForEach-Object {
+            @{
+              name="$($_.runner) --version"; ecosystem=$_.ecosystem; runner=$_.runner;
+              runner_path=(Get-Command $_.app -ErrorAction Stop).Source; cwd=(Get-Location).Path;
+              args=@('--version'); exit_code=0; pairs=100; mode='passthrough'
+            }
+          }
+          ConvertTo-Json -InputObject @($cases) -Depth 5 | Set-Content -Encoding utf8 "$out\manifest.json"
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber |
+            ConvertTo-Json | Set-Content -Encoding utf8 "$out\host.json"
+          python bench/tinycorgi-bench/scripts/verify-shim-transparency.py "$out\manifest.json" --shims $shims `
+            --missing-socket "$out\unused.sock" --out "$out\report.json" --windows-launcher "$out\launch.exe"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.0
+        if: always()
+        with:
+          name: windows-launch-control
+          path: |
+            ${{ runner.temp }}/windows-launch/manifest.json
+            ${{ runner.temp }}/windows-launch/host.json
+            ${{ runner.temp }}/windows-launch/report.json
+          if-no-files-found: warn
+          retention-days: 7
