@@ -1,0 +1,26 @@
+name: G3 shared-memory reference
+
+on:
+  push:
+    branches: [validation/m3-managed-pressure]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pressure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - name: Start the user systemd manager
+        run: |
+          sudo loginctl enable-linger "$USER"
+          sudo systemctl start "user@$(id -u).service"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
+      - run: cargo +stable build --release --locked -p tinycorgi -j 2
+      - name: Observe three leases under a fixed shared cgroup budget
+        run: python3 bench/tinycorgi-bench/scripts/managed-pressure-reference.py target/release/tinycorgi

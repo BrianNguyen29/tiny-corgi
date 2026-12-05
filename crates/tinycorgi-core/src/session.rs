@@ -15,6 +15,7 @@ const AGENTS: &[&str] = &[
     "codex",
     "cursor",
     "cursor-agent",
+    "grok",
     "aider",
     "windsurf",
     "opencode",
@@ -250,6 +251,29 @@ mod tests {
         );
         assert_eq!(walk(91, 0), None);
         assert_eq!(walk(99, 10), None);
+    }
+
+    #[test]
+    fn grok_executable_identifies_an_agent_ancestor() {
+        let current = Pid::from_u32(101);
+        let grok = Pid::from_u32(100);
+        for executable in ["grok", "Grok.exe"] {
+            let session = ancestor_session(current, |pid| {
+                if pid == current {
+                    return Some(ProcessIdentity {
+                        parent: Some(grok),
+                        agent: None,
+                        started: 12,
+                    });
+                }
+                (pid == grok).then(|| ProcessIdentity {
+                    parent: None,
+                    agent: executable_stem(Path::new(executable)).and_then(known_agent),
+                    started: 11,
+                })
+            });
+            assert_eq!(session.expect("Grok ancestor").as_str(), "grok-pid-100-11");
+        }
     }
 
     #[test]
