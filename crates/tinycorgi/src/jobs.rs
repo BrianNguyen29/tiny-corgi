@@ -192,8 +192,19 @@ impl JobStore {
             bail!("invalid job identifier {:?}", state.job_id);
         }
         let dir = self.job_dir(&state.job_id);
+        let registry_error = |error: std::io::Error, action: &str, path: &Path| {
+            let error = if error.kind() == std::io::ErrorKind::PermissionDenied {
+                anyhow::Error::new(error).context(
+                    "choose a writable registry with --jobs-dir for MCP, wait, or logs, \
+                     or set TINYCORGI_JOBS_DIR",
+                )
+            } else {
+                anyhow::Error::new(error)
+            };
+            error.context(format!("{action} {}", path.display()))
+        };
         fs::create_dir_all(&self.root)
-            .with_context(|| format!("create job registry {}", self.root.display()))?;
+            .map_err(|error| registry_error(error, "create job registry", &self.root))?;
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
@@ -203,7 +214,7 @@ impl JobStore {
         }
         builder
             .create(&dir)
-            .with_context(|| format!("create job directory {}", dir.display()))?;
+            .map_err(|error| registry_error(error, "create job directory", &dir))?;
         let setup = write_state(&dir, state).and_then(|()| open_log(&dir).map(|_| ()));
         if setup.is_err() {
             let _ = fs::remove_dir_all(&dir);

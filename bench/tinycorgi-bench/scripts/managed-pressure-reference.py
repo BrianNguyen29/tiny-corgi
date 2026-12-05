@@ -63,7 +63,7 @@ def sample():
 
 
 def fixture(binary, work, stack):
-    unit = f'tcev056_{os.getpid()}.slice'
+    unit = f'tinycorgi_ev056_{os.getpid()}.slice'
     env = {k: v for k, v in os.environ.items() if not k.startswith('TINYCORGI_')}
     sock, database = work / 'sock', work / 'history.db'
     conf = work / 'host.toml'
@@ -80,8 +80,12 @@ def fixture(binary, work, stack):
     slice_path = ROOT / command('systemctl', '--user', 'show', '-p', 'ControlGroup', '--value', unit).strip().lstrip('/')
     print(command('systemctl', '--user', 'show', '-p', 'ControlGroup', '-p', 'MemoryMax',
                   '-p', 'EffectiveMemoryMax', '-p', 'MemoryHigh', unit), flush=True)
-    print({key: (slice_path / key).read_text().strip()
-           for key in ('memory.max', 'memory.high', 'memory.swap.max')}, flush=True)
+    limits = {key: (slice_path / key).read_text().strip()
+              for key in ('memory.max', 'memory.high', 'memory.swap.max')}
+    print(limits, flush=True)
+    if limits != {'memory.max': str(1024 * 1024 * 1024),
+                  'memory.high': str(780 * 1024 * 1024), 'memory.swap.max': '0'}:
+        raise RuntimeError('systemd did not apply the shared pressure fixture limits')
     stack.callback(subprocess.run, ['systemctl', '--user', 'set-property', '--runtime', unit,
                                    'MemoryMax=infinity', 'MemoryHigh=infinity', 'MemorySwapMax=infinity'], timeout=8, check=False)
     for name in ('victim', 'background'):
