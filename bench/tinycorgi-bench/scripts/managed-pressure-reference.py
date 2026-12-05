@@ -14,7 +14,8 @@ import tomllib
 ROOT = Path('/sys/fs/cgroup')
 VM_MARKER = Path('/etc/tinycorgi-ev057-disposable')
 CONF = '''[host]
-memory_reserve_mb = 256
+# Keep roughly one fifth of the 3.5 GiB guest available for the OS and clients.
+memory_reserve_mb = 768
 unknown_job_mb = 512
 default_max_workers = 1
 [pressure]
