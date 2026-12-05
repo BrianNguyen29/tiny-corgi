@@ -20,7 +20,9 @@ lease = os.environ['TINYCORGI_LEASE']
 relative = Path('/proc/self/cgroup').read_text().split('0::', 1)[1].strip()
 assert os.environ['TINYCORGI_SLICE'] in relative and lease in relative
 scope = Path('/sys/fs/cgroup') / relative.lstrip('/')
-assert (scope.parent / 'memory.max').read_text().strip() == str(1024 * 1024 * 1024)
+shared = next(path for path in scope.parents if path.name == os.environ['TINYCORGI_SLICE'])
+shared_limit = (shared / 'memory.max').read_text().strip()
+assert shared_limit == str(1024 * 1024 * 1024), (relative, shared_limit)
 (root / (role + '.ready')).write_text(json.dumps({
     'lease': lease, 'peak_limit': (scope / 'memory.max').read_text().strip()}))
 
@@ -76,6 +78,10 @@ def fixture(binary, work, stack):
     stack.callback(subprocess.run, ['systemctl', '--user', 'stop', unit], timeout=8, check=False)
     command('systemctl', '--user', 'set-property', '--runtime', unit, 'MemoryMax=1024M', 'MemoryHigh=780M', 'MemorySwapMax=0')
     slice_path = ROOT / command('systemctl', '--user', 'show', '-p', 'ControlGroup', '--value', unit).strip().lstrip('/')
+    print(command('systemctl', '--user', 'show', '-p', 'ControlGroup', '-p', 'MemoryMax',
+                  '-p', 'EffectiveMemoryMax', '-p', 'MemoryHigh', unit), flush=True)
+    print({key: (slice_path / key).read_text().strip()
+           for key in ('memory.max', 'memory.high', 'memory.swap.max')}, flush=True)
     stack.callback(subprocess.run, ['systemctl', '--user', 'set-property', '--runtime', unit,
                                    'MemoryMax=infinity', 'MemoryHigh=infinity', 'MemorySwapMax=infinity'], timeout=8, check=False)
     for name in ('victim', 'background'):
