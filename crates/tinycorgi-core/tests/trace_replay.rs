@@ -258,6 +258,7 @@ impl ReplayCtx {
                 origin,
                 deadline_sec: self.cfg.policy.default_deadline_sec,
                 enqueued_at: now,
+                generic_probe_match: false,
                 last_wait_reason: None,
             }),
             TraceEvent::Heartbeat {

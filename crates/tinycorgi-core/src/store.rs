@@ -138,7 +138,160 @@ pub struct HistoryStore {
     conn: Connection,
 }
 
+/// Summary limited to retained, completed runs, excluding admission-only records.
+#[derive(Default, serde::Serialize)]
+pub struct RunStats {
+    /// Total rows matching the filters.
+    pub runs: i64,
+    /// Successful executions.
+    pub passed: i64,
+    /// Number of nonzero peak observations.
+    pub measured_peaks: i64,
+    /// Median execution time in milliseconds.
+    pub duration_p50_ms: Option<i64>,
+    /// Nearest-rank 95th percentile execution time.
+    pub duration_p95_ms: Option<i64>,
+    /// Nearest-rank 95th percentile observed memory peak.
+    pub peak_p95_mb: Option<i64>,
+    /// Optional worker groups, keyed by runner then worker count.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub workers: Vec<WorkerStats>,
+    /// Optional queue and reservation observations.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub efficiency: Option<Efficiency>,
+    /// Counts by recorded outcome.
+    pub outcomes: std::collections::BTreeMap<String, i64>,
+}
+
+/// Observations retained for a runner and worker count.
+#[derive(serde::Serialize)]
+pub struct WorkerStats {
+    /// Runner name.
+    pub runner: String,
+    /// Granted workers.
+    pub workers: i64,
+    /// Completed runs.
+    pub runs: i64,
+    /// Average elapsed milliseconds across matching runs.
+    pub mean_duration_ms: f64,
+}
+
+/// Only observed pairs enter the averages. Older payloads may lack timing data.
+#[derive(serde::Serialize)]
+pub struct Efficiency {
+    /// Number of observed queue times.
+    pub queue_samples: i64,
+    /// Average queue time in ms.
+    pub mean_queue_ms: Option<f64>,
+    /// Nearest rank queue p95 in ms.
+    pub queue_p95_ms: Option<i64>,
+    /// Number of measured peaks paired with a reservation.
+    pub reservation_samples: i64,
+    /// Average peak divided by the held reservation.
+    pub mean_peak_to_reserved: Option<f64>,
+    /// Measured peaks exceeding the held reservation.
+    pub over_reservation: i64,
+}
+
 impl HistoryStore {
+    /// Aggregate one consistent SQLite snapshot without loading the full history into Rust.
+    pub fn run_stats(
+        &self,
+        since: i64,
+        session: Option<&str>,
+        runner: Option<&str>,
+    ) -> Result<RunStats, StoreError> {
+        self.detailed_stats(since, session, runner, false, false)
+    }
+
+    /// Include additional grouped or diagnostic queries on demand.
+    pub fn detailed_stats(
+        &self,
+        since: i64,
+        session: Option<&str>,
+        runner: Option<&str>,
+        compare_workers: bool,
+        efficiency: bool,
+    ) -> Result<RunStats, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let filters = params![since, session, runner];
+        let selected = "WITH runs AS (SELECT * FROM run_history WHERE recorded_at_unix_s >= ?1
+            AND (?2 IS NULL OR session_id = ?2) AND (?3 IS NULL OR runner = ?3))";
+        let mut stats = RunStats::default();
+        {
+            let mut stmt = tx.prepare(&format!("{selected} SELECT outcome_class,count(*),count(CASE WHEN peak_mb>0 THEN 1 END) FROM runs GROUP BY outcome_class"))?;
+            let mut rows = stmt.query(filters)?;
+            while let Some(row) = rows.next()? {
+                let count = row.get::<_, i64>(1)?;
+                stats.runs += count;
+                stats.measured_peaks += row.get::<_, i64>(2)?;
+                stats.outcomes.insert(row.get(0)?, count);
+            }
+        }
+        stats.passed = stats
+            .outcomes
+            .get(OutcomeClass::Passed.as_str())
+            .copied()
+            .unwrap_or_default();
+        let percentile = |column: &str,
+                          condition: &str,
+                          count: i64,
+                          pct: i64|
+         -> rusqlite::Result<Option<i64>> {
+            if count == 0 {
+                return Ok(None);
+            }
+            let offset = (count * pct - 1) / 100;
+            let sql = format!(
+                "{selected} SELECT {column} FROM runs {condition}
+                ORDER BY {column} LIMIT 1 OFFSET {offset}"
+            );
+            tx.query_row(&sql, filters, |row| row.get(0)).optional()
+        };
+        stats.duration_p50_ms = percentile("duration_ms", "", stats.runs, 50)?;
+        stats.duration_p95_ms = percentile("duration_ms", "", stats.runs, 95)?;
+        stats.peak_p95_mb = percentile("peak_mb", "WHERE peak_mb > 0", stats.measured_peaks, 95)?;
+        if compare_workers {
+            let mut stmt = tx.prepare(&format!(
+                "{selected} SELECT runner, allocated_workers, count(*), avg(duration_ms)
+                 FROM runs GROUP BY runner, allocated_workers ORDER BY runner, allocated_workers"
+            ))?;
+            stats.workers = stmt
+                .query_map(filters, |row| {
+                    Ok(WorkerStats {
+                        runner: row.get(0)?,
+                        workers: row.get(1)?,
+                        runs: row.get(2)?,
+                        mean_duration_ms: row.get(3)?,
+                    })
+                })?
+                .collect::<Result<_, _>>()?;
+        }
+        if efficiency {
+            let sql = format!("{selected}, observations AS (
+                SELECT json_extract(payload_json,'$.execution.queue_ms') AS wait_ms,
+                  CASE WHEN peak_mb>0 AND json_extract(payload_json,'$.execution.reservation_mb')>0
+                  THEN 1.0*peak_mb/json_extract(payload_json,'$.execution.reservation_mb') END AS ratio
+                FROM runs JOIN job_diagnostics ON job_id=lease_id WHERE json_valid(payload_json))
+                SELECT count(wait_ms),avg(wait_ms),
+                  (SELECT wait_ms FROM observations WHERE wait_ms IS NOT NULL ORDER BY wait_ms LIMIT 1
+                   OFFSET (SELECT max(0,(count(wait_ms)*95+99)/100-1) FROM observations)),
+                  count(ratio),avg(ratio),count(CASE WHEN ratio>1 THEN 1 END) FROM observations");
+            stats.efficiency = Some(tx.query_row(&sql, filters, |row| {
+                Ok(Efficiency {
+                    queue_samples: row.get(0)?,
+                    mean_queue_ms: row.get(1)?,
+                    queue_p95_ms: row.get(2)?,
+                    reservation_samples: row.get(3)?,
+                    mean_peak_to_reserved: row.get(4)?,
+                    over_reservation: row.get(5)?,
+                })
+            })?);
+        }
+        tx.commit()?;
+        Ok(stats)
+    }
+
     /// Resolves the default user-scoped SQLite database path (`$TINYCORGI_DB` or state dir).
     #[must_use]
     pub fn default_db_path() -> PathBuf {
@@ -658,6 +811,9 @@ mod tests {
             session_id: SessionId::try_new("s_store").expect("session id"),
             fingerprint: fp.clone(),
             execution: ExecutionSummary {
+                queue_ms: None,
+                queue_reason: None,
+                peak_mb: None,
                 command: vec!["cargo".to_string(), "test".to_string()],
                 cwd: "/tmp/repo".to_string(),
                 allocated_workers: 4,
@@ -678,6 +834,48 @@ mod tests {
                 message: String::new(),
             },
         }
+    }
+
+    #[test]
+    fn busy_and_full_writes_roll_back_before_retry() -> Result<(), StoreError> {
+        let tmp = TempDir::new()?;
+        let path = tmp.path().join("state.db");
+        let mut store = HistoryStore::open_or_recover(&path)?.store;
+        store.conn.busy_timeout(std::time::Duration::ZERO)?;
+        let fp = sample_fp("transaction");
+        let mut diagnosis = sample_diag("tc_write_1", &fp);
+        // Force overflow pages in the second insert without filling the host disk.
+        diagnosis.recommended_action.message = "x".repeat(256 * 1024);
+        let run = RecordedRun {
+            lease_id: diagnosis.job_id.as_str(),
+            fingerprint: &fp,
+            session_id: "s_store",
+            allocated_workers: 4,
+            peak_mb: 880,
+            duration_ms: 450,
+            outcome_class: OutcomeClass::Passed,
+            diagnosis: Some(&diagnosis),
+            recorded_at_unix_s: 1_700_000_000,
+        };
+        let writer = Connection::open(&path)?;
+        writer.execute_batch("BEGIN IMMEDIATE")?;
+        assert!(matches!(store.record_run(&run), Err(StoreError::Sqlite(e))
+            if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)));
+        writer.execute_batch("ROLLBACK")?;
+        store.conn.execute_batch("PRAGMA max_page_count = 1")?;
+        assert!(matches!(store.record_run(&run), Err(StoreError::Sqlite(e))
+            if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull)));
+        assert_eq!(store.load_samples_for_fingerprint(&fp, 10)?.len(), 0);
+        assert_eq!(store.get_diagnosis(run.lease_id)?, None);
+        store.conn.execute_batch("PRAGMA max_page_count = 4096")?;
+        store.record_run(&run)?;
+        let reader = HistoryStore::open_read_only(&path)?;
+        assert_eq!(reader.load_samples_for_fingerprint(&fp, 10)?.len(), 1);
+        assert_eq!(
+            reader.get_diagnosis(run.lease_id)?.as_ref(),
+            Some(&diagnosis)
+        );
+        Ok(())
     }
 
     #[test]
@@ -756,6 +954,26 @@ mod tests {
         let mut store = HistoryStore::open_or_recover(&db)
             .expect("reopen history")
             .store;
+        let summary = store
+            .detailed_stats(0, Some("history_test"), None, true, true)
+            .expect("read summary");
+        assert_eq!(summary.runs, 2);
+        assert_eq!(summary.peak_p95_mb, Some(2000));
+        assert_eq!(summary.workers[0].runs, 2);
+        assert_eq!(
+            summary
+                .efficiency
+                .expect("efficiency requested")
+                .queue_p95_ms,
+            None
+        );
+        assert_eq!(
+            store
+                .run_stats(0, Some("missing"), None)
+                .expect("empty result")
+                .duration_p50_ms,
+            None
+        );
         let samples = store
             .load_samples_for_fingerprint(&fp, 100)
             .expect("load history");

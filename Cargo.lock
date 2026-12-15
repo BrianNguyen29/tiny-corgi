@@ -988,11 +988,12 @@ dependencies = [
 
 [[package]]
 name = "tinycorgi"
-version = "0.3.0-beta"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
  "libc",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -1007,7 +1008,7 @@ dependencies = [
 
 [[package]]
 name = "tinycorgi-bench"
-version = "0.3.0-beta"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1024,7 +1025,7 @@ dependencies = [
 
 [[package]]
 name = "tinycorgi-core"
-version = "0.3.0-beta"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "libc",
@@ -1047,7 +1048,7 @@ dependencies = [
 
 [[package]]
 name = "tinycorgi-protocol"
-version = "0.3.0-beta"
+version = "0.3.1"
 dependencies = [
  "serde",
  "serde_json",

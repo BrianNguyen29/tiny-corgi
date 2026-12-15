@@ -111,12 +111,18 @@ proptest! {
     fn prop_scheduler_preserves_budget_locks_and_explicit_workers(
         events in prop::collection::vec(sim_event_strategy(), 1..80),
         interactive_probe in any::<bool>(),
+        generic_probe in any::<bool>(),
         micro_stagger in any::<bool>(),
+        adaptive_reserve in prop::option::of(0u32..10),
+        known_pair in any::<bool>(),
     ) {
-        let cfg = if interactive_probe {
+        let mut cfg = if interactive_probe {
             let mut toml = String::from(
                 "[policy.interactive_probe]\nrunner = 'pytest'\nmax_reservation_mb = 2000\n",
             );
+            if generic_probe {
+                toml = String::from("[policy.interactive_probe]\nrunner='generic'\ngeneric_program='/bin/true'\nmax_reservation_mb=256\n");
+            }
             if micro_stagger {
                 toml.push_str(
                     "[policy.interactive_probe.micro_stagger]\ndelay_ms = 3000\nmin_competing_reservation_mb = 512\n",
@@ -126,6 +132,12 @@ proptest! {
         } else {
             HostConfig::default()
         };
+        cfg.policy.adaptive_cpu_reserve = adaptive_reserve;
+        if !interactive_probe && known_pair {
+            cfg.policy.known_test_pair_max_mb = Some(2000);
+        } else if !interactive_probe && micro_stagger {
+            cfg.policy.cold_cargo_pair_max_mb = Some(2000);
+        }
         let initial = HostPressureSample {
             mem_total_mb: 16_384,
             mem_available_mb: 12_000,
@@ -162,13 +174,14 @@ proptest! {
                     if let Some(w) = explicit_workers {
                         expected_explicit.insert(req_id, w);
                     }
+                    let generic = interactive_probe && generic_probe && session_idx % 2 == 0;
                     state.enqueue(QueuedRequest {
                         request_id: req_id,
                         session_id: SessionId::try_new(format!("sess_{session_idx}")).expect("sid"),
                         fingerprint: Fingerprint {
                             repo_id: "repo".into(),
-                            runner: if session_idx % 2 == 0 { "pytest" } else { "cargo" }.into(),
-                            subcommand: "run".into(),
+                            runner: if generic { "generic" } else if session_idx % 2 == 0 { "pytest" } else { "cargo" }.into(),
+                            subcommand: if session_idx % 2 == 0 { "run" } else { "test" }.into(),
                             normalized_target: "tests".into(),
                         },
                         priority,
@@ -178,13 +191,14 @@ proptest! {
                             base_mb: base_mb as f64,
                             per_worker_mb: per_worker_mb as f64,
                             is_cold_start: !req_id.is_multiple_of(3),
-                            is_generic_cold_start: false,
+                            is_generic_cold_start: generic && !req_id.is_multiple_of(3),
                             sample_count: if req_id.is_multiple_of(3) { 4 } else { 0 },
                         },
                         locks: lock_set_from_mask(lock_mask),
                         origin: IngressOrigin::DirectShim,
                         deadline_sec: 900,
                         enqueued_at: now,
+                        generic_probe_match: generic,
                         last_wait_reason: None,
                     });
                 }
@@ -223,19 +237,25 @@ proptest! {
                     .saturating_sub(committed_mb));
             let mut total_granted_mb = 0;
             let mut non_degraded_granted_mb = 0;
+            state.host_hold = (now.as_secs() % 7 == 3).then(|| "I/O pressure".to_owned());
             let decisions = decide(&mut state, &cfg, now);
 
             for d in &decisions {
                 if let ScheduleDecision::Grant {
                     request_id,
+                    lease_id,
                     workers,
                     reservation_mb,
                     degraded_mode,
                     ..
                 } = d
                 {
+                    prop_assert!(state.mark_running(lease_id, now));
+                    prop_assert!(state.host_hold.is_none());
                     if let Some(&exp_w) = expected_explicit.get(request_id) {
                         prop_assert_eq!(*workers, exp_w, "explicit worker flag violated");
+                    } else if let Some(reserve) = adaptive_reserve {
+                        prop_assert!(*workers <= initial.logical_cores.saturating_sub(reserve).max(1));
                     }
                     total_granted_mb += *reservation_mb;
                     if !*degraded_mode {
@@ -314,6 +334,7 @@ proptest! {
             origin: IngressOrigin::CliRun,
             deadline_sec: 900,
             enqueued_at: now,
+            generic_probe_match: false,
             last_wait_reason: None,
         });
 
@@ -341,6 +362,7 @@ proptest! {
             origin: IngressOrigin::CliRun,
             deadline_sec: 900,
             enqueued_at: now,
+            generic_probe_match: false,
             last_wait_reason: None,
         });
 
@@ -374,6 +396,7 @@ proptest! {
                     origin: IngressOrigin::CliRun,
                     deadline_sec: 900,
                     enqueued_at: now,
+                    generic_probe_match: false,
                     last_wait_reason: None,
                 });
             }

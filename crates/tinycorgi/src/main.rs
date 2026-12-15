@@ -44,6 +44,8 @@ enum Commands {
     Mcp(cmd::mcp::McpArgs),
     /// Shows host headroom and scheduled jobs.
     Status(cmd::status::StatusArgs),
+    /// Summarize retained managed runs from local history.
+    Stats(cmd::stats::StatsArgs),
     /// Shows live scheduler status.
     Top(cmd::top::TopArgs),
     /// Cancels an active lease owned by the current session.
@@ -110,6 +112,7 @@ async fn run_cli() -> i32 {
         Some(Commands::Logs(args)) => ("logs", cmd::logs::execute(args).await),
         #[cfg(any(unix, windows))]
         Some(Commands::Mcp(args)) => ("mcp", cmd::mcp::execute(args).await),
+        Some(Commands::Stats(args)) => ("stats", cmd::stats::execute(args)),
         Some(Commands::Status(args)) => ("status", cmd::status::execute(args).await),
         Some(Commands::Top(args)) => ("top", cmd::top::execute(args).await),
         Some(Commands::Cancel(args)) => ("cancel", cmd::cancel::execute(args).await),

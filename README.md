@@ -1,6 +1,6 @@
-# tinycorgi
+# TinyCorgi
 
-`tinycorgi` coordinates local build and test commands. An optional daemon grants leases over local IPC. The CLI starts the command in the caller's working directory and reports its exit status.
+TinyCorgi coordinates concurrent builds and tests on a single machine. When several terminals or coding agents compete for memory, a local daemon decides which commands can start and how many workers they can use. The CLI runs each command in your working directory and forwards its exit status.
 
 ## Build and run
 
@@ -16,6 +16,17 @@ tinycorgi run -- cargo test -j 2
 `doctor` reports host resources and available containment. `preset` suggests worker and command-slot limits for your runner or launcher. The `run` command requests a lease and keeps explicit runner worker flags. Run `tinycorgi --help` for available commands.
 
 Kernel containment depends on the host. Linux uses a delegated systemd user scope when available. Windows uses Job Objects. On macOS, TinyCorgi uses QoS shaping and cleans up the workload process group and descendants it can still identify. A descendant that changes groups and loses its parent before observation can escape that cleanup. Restarting the daemon can also lose identities held only in its memory. Use `tinycorgi doctor --json` to inspect capabilities on your machine.
+
+## Inspect jobs and resource usage
+
+```sh
+tinycorgi doctor --readiness
+tinycorgi status --verbose
+tinycorgi stats --since 24h --efficiency
+tinycorgi stats --runner cargo --compare-workers
+```
+
+Use `status --verbose` to inspect pending reservations and cleanup retries. `stats` summarizes managed runs stored in local history. For a finished job, pass its lease ID to `tinycorgi explain JOB_ID` to read the recorded diagnosis. Add `--json` to these commands for machine-readable output.
 
 ## Agent integration
 

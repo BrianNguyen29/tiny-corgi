@@ -192,6 +192,15 @@ pub struct RecommendedAction {
 /// Summary of the executed command and resource allocation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionSummary {
+    /// Time spent waiting for admission, excluding client setup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_ms: Option<u64>,
+    /// Last queue notice delivered before grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_reason: Option<String>,
+    /// Peak measured for this execution, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_mb: Option<u64>,
     /// Executed command arguments.
     pub command: Vec<String>,
     /// Working directory where the command ran.

@@ -225,6 +225,9 @@ fn sample_daemon_messages(
         session_id: session_id.clone(),
         fingerprint: fp.clone(),
         execution: ExecutionSummary {
+            queue_ms: None,
+            queue_reason: None,
+            peak_mb: None,
             command: vec!["cargo".into(), "nextest".into(), "run".into()],
             cwd: "/home/dev/repo".to_string(),
             allocated_workers: 4,

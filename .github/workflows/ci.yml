@@ -60,3 +60,16 @@ jobs:
       - run: cargo +stable deny check
       - run: python3 scripts/test_audit_docs.py
       - run: make doc-audit
+
+  benchmark-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test benchmark tools
+        run: |
+          for suite in bench/tinycorgi-bench/scripts/test-*.py; do
+            python3 -B "$suite"
+          done

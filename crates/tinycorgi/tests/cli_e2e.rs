@@ -638,7 +638,14 @@ async fn e2e_autostart_within_2s_and_nested_lease_passthrough() {
         && let Some(pid) = stream.peer_cred().expect("peer_cred").pid()
     {
         // SAFETY: terminates the isolated autostarted test daemon owned by this test.
-        unsafe { libc::kill(pid, libc::SIGTERM) };
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while sock_path.try_exists().expect("check daemon socket") {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("autostart daemon must process SIGTERM during IPC accept");
     }
     let out = out
         .expect("autostart fixture completed in 10s")

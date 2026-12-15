@@ -164,6 +164,7 @@ mod tests {
             origin: IngressOrigin::CliRun,
             deadline_sec: 900,
             enqueued_at: Duration::ZERO,
+            generic_probe_match: false,
             last_wait_reason: None,
         };
         state.enqueue(cold(1, "build", "cargo", Priority::Normal));
@@ -229,6 +230,7 @@ mod tests {
             origin: IngressOrigin::CliRun,
             deadline_sec: 60,
             enqueued_at: Duration::ZERO,
+            generic_probe_match: false,
             last_wait_reason: None,
         });
         let decisions = decide(&mut state.clone(), &cfg, now);

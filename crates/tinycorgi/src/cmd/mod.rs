@@ -15,6 +15,7 @@ pub mod preset;
 pub mod run;
 #[cfg(any(unix, windows))]
 pub mod shim;
+pub mod stats;
 pub mod status;
 #[cfg(any(unix, windows))]
 pub mod submit;

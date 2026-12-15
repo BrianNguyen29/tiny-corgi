@@ -722,7 +722,7 @@ fn terminate_win32_job(
 
 /// Polls `job` until it reports zero active processes or `timeout` elapses.
 fn wait_job_drain(job: HANDLE, timeout: Duration) -> Result<bool, PlatformError> {
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
     loop {
         match job_active_processes(job) {
             Some(0) => return Ok(true),
@@ -733,7 +733,7 @@ fn wait_job_drain(job: HANDLE, timeout: Duration) -> Result<bool, PlatformError>
                 ));
             }
         }
-        if Instant::now() >= deadline {
+        if started.elapsed() >= timeout {
             return Ok(false);
         }
         std::thread::sleep(JOB_DRAIN_POLL_INTERVAL);

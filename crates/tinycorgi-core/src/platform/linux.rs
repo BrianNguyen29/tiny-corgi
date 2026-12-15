@@ -49,39 +49,7 @@ impl LinuxBackend {
 #[async_trait]
 impl PlatformBackend for LinuxBackend {
     async fn probe_capabilities(&self) -> PlatformCapabilities {
-        let static_probe = tokio::task::spawn_blocking(probe_static_linux)
-            .await
-            .unwrap_or_else(|_| StaticLinuxProbe::degraded("static Linux probe panicked"));
-
-        let bus_ok = match connect_user_bus().await {
-            Ok(conn) => ping_systemd_manager(&conn).await.is_ok(),
-            Err(_) => false,
-        };
-
-        let mut reasons = static_probe.reasons;
-        if !bus_ok {
-            reasons.push("systemd --user D-Bus manager is unreachable".to_string());
-        }
-
-        let has_l3 = static_probe.tier == StaticTier::L3Delegated && bus_ok;
-        let level = if has_l3 {
-            CapabilityLevel::L3Contain
-        } else if static_probe.tier != StaticTier::L1Only {
-            CapabilityLevel::L2Shape
-        } else {
-            CapabilityLevel::L1Supervise
-        };
-
-        PlatformCapabilities {
-            level,
-            os_family: static_probe.os_family,
-            has_kernel_memory_high: has_l3,
-            has_kernel_memory_max: has_l3,
-            memory_limit_is_commit_based: false,
-            has_psi_pressure: static_probe.has_psi_pressure,
-            has_atomic_tree_kill: has_l3 && static_probe.has_cgroup_kill,
-            degradation_reasons: reasons,
-        }
+        probe_capabilities_with_connection().await.0
     }
 
     async fn sample_host_pressure(&self) -> Result<HostPressureSample, PlatformError> {
@@ -95,7 +63,7 @@ impl PlatformBackend for LinuxBackend {
         cmd: PreparedCommand,
         spec: ContainmentSpec,
     ) -> Result<ContainedChild, PlatformError> {
-        let caps = self.probe_capabilities().await;
+        let (caps, bus_conn) = probe_capabilities_with_connection().await;
         if caps.level != CapabilityLevel::L3Contain {
             tracing::debug!(
                 level = %caps.level,
@@ -105,7 +73,7 @@ impl PlatformBackend for LinuxBackend {
             return FallbackBackend::new().spawn_process_group(cmd).await;
         }
 
-        spawn_l3_systemd_scope(cmd, spec, &caps).await
+        spawn_l3_systemd_scope(cmd, spec, &caps, bus_conn).await
     }
 
     async fn terminate_handle(
@@ -130,9 +98,66 @@ impl PlatformBackend for LinuxBackend {
     }
 
     async fn discover_active_handles(&self) -> Vec<ContainmentHandle> {
-        tokio::task::spawn_blocking(discover_linux_active_scopes)
+        self.discover_active_handles_checked()
             .await
             .unwrap_or_default()
+    }
+
+    async fn discover_active_handles_checked(
+        &self,
+    ) -> Result<Vec<ContainmentHandle>, PlatformError> {
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let slice_name = tinycorgi_slice_name();
+        let slice_dir = PathBuf::from(format!(
+            "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/{slice_name}"
+        ));
+        let handles = tokio::task::spawn_blocking(move || discover_linux_active_scopes(&slice_dir))
+            .await
+            .map_err(io::Error::other)??;
+        Ok(handles)
+    }
+}
+
+async fn probe_capabilities_with_connection() -> (PlatformCapabilities, Option<zbus::Connection>) {
+    let static_probe = tokio::task::spawn_blocking(probe_static_linux)
+        .await
+        .unwrap_or_else(|_| StaticLinuxProbe::degraded("static Linux probe panicked"));
+
+    let bus_conn = match connect_user_bus().await {
+        Ok(conn) => ping_systemd_manager(&conn).await.is_ok().then_some(conn),
+        Err(_) => None,
+    };
+    let caps = capabilities_from_probe(static_probe, bus_conn.is_some());
+    (caps, bus_conn)
+}
+
+fn capabilities_from_probe(
+    static_probe: StaticLinuxProbe,
+    has_bus_connection: bool,
+) -> PlatformCapabilities {
+    let mut reasons = static_probe.reasons;
+    if !has_bus_connection {
+        reasons.push("systemd --user D-Bus manager is unreachable".to_string());
+    }
+
+    let has_l3 = static_probe.tier == StaticTier::L3Delegated && has_bus_connection;
+    let level = if has_l3 {
+        CapabilityLevel::L3Contain
+    } else if static_probe.tier != StaticTier::L1Only {
+        CapabilityLevel::L2Shape
+    } else {
+        CapabilityLevel::L1Supervise
+    };
+
+    PlatformCapabilities {
+        level,
+        os_family: static_probe.os_family,
+        has_kernel_memory_high: has_l3,
+        has_kernel_memory_max: has_l3,
+        memory_limit_is_commit_based: false,
+        has_psi_pressure: static_probe.has_psi_pressure,
+        has_atomic_tree_kill: has_l3 && static_probe.has_cgroup_kill,
+        degradation_reasons: reasons,
     }
 }
 
@@ -162,19 +187,17 @@ fn tinycorgi_slice_name() -> String {
     }
 }
 
-fn discover_linux_active_scopes() -> Vec<ContainmentHandle> {
-    let uid = nix::unistd::Uid::effective().as_raw();
-    let slice_name = tinycorgi_slice_name();
-    let slice_dir = PathBuf::from(format!(
-        "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/{slice_name}"
-    ));
-    let Ok(entries) = fs::read_dir(&slice_dir) else {
-        return Vec::new();
+fn discover_linux_active_scopes(slice_dir: &Path) -> io::Result<Vec<ContainmentHandle>> {
+    let entries = match fs::read_dir(slice_dir) {
+        Ok(entries) => entries,
+        // The slice is created lazily. A missing directory is normal before the first grant.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
     };
 
     let mut handles = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for entry in entries {
+        let path = entry?.path();
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
@@ -183,15 +206,21 @@ fn discover_linux_active_scopes() -> Vec<ContainmentHandle> {
         {
             continue;
         }
-        if !cgroup_is_populated(&path) {
+        if !read_cgroup_populated(&path)? {
             continue;
         }
-        let Some(root_pid) = fs::read_to_string(path.join("cgroup.procs"))
-            .ok()
-            .and_then(|raw| raw.lines().find_map(|l| l.trim().parse::<u32>().ok()))
-        else {
-            continue;
+        let procs = match fs::read_to_string(path.join("cgroup.procs")) {
+            Ok(procs) => procs,
+            // The job may finish between the population check and the PID scan.
+            Err(error) if is_cgroup_removed(&error) && !read_cgroup_populated(&path)? => continue,
+            Err(error) => return Err(error),
         };
+        // A populated scope may have processes only in descendant cgroups. The named
+        // scope is still the cleanup boundary even when there's no root PID to check.
+        let root_pid = procs
+            .lines()
+            .find_map(|line| line.trim().parse::<u32>().ok())
+            .unwrap_or(0);
         let start_time_ticks = read_proc_stat_start_time(root_pid).unwrap_or(0);
         handles.push(ContainmentHandle::SystemdScope {
             unit_name: name.to_string(),
@@ -200,7 +229,7 @@ fn discover_linux_active_scopes() -> Vec<ContainmentHandle> {
             start_time_ticks,
         });
     }
-    handles
+    Ok(handles)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,6 +269,54 @@ fn detect_os_family() -> String {
         "wsl2".to_string()
     } else {
         "linux".to_string()
+    }
+}
+
+/// Additional opt-in admission signals. Only the fixed OS query runs on WSL.
+pub async fn host_admission_hold(recovering: bool) -> Option<&'static str> {
+    let io = tokio::fs::read_to_string("/proc/pressure/io").await.ok();
+    let some = io.as_deref().and_then(|text| parse_psi_memory(text).0);
+    match some {
+        None => return Some("Linux I/O pressure unavailable"),
+        Some(value) if value >= if recovering { 5.0 } else { 10.0 } => {
+            return Some("Linux I/O pressure high");
+        }
+        _ => {}
+    }
+    if detect_os_family() != "wsl2" {
+        return None;
+    }
+    let mut probe = tokio::process::Command::new(
+        "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+    );
+    probe.current_dir("/mnt/c/Windows/System32")
+        .kill_on_drop(true)
+        .args(["-NoProfile", "-NonInteractive", "-Command",
+            "$os = Get-CimInstance Win32_OperatingSystem -Property FreePhysicalMemory,FreeVirtualMemory -ErrorAction Stop; $os.FreePhysicalMemory; $os.FreeVirtualMemory"]);
+    let output = tokio::time::timeout(Duration::from_secs(5), probe.output()).await;
+    let Ok(Ok(output)) = output else {
+        return Some("Windows memory query unavailable");
+    };
+    if !output.status.success() {
+        return Some("Windows memory query failed");
+    }
+    windows_memory_hold(&String::from_utf8_lossy(&output.stdout), recovering)
+}
+
+fn windows_memory_hold(raw: &str, recovering: bool) -> Option<&'static str> {
+    let mut fields = raw.split_whitespace().map(str::parse::<u64>);
+    let (Some(Ok(physical)), Some(Ok(commit)), None) =
+        (fields.next(), fields.next(), fields.next())
+    else {
+        return Some("Windows memory counters unavailable");
+    };
+    let minimum_kib = if recovering { 3 } else { 2 } * 1024 * 1024;
+    if physical < minimum_kib {
+        Some("Windows physical memory low")
+    } else if commit < minimum_kib {
+        Some("Windows commit headroom low")
+    } else {
+        None
     }
 }
 
@@ -513,6 +590,7 @@ async fn spawn_l3_systemd_scope(
     cmd: PreparedCommand,
     spec: ContainmentSpec,
     _caps: &PlatformCapabilities,
+    bus_conn: Option<zbus::Connection>,
 ) -> Result<ContainedChild, PlatformError> {
     let (pid_read_fd, pid_write_fd) = pipe2(OFlag::O_CLOEXEC)
         .map_err(|err| PlatformError::SpawnFailed(format!("pid pipe2 failed: {err}")))?;
@@ -556,10 +634,10 @@ async fn spawn_l3_systemd_scope(
     })?;
 
     let unit_name = format!("tinycorgi-{}.scope", spec.lease_id.as_str());
-    let setup_res = setup_transient_scope(&unit_name, child_pid, &spec).await;
+    let setup_res = setup_transient_scope(&unit_name, child_pid, &spec, bus_conn).await;
 
-    let cgroup_path = match setup_res {
-        Ok(path) => path,
+    let (cgroup_path, connection) = match setup_res {
+        Ok(scope) => scope,
         Err(err) => {
             // Abort frozen child cleanly before execve by closing go pipe.
             drop(go_write_fd);
@@ -569,7 +647,8 @@ async fn spawn_l3_systemd_scope(
     };
 
     ensure_oom_group_enabled(&cgroup_path);
-    let tracker = CgroupStatsTracker::attach(&cgroup_path, &unit_name, spec.memory_max_mb);
+    let tracker =
+        CgroupStatsTracker::attach(&cgroup_path, &unit_name, spec.memory_max_mb, connection);
     let stats_reader = tracker.reader();
 
     if let Err(err) = send_go_byte(go_write_fd).await {
@@ -632,10 +711,16 @@ async fn setup_transient_scope(
     unit_name: &str,
     child_pid: u32,
     spec: &ContainmentSpec,
-) -> Result<PathBuf, PlatformError> {
-    let conn = connect_user_bus().await.map_err(|err| {
-        PlatformError::ContainmentSetupFailed(format!("D-Bus user session connect failed: {err}"))
-    })?;
+    bus_conn: Option<zbus::Connection>,
+) -> Result<(PathBuf, zbus::Connection), PlatformError> {
+    let conn = match bus_conn {
+        Some(conn) => conn,
+        None => connect_user_bus().await.map_err(|err| {
+            PlatformError::ContainmentSetupFailed(format!(
+                "D-Bus user session connect failed: {err}"
+            ))
+        })?,
+    };
 
     let pids = vec![child_pid];
     let slice_name = tinycorgi_slice_name();
@@ -716,7 +801,8 @@ async fn setup_transient_scope(
         }
     }
 
-    wait_for_scope_cgroup(child_pid, unit_name).await
+    let path = wait_for_scope_cgroup(child_pid, unit_name).await?;
+    Ok((path, conn))
 }
 
 async fn wait_for_scope_cgroup(child_pid: u32, unit_name: &str) -> Result<PathBuf, PlatformError> {
@@ -839,9 +925,9 @@ async fn signal_scope(unit_name: &str, signal: i32) -> Result<(), zbus::Error> {
 }
 
 async fn wait_for_empty_cgroup(cg: &Path, wait: Duration) -> io::Result<bool> {
-    let deadline = tokio::time::Instant::now() + wait;
+    let started = tokio::time::Instant::now();
     while read_cgroup_populated(cg)? {
-        if tokio::time::Instant::now() >= deadline {
+        if started.elapsed() >= wait {
             return Ok(false);
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -872,10 +958,6 @@ fn read_cgroup_populated(cg: &Path) -> io::Result<bool> {
     }
 }
 
-fn cgroup_is_populated(cg: &Path) -> bool {
-    read_cgroup_populated(cg).unwrap_or(true)
-}
-
 #[derive(Debug)]
 struct CgroupStatsState {
     stats: Mutex<ContainmentStats>,
@@ -889,6 +971,7 @@ impl StatsReader for CgroupStatsState {
 
 struct CgroupStatsTracker {
     unit_name: String,
+    connection: zbus::Connection,
     memory_max_mb: Option<u64>,
     state: Arc<CgroupStatsState>,
     stop_write_fd: Option<OwnedFd>,
@@ -896,7 +979,12 @@ struct CgroupStatsTracker {
 }
 
 impl CgroupStatsTracker {
-    fn attach(cgroup_path: &Path, unit_name: &str, memory_max_mb: Option<u64>) -> Self {
+    fn attach(
+        cgroup_path: &Path,
+        unit_name: &str,
+        memory_max_mb: Option<u64>,
+        connection: zbus::Connection,
+    ) -> Self {
         let state = Arc::new(CgroupStatsState {
             stats: Mutex::new(ContainmentStats::default()),
         });
@@ -924,6 +1012,7 @@ impl CgroupStatsTracker {
         let Ok((stop_r, stop_w)) = pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK) else {
             return Self {
                 unit_name: unit_name.to_string(),
+                connection,
                 memory_max_mb,
                 state,
                 stop_write_fd: None,
@@ -931,6 +1020,7 @@ impl CgroupStatsTracker {
             };
         };
 
+        let cpu_file = File::open(cgroup_path.join("cpu.stat")).ok();
         let worker_state = Arc::clone(&state);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let worker = std::thread::Builder::new()
@@ -941,6 +1031,7 @@ impl CgroupStatsTracker {
                     ev_file.as_ref(),
                     pk_file.as_ref(),
                     cur_file.as_ref(),
+                    cpu_file.as_ref(),
                     &stop_r,
                     &worker_state.stats,
                 );
@@ -952,6 +1043,7 @@ impl CgroupStatsTracker {
 
         Self {
             unit_name: unit_name.to_string(),
+            connection,
             memory_max_mb,
             state,
             stop_write_fd: Some(stop_w),
@@ -979,6 +1071,7 @@ impl StatsReader for CgroupStatsTracker {
 #[async_trait]
 impl StatsTracker for CgroupStatsTracker {
     async fn finish(&mut self) -> ContainmentStats {
+        let started = std::time::Instant::now();
         if let Some(fd) = self.stop_write_fd.take() {
             let mut file = File::from(fd);
             let _ = file.write_all(&[1u8]);
@@ -987,7 +1080,14 @@ impl StatsTracker for CgroupStatsTracker {
             let _ = tokio::task::spawn_blocking(move || handle.join()).await;
         }
         let mut snap = self.state.snapshot();
-        if snap.cgroup_oom_kills == 0 && query_scope_oom_and_reset_failed(&self.unit_name).await {
+        snap.cgroup_stats_finish = Some(started.elapsed());
+        if snap.cgroup_oom_kills > 0 {
+            return snap;
+        }
+        let query_started = std::time::Instant::now();
+        let killed = query_scope_oom_and_reset_failed(&self.connection, &self.unit_name).await;
+        snap.systemd_oom_check = Some(query_started.elapsed());
+        if killed {
             snap.cgroup_oom_kills = 1;
             if snap.peak_mb.unwrap_or(0) == 0
                 && let Some(max_mb) = self.memory_max_mb
@@ -1004,8 +1104,8 @@ async fn dbus_get_string_property(
     path: &zbus::OwnedObjectPath,
     iface: &str,
     prop: &str,
-) -> Option<String> {
-    let reply = conn
+) -> Result<Option<String>, ()> {
+    let reply = match conn
         .call_method(
             Some(SYSTEMD_BUS_NAME),
             path.as_ref(),
@@ -1014,74 +1114,125 @@ async fn dbus_get_string_property(
             &(iface, prop),
         )
         .await
-        .ok()?;
-    let val = reply.body().deserialize::<zbus::OwnedVariant>().ok()?;
-    String::try_from(val).ok()
+    {
+        Ok(reply) => reply,
+        // A successfully drained transient scope can disappear between polls.
+        Err(zbus::Error::MethodError(name, _, _))
+            if matches!(
+                name.as_str(),
+                "org.freedesktop.DBus.Error.UnknownObject" | "org.freedesktop.systemd1.NoSuchUnit"
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(_) => return Err(()),
+    };
+    let val = reply
+        .body()
+        .deserialize::<zbus::OwnedVariant>()
+        .map_err(|_| ())?;
+    String::try_from(val).map(Some).map_err(|_| ())
 }
 
-async fn query_scope_oom_and_reset_failed(unit_name: &str) -> bool {
-    let Ok(conn) = connect_user_bus().await else {
+async fn query_scope_oom_and_reset_failed(connection: &zbus::Connection, unit_name: &str) -> bool {
+    // The session bus may have restarted during a long job. Retry reads once,
+    // sharing the poll budget and never replaying ResetFailedUnit.
+    let mut remaining = SCOPE_POLL_DELAYS_MS.len() + 1;
+    let mut connection = connection.clone();
+    let result = tokio::time::timeout(SCOPE_ATTACH_TIMEOUT, async {
+        let first = poll_scope_result(&connection, unit_name, &mut remaining).await;
+        if first.is_ok() || remaining == 0 {
+            return first;
+        }
+        connection = connect_user_bus().await.map_err(|_| ())?;
+        poll_scope_result(&connection, unit_name, &mut remaining).await
+    })
+    .await;
+    let Ok(Ok(Some(result))) = result else {
         return false;
     };
-    let mut is_oom = false;
-    for _ in 0..10 {
-        let Ok(reply) = conn
-            .call_method(
-                Some(SYSTEMD_BUS_NAME),
-                SYSTEMD_OBJ_PATH,
-                Some(SYSTEMD_MGR_IFACE),
-                "GetUnit",
-                &unit_name,
-            )
-            .await
-        else {
-            break;
-        };
-        let Ok(unit_path) = reply.body().deserialize::<zbus::OwnedObjectPath>() else {
-            break;
-        };
+    // A slow reset must not discard a known OOM result.
+    let _ = tokio::time::timeout(
+        SCOPE_ATTACH_TIMEOUT,
+        connection.call_method(
+            Some(SYSTEMD_BUS_NAME),
+            SYSTEMD_OBJ_PATH,
+            Some(SYSTEMD_MGR_IFACE),
+            "ResetFailedUnit",
+            &unit_name,
+        ),
+    )
+    .await;
+    result == "oom-kill"
+}
+
+// Probe sooner for short jobs while retaining ten reads and the 90 ms delay budget.
+const SCOPE_POLL_DELAYS_MS: [u64; 9] = [2, 4, 6, 8, 10, 12, 14, 16, 18];
+
+// Only failed units have a Result to read and a failed state to reset.
+async fn poll_scope_result(
+    conn: &zbus::Connection,
+    unit_name: &str,
+    remaining: &mut usize,
+) -> Result<Option<String>, ()> {
+    // The object path is stable for the lifetime of this unit. Resolve again on reconnect.
+    let reply = match conn
+        .call_method(
+            Some(SYSTEMD_BUS_NAME),
+            SYSTEMD_OBJ_PATH,
+            Some(SYSTEMD_MGR_IFACE),
+            "GetUnit",
+            &unit_name,
+        )
+        .await
+    {
+        Ok(reply) => reply,
+        Err(zbus::Error::MethodError(name, _, _))
+            if name.as_str() == "org.freedesktop.systemd1.NoSuchUnit" =>
+        {
+            return Ok(None);
+        }
+        Err(_) => return Err(()),
+    };
+    let unit_path = reply
+        .body()
+        .deserialize::<zbus::OwnedObjectPath>()
+        .map_err(|_| ())?;
+    while *remaining > 0 {
+        *remaining -= 1;
         let Some(state) = dbus_get_string_property(
-            &conn,
+            conn,
             &unit_path,
             "org.freedesktop.systemd1.Unit",
             "ActiveState",
         )
-        .await
+        .await?
         else {
-            break;
+            return Ok(None);
         };
         if state == "failed" {
-            is_oom = dbus_get_string_property(
-                &conn,
+            return dbus_get_string_property(
+                conn,
                 &unit_path,
                 "org.freedesktop.systemd1.Scope",
                 "Result",
             )
-            .await
-            .is_some_and(|res| res == "oom-kill");
-            let _ = conn
-                .call_method(
-                    Some(SYSTEMD_BUS_NAME),
-                    SYSTEMD_OBJ_PATH,
-                    Some(SYSTEMD_MGR_IFACE),
-                    "ResetFailedUnit",
-                    &unit_name,
-                )
-                .await;
+            .await;
+        }
+        if state == "inactive" || *remaining == 0 {
             break;
         }
-        if state == "inactive" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        let delay = SCOPE_POLL_DELAYS_MS[SCOPE_POLL_DELAYS_MS.len() - *remaining];
+        tokio::time::sleep(Duration::from_millis(delay)).await;
     }
-    is_oom
+    Ok(None)
 }
 
 fn monitor_cgroup_loop(
     ev_file: Option<&File>,
     pk_file: Option<&File>,
     cur_file: Option<&File>,
+    cpu_file: Option<&File>,
     stop_r: &OwnedFd,
     stats: &Mutex<ContainmentStats>,
 ) {
@@ -1140,6 +1291,20 @@ fn monitor_cgroup_loop(
             }
         }
 
+        if let Some(raw) = cpu_file.and_then(|file| pread_to_string(file, 1024).ok()) {
+            let field = |key: &str| {
+                raw.lines()
+                    .find_map(|line| line.strip_prefix(key))?
+                    .parse::<u64>()
+                    .ok()
+            };
+            if let Some(usage) = field("usage_usec ")
+                && let Ok(mut snapshot) = stats.lock()
+            {
+                snapshot.scope_cpu =
+                    Some((usage, field("nr_throttled "), field("throttled_usec ")));
+            }
+        }
         let alive = sample_cgroup_fds(ev_file, pk_file, cur_file, stats);
         if stop_signaled || !alive {
             break;
@@ -1277,14 +1442,133 @@ pub(crate) const fn bytes_to_mb_ceil(bytes: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        bytes_to_mb_ceil, extract_v2_cgroup_relpath, parse_meminfo_mb, parse_memory_events,
-        parse_proc_stat_start_time_str, parse_psi_memory,
+        StaticLinuxProbe, StaticTier, bytes_to_mb_ceil, capabilities_from_probe,
+        discover_linux_active_scopes, extract_v2_cgroup_relpath, parse_meminfo_mb,
+        parse_memory_events, parse_proc_stat_start_time_str, parse_psi_memory, windows_memory_hold,
     };
+    use std::{fs, io};
+    use tinycorgi_protocol::{CapabilityLevel, ContainmentHandle};
+
+    fn test_probe(tier: StaticTier, has_cgroup_kill: bool) -> StaticLinuxProbe {
+        StaticLinuxProbe {
+            os_family: "linux".to_string(),
+            tier,
+            has_cgroup_kill,
+            has_psi_pressure: true,
+            reasons: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn capability_levels_and_reasons_do_not_change_with_connection_reuse() {
+        let l3 = capabilities_from_probe(test_probe(StaticTier::L3Delegated, true), true);
+        assert_eq!(l3.level, CapabilityLevel::L3Contain);
+        assert!(l3.has_kernel_memory_high && l3.has_kernel_memory_max);
+        assert!(l3.has_atomic_tree_kill);
+        assert_eq!(l3.degradation_reasons, Vec::<String>::new());
+
+        let unreachable = capabilities_from_probe(test_probe(StaticTier::L3Delegated, true), false);
+        assert_eq!(unreachable.level, CapabilityLevel::L2Shape);
+        assert!(!unreachable.has_kernel_memory_high && !unreachable.has_atomic_tree_kill);
+        assert!(
+            unreachable
+                .degradation_reasons
+                .iter()
+                .any(|r| r.contains("unreachable"))
+        );
+
+        let l2 = capabilities_from_probe(test_probe(StaticTier::L2MemoryInfoOnly, false), true);
+        assert_eq!(l2.level, CapabilityLevel::L2Shape);
+
+        let l1 = capabilities_from_probe(test_probe(StaticTier::L1Only, false), false);
+        assert_eq!(l1.level, CapabilityLevel::L1Supervise);
+    }
+
+    #[test]
+    fn discovery_only_accepts_an_absent_slice_as_empty() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let slice = dir.path().join("tinycorgi.slice");
+        assert_eq!(discover_linux_active_scopes(&slice)?, []);
+        fs::write(&slice, "not a cgroup directory")?;
+        assert_eq!(
+            discover_linux_active_scopes(&slice)
+                .expect_err("scan must confirm absence")
+                .kind(),
+            io::ErrorKind::NotADirectory
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_requires_evidence_and_can_retry_a_populated_scope() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let scope = dir.path().join("tinycorgi-tc_00000001.scope");
+        fs::create_dir(&scope)?;
+        let events = scope.join("cgroup.events");
+        fs::write(&events, "populated unknown\n")?;
+        assert_eq!(
+            discover_linux_active_scopes(dir.path())
+                .expect_err("unreadable state is not empty")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        fs::write(&events, "populated 1\n")?;
+        assert!(discover_linux_active_scopes(dir.path()).is_err());
+        fs::write(scope.join("cgroup.procs"), "")?;
+        assert!(matches!(
+            discover_linux_active_scopes(dir.path())?.as_slice(),
+            [ContainmentHandle::SystemdScope { root_pid: 0, .. }]
+        ));
+        fs::write(&events, "populated 0\n")?;
+        assert_eq!(discover_linux_active_scopes(dir.path())?, []);
+
+        fs::write(&events, "populated 1\n")?;
+        let current_pid = std::process::id();
+        fs::write(scope.join("cgroup.procs"), format!("{current_pid}\n"))?;
+        let handles = discover_linux_active_scopes(dir.path())?;
+        assert!(
+            matches!(
+                handles.as_slice(),
+                [ContainmentHandle::SystemdScope {
+                    root_pid,
+                    start_time_ticks,
+                    ..
+                }] if *root_pid == current_pid && *start_time_ticks > 0
+            ),
+            "populated scope must preserve its root PID and start time: {handles:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cleanup_wait_accepts_an_empty_scope_with_a_large_grace() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("cgroup.events"), "populated 0\n")?;
+        assert!(super::wait_for_empty_cgroup(dir.path(), std::time::Duration::MAX).await?);
+        Ok(())
+    }
 
     #[test]
     fn parses_proc_stat_start_time_with_spaces_and_parens_in_comm() {
         let sample = "4210 (my (weird) proc) S 1 4210 4210 0 -1 4194304 100 0 0 0 1 2 3 4 20 0 1 0 987654321 12345 67";
         assert_eq!(parse_proc_stat_start_time_str(sample), Some(987_654_321));
+    }
+
+    #[test]
+    fn windows_admission_requires_both_counters_and_recovery_margin() {
+        assert_eq!(windows_memory_hold("3145728\r\n3145728\r\n", true), None);
+        assert_eq!(windows_memory_hold("2500000 2500000", false), None);
+        for raw in [
+            "",
+            "5000000",
+            "bad 5000000",
+            "1 5000000",
+            "5000000 0",
+            "5000000 5000000 1",
+        ] {
+            assert!(windows_memory_hold(raw, false).is_some());
+        }
+        assert!(windows_memory_hold("2500000 2500000", true).is_some());
     }
 
     #[test]

@@ -112,6 +112,26 @@ impl HostConfig {
                 reason: "must be >= 5 seconds".to_string(),
             });
         }
+        if self.policy.known_test_pair_max_mb.is_some_and(|mb| {
+            mb < 64
+                || self.policy.cold_cargo_pair_max_mb.is_some()
+                || self.policy.interactive_probe.is_some()
+        }) {
+            return Err(ConfigError::Validation {
+                field: "policy.known_test_pair_max_mb",
+                reason: "requires >= 64 MiB and an exclusive cold-start policy".into(),
+            });
+        }
+        if self
+            .policy
+            .cold_cargo_pair_max_mb
+            .is_some_and(|mb| mb < 64 || self.policy.interactive_probe.is_some())
+        {
+            return Err(ConfigError::Validation {
+                field: "policy.cold_cargo_pair_max_mb",
+                reason: "requires >= 64 MiB and cannot be combined with interactive_probe".into(),
+            });
+        }
         if let Some(probe) = &self.policy.interactive_probe {
             probe.validate()?;
             if let Some(stagger) = &probe.micro_stagger
@@ -247,6 +267,17 @@ pub struct PolicyConfig {
     /// Optional bounded exception to the cold-start probe gate for one interactive runner.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interactive_probe: Option<InteractiveProbeConfig>,
+    /// Opt-in ceiling per lease for a pair of small cold Cargo tests on a quiet host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cold_cargo_pair_max_mb: Option<u64>,
+    /// Allow a pair of recognized small test runners on a quiet host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub known_test_pair_max_mb: Option<u64>,
+    /// Use observed CPU demand for automatic workers, leaving this many cores free.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adaptive_cpu_reserve: Option<u32>,
+    /// Monitor sustained Linux I/O pressure and Windows memory on WSL2.
+    pub monitor_host_pressure: bool,
     /// Default lease runtime ceiling in seconds.
     pub default_deadline_sec: u64,
     /// Graceful termination window before forceful kill (`cgroup.kill` / `TerminateJobObject`).
@@ -269,6 +300,10 @@ impl Default for PolicyConfig {
             stagger_sec: 5,
             max_wait_heavy_sec: 45,
             interactive_probe: None,
+            cold_cargo_pair_max_mb: None,
+            known_test_pair_max_mb: None,
+            adaptive_cpu_reserve: None,
+            monitor_host_pressure: false,
             default_deadline_sec: 900,
             kill_grace_sec: 10,
             retry_on: Vec::new(),
@@ -287,6 +322,9 @@ pub struct InteractiveProbeConfig {
     pub runner: String,
     /// Maximum estimated reservation at the worker count that would be granted.
     pub max_reservation_mb: u64,
+    /// Exact absolute executable, without arguments, eligible for a generic cold probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generic_program: Option<String>,
     /// Optional experimental micro-stagger for the exception (`R1`); absent by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub micro_stagger: Option<InteractiveProbeStaggerConfig>,
@@ -303,6 +341,17 @@ impl InteractiveProbeConfig {
             return Err(ConfigError::Validation {
                 field: "policy.interactive_probe.runner",
                 reason: "must be a lowercase runner identifier".into(),
+            });
+        }
+        if let Some(program) = &self.generic_program
+            && (self.runner != "generic"
+                || !program.starts_with('/')
+                || program.len() < 2
+                || self.max_reservation_mb > 256)
+        {
+            return Err(ConfigError::Validation {
+                field: "policy.interactive_probe.generic_program",
+                reason: "requires generic runner, absolute Unix path and at most 256 MiB".into(),
             });
         }
         if self.max_reservation_mb < 64 {

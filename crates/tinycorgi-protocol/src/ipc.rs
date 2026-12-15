@@ -310,11 +310,40 @@ pub struct ActiveJobView {
     pub usage_mb: u64,
     /// Elapsed runtime in seconds.
     pub elapsed_sec: u64,
+    /// Recent positive CPU activity. Legacy heartbeats also use zero for unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_millicores: Option<u32>,
+    /// Available when a new daemon is reclaiming the lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup: Option<CleanupView>,
+}
+
+/// Bounded diagnostic state without platform paths or raw error text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanupView {
+    /// Three or more attempts have failed without confirmation.
+    #[serde(default)]
+    pub stalled: bool,
+    /// Seconds since cleanup was requested.
+    #[serde(default)]
+    pub elapsed_sec: u64,
+    /// Failed cleanup attempts since this daemon started.
+    pub failures: u32,
+    /// Seconds until retry, absent while cleanup is running.
+    pub retry_in_sec: Option<u64>,
+    /// Whether the last failure was a containment identity mismatch.
+    pub handle_mismatch: bool,
 }
 
 /// Summary view of a queued request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedJobView {
+    /// CPU-only worker projections for one job, reserving two, one, or zero cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_shadow_workers: Option<[u32; 3]>,
+    /// Valid observations consumed by the reservation model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_samples: Option<usize>,
     /// 1-based position.
     pub position: u32,
     /// Requesting session identifier.

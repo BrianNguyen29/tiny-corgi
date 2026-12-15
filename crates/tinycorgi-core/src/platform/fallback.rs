@@ -421,7 +421,7 @@ async fn wait_for_empty_process_group(
     wait: Duration,
     #[cfg(target_os = "macos")] tree: Option<&Arc<super::macos::DarwinProcessTree>>,
 ) -> Result<bool, PlatformError> {
-    let deadline = tokio::time::Instant::now() + wait;
+    let started = tokio::time::Instant::now();
     loop {
         #[cfg(not(target_os = "macos"))]
         {
@@ -459,7 +459,7 @@ async fn wait_for_empty_process_group(
                 return Ok(true);
             }
         }
-        if tokio::time::Instant::now() >= deadline {
+        if started.elapsed() >= wait {
             return Ok(false);
         }
         tokio::time::sleep(Duration::from_millis(20)).await;

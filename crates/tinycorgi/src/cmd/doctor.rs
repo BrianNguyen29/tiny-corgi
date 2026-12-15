@@ -10,13 +10,18 @@
 //! OS pressure APIs.
 
 mod host_probe;
+mod report;
 
-use std::fmt::Write as _;
+use report::{
+    benchmark_to_json, readiness_to_json, render_benchmark_text, render_readiness_text,
+    render_text, report_to_json,
+};
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::Args;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tinycorgi_core::ipc::{IpcError, connect_local_verified, send_and_recv};
 use tinycorgi_core::platform::current_backend;
 use tinycorgi_core::scheduler::HostPressureSample;
@@ -29,10 +34,6 @@ use self::host_probe::{
     CgroupLimits, CgroupV2Report, OPTIONAL_CONTROLLERS, REQUIRED_CONTROLLERS, SwapUsage,
 };
 
-/// Schema identifier written into every `--json` report.
-const REPORT_SCHEMA: &str = "tinycorgi.doctor";
-/// Schema revision of the `--json` payload, bumped on any breaking field change.
-const REPORT_SCHEMA_VERSION: u32 = 1;
 /// Upper bound for the single daemon liveness probe (`A1.3`).
 const IPC_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Directory (relative to `$HOME`) where per-runner shims are installed.
@@ -57,6 +58,12 @@ pub struct DoctorArgs {
     /// Inspect this daemon IPC endpoint instead of `$TINYCORGI_SOCKET`/the platform default.
     #[arg(long)]
     socket: Option<PathBuf>,
+    /// Emit a concise host execution-readiness report (text, or JSON with `--json`).
+    #[arg(long, conflicts_with = "benchmark")]
+    readiness: bool,
+    /// Emit a P5e benchmark eligibility and preflight report (text, or JSON with `--json`).
+    #[arg(long, conflicts_with = "readiness")]
+    benchmark: bool,
 }
 
 /// Runs the diagnostic and prints it, returning a process exit code.
@@ -64,6 +71,32 @@ pub struct DoctorArgs {
 /// A degraded host is still a successful diagnostic run: the exit code only reflects whether the
 /// report itself could be produced (for example an unreadable `--config` file).
 pub async fn execute(args: DoctorArgs) -> anyhow::Result<i32> {
+    if args.readiness {
+        let report = build_report(&args).await?;
+        let readiness = ReadinessReport::from_report(&report);
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&readiness_to_json(&readiness))?
+            );
+        } else {
+            print!("{}", render_readiness_text(&readiness));
+        }
+        return Ok(0);
+    }
+    if args.benchmark {
+        let report = build_report(&args).await?;
+        let benchmark = BenchmarkReport::from_report(&report);
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&benchmark_to_json(&benchmark))?
+            );
+        } else {
+            print!("{}", render_benchmark_text(&benchmark));
+        }
+        return Ok(0);
+    }
     if args.json {
         println!("{}", serde_json::to_string_pretty(&inspect(&args).await?)?);
     } else {
@@ -320,14 +353,6 @@ impl CheckStatus {
             Self::Fail => "fail",
         }
     }
-
-    const fn tag(self) -> &'static str {
-        match self {
-            Self::Ok => "[ok]  ",
-            Self::Warn => "[warn]",
-            Self::Fail => "[fail]",
-        }
-    }
 }
 
 /// One diagnostic finding with an optional copy-pasteable remedy.
@@ -385,6 +410,534 @@ struct HostReport {
     budget: BudgetReport,
 }
 
+/// Minimum effective logical CPU cores required by the P5e pilot protocol.
+const P5E_MIN_EFFECTIVE_CORES: u32 = 8;
+
+/// Effective host resources derived from the measured doctor snapshot.
+#[derive(Debug, Clone, PartialEq)]
+struct EffectiveResources {
+    /// Whether the host probe produced any real measurement.
+    measured: bool,
+    /// Logical CPU count reported by the OS, when measured.
+    logical_cores: Option<u32>,
+    /// Physical cores clamped by any finite cgroup CPU quota.
+    effective_cpu_cores: Option<f64>,
+    /// Finite `cpu.max` quota in cores, when present.
+    cpu_quota_cores: Option<f64>,
+    /// Whether effective memory is below physical memory because of cgroup limits.
+    cgroup_limited: bool,
+    /// Effective total memory in megabytes, when measured.
+    total_memory_mb: Option<u64>,
+    /// Effective available memory in megabytes, when measured.
+    available_memory_mb: Option<u64>,
+    /// Tightest finite cgroup `memory.max` in megabytes.
+    memory_max_mb: Option<u64>,
+    /// Tightest finite cgroup `memory.high` in megabytes.
+    memory_high_mb: Option<u64>,
+    /// Remaining headroom before `memory.high` reclaim.
+    memory_high_headroom_mb: Option<u64>,
+    /// Configured maximum managed memory pool in megabytes.
+    max_managed_pool_mb: Option<u64>,
+    /// Configured memory safety reserve in megabytes.
+    safety_reserve_mb: u64,
+    /// Configured maximum workers per job.
+    worker_cap: u32,
+    /// Configured prior reservation for unknown jobs in megabytes.
+    unknown_job_mb: u64,
+}
+
+impl EffectiveResources {
+    fn from_report(report: &DoctorReport) -> Self {
+        let snapshot = &report.host.snapshot;
+        let measured = snapshot.effective_total_mb > 0;
+        let effective_cpu_cores = measured.then(|| {
+            snapshot
+                .effective_cpu_cores
+                .unwrap_or_else(|| f64::from(snapshot.physical_cores.max(1)))
+        });
+        Self {
+            measured,
+            logical_cores: measured.then_some(snapshot.physical_cores),
+            effective_cpu_cores,
+            cpu_quota_cores: snapshot.effective_cpu_cores,
+            cgroup_limited: measured && snapshot.effective_total_mb < snapshot.physical_total_mb,
+            total_memory_mb: measured.then_some(snapshot.effective_total_mb),
+            available_memory_mb: measured.then_some(snapshot.effective_available_mb),
+            memory_max_mb: snapshot.cgroup_limits.memory_max_mb,
+            memory_high_mb: snapshot.cgroup_limits.memory_high_mb,
+            memory_high_headroom_mb: snapshot.cgroup_limits.memory_high_headroom_mb,
+            max_managed_pool_mb: measured.then_some(report.host.budget.max_managed_pool_mb),
+            safety_reserve_mb: report.host.budget.safety_reserve_mb,
+            worker_cap: report.host.budget.worker_cap,
+            unknown_job_mb: report.host.budget.unknown_job_mb,
+        }
+    }
+}
+
+/// Observed environment, containment level, and cgroup delegation state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EnvironmentSummary {
+    /// OS name reported by the platform backend.
+    os_name: String,
+    /// OS family string used by capability classification.
+    os_family: String,
+    /// Whether the guest is WSL2.
+    is_wsl: bool,
+    /// Human-readable capability level.
+    capability_level: String,
+    /// Whether kernel-enforced L3 containment is available.
+    l3_contain: bool,
+    /// Whether the unified cgroup v2 hierarchy is mounted, when observed.
+    cgroup_v2_mounted: Option<bool>,
+    /// Whether memory, cpu, and pids controllers are delegated, when observed.
+    required_controllers_delegated: Option<bool>,
+    /// Whether a systemd user manager delegation path is active, when observed.
+    systemd_user_active: Option<bool>,
+    /// Delegated systemd user manager cgroup path, when observed.
+    systemd_delegation_path: Option<String>,
+    /// Whether CPU PSI is readable, when observed.
+    cpu_psi_readable: Option<bool>,
+    /// Windows drive mount containing the workspace on WSL2, if any.
+    workspace_windows_mount: Option<String>,
+}
+
+impl EnvironmentSummary {
+    fn from_report(report: &DoctorReport) -> Self {
+        let capabilities = &report.platform.capabilities;
+        let cgroup = report.cgroup.as_ref();
+        let cgroup_v2_mounted = cgroup.map(|item| item.mounted);
+        let required_controllers_delegated = cgroup.map(|item| {
+            REQUIRED_CONTROLLERS.iter().all(|name| {
+                item.available_controllers
+                    .iter()
+                    .any(|available| available == name)
+            })
+        });
+        let systemd_user_active =
+            cgroup.map(|item| item.pid1_is_systemd && item.delegation_path.is_some());
+        let cpu_psi_readable = cgroup.map(|item| item.psi_cpu).or_else(|| {
+            matches!(capabilities.os_family.as_str(), "linux" | "wsl2")
+                .then_some(capabilities.has_psi_pressure)
+        });
+        Self {
+            os_name: report.platform.os_name.clone(),
+            os_family: capabilities.os_family.clone(),
+            is_wsl: report.platform.is_wsl,
+            capability_level: capabilities.level.to_string(),
+            l3_contain: capabilities.level == CapabilityLevel::L3Contain,
+            cgroup_v2_mounted,
+            required_controllers_delegated,
+            systemd_user_active,
+            systemd_delegation_path: cgroup.and_then(|item| item.delegation_path.clone()),
+            cpu_psi_readable,
+            workspace_windows_mount: report.workspace.windows_mount.clone(),
+        }
+    }
+}
+
+/// Observed host pressure and available-memory margin.
+#[derive(Debug, Clone, PartialEq)]
+struct PressureSummary {
+    /// Coarse pressure state: `open`, `throttled`, `unavailable`, or `unknown`.
+    state: &'static str,
+    /// Whether the pressure check reports high pressure, when measured.
+    throttled: Option<bool>,
+    /// Effective available memory in megabytes, when measured.
+    available_mb: Option<u64>,
+    /// Configured safety reserve in megabytes.
+    safety_reserve_mb: u64,
+    /// Available memory above the safety reserve, when measured.
+    available_above_reserve_mb: Option<u64>,
+    /// Whether availability is below the safety reserve, when measured.
+    below_reserve: Option<bool>,
+    /// Linux PSI memory some avg10 percentage, when readable.
+    psi_memory_some_avg10: Option<f64>,
+    /// Linux PSI memory full avg10 percentage, when readable.
+    psi_memory_full_avg10: Option<f64>,
+    /// Windows commit charge percentage, when reported.
+    windows_commit_pct: Option<u8>,
+    /// macOS pressure level, when reported.
+    mac_pressure_level: Option<u8>,
+    /// Remaining headroom before cgroup `memory.high` reclaim.
+    cgroup_memory_high_headroom_mb: Option<u64>,
+}
+
+impl PressureSummary {
+    fn from_report(report: &DoctorReport, effective: &EffectiveResources) -> Self {
+        let snapshot = &report.host.snapshot;
+        let reserve = report.host.budget.safety_reserve_mb;
+        let pressure_check = report
+            .checks
+            .iter()
+            .find(|item| item.id == "host_pressure")
+            .map(|item| item.status);
+        let throttled = if effective.measured {
+            Some(match pressure_check {
+                Some(CheckStatus::Ok) => false,
+                Some(CheckStatus::Warn | CheckStatus::Fail) => true,
+                None => snapshot.effective_available_mb < reserve,
+            })
+        } else {
+            None
+        };
+        let state = match (effective.measured, throttled) {
+            (false, _) => "unavailable",
+            (true, Some(true)) => "throttled",
+            (true, Some(false)) => "open",
+            (true, None) => "unknown",
+        };
+        let available_above_reserve_mb = effective
+            .available_memory_mb
+            .map(|available| available.saturating_sub(reserve));
+        Self {
+            state,
+            throttled,
+            available_mb: effective.available_memory_mb,
+            safety_reserve_mb: reserve,
+            available_above_reserve_mb,
+            below_reserve: effective
+                .available_memory_mb
+                .map(|available| available < reserve),
+            psi_memory_some_avg10: snapshot.pressure.psi_memory_some_avg10,
+            psi_memory_full_avg10: snapshot.pressure.psi_memory_full_avg10,
+            windows_commit_pct: snapshot.pressure.windows_commit_pct,
+            mac_pressure_level: snapshot.pressure.mac_pressure_level,
+            cgroup_memory_high_headroom_mb: snapshot.cgroup_limits.memory_high_headroom_mb,
+        }
+    }
+}
+
+/// State of one P5e preflight condition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreflightState {
+    /// Observed condition passed.
+    Pass,
+    /// Observed condition failed; the host is ineligible.
+    Fail,
+    /// Condition requires a live or calibration action not performed by doctor.
+    Pending,
+}
+
+impl PreflightState {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+            Self::Pending => "pending",
+        }
+    }
+}
+
+/// One observable or pending P5e benchmark preflight step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreflightStep {
+    /// Stable check identifier.
+    id: &'static str,
+    /// Observed or pending state.
+    state: PreflightState,
+    /// Observation or action description.
+    detail: String,
+}
+
+/// P5e benchmark eligibility derived only from observed measurements.
+#[derive(Debug, Clone, PartialEq)]
+struct P5eEligibility {
+    /// Aggregated eligibility: `eligible`, `ineligible`, or `pending`.
+    status: &'static str,
+    /// Required minimum effective CPU cores.
+    min_effective_cores: u32,
+    /// Observed effective CPU cores, when measured.
+    effective_cores: Option<f64>,
+    /// Observed disqualifiers.
+    reasons: Vec<String>,
+    /// Preflight identifiers that still require live verification.
+    pending: Vec<&'static str>,
+    /// Full observed and pending preflight checklist.
+    preflight: Vec<PreflightStep>,
+}
+
+fn push_p5e_step(
+    preflight: &mut Vec<PreflightStep>,
+    reasons: &mut Vec<String>,
+    id: &'static str,
+    state: PreflightState,
+    detail: String,
+) {
+    if state == PreflightState::Fail {
+        reasons.push(detail.clone());
+    }
+    preflight.push(PreflightStep { id, state, detail });
+}
+
+fn p5e_status(steps: &[PreflightStep]) -> &'static str {
+    if steps.iter().any(|step| step.state == PreflightState::Fail) {
+        "ineligible"
+    } else if steps
+        .iter()
+        .any(|step| step.state == PreflightState::Pending)
+    {
+        "pending"
+    } else {
+        "eligible"
+    }
+}
+
+fn push_platform_preflight(
+    preflight: &mut Vec<PreflightStep>,
+    reasons: &mut Vec<String>,
+    environment: &EnvironmentSummary,
+) {
+    let native_linux = environment.os_family == "linux" && !environment.is_wsl;
+    let linux_detail = if environment.is_wsl {
+        "WSL2 guest; P5e requires a native Linux host outside WSL2".to_string()
+    } else {
+        format!("os_family {}", environment.os_family)
+    };
+    push_p5e_step(
+        preflight,
+        reasons,
+        "linux_outside_wsl2",
+        if native_linux {
+            PreflightState::Pass
+        } else {
+            PreflightState::Fail
+        },
+        linux_detail,
+    );
+    push_p5e_step(
+        preflight,
+        reasons,
+        "l3_contain",
+        if environment.l3_contain {
+            PreflightState::Pass
+        } else {
+            PreflightState::Fail
+        },
+        format!("capability {}", environment.capability_level),
+    );
+}
+
+fn push_core_preflight(
+    preflight: &mut Vec<PreflightStep>,
+    reasons: &mut Vec<String>,
+    cores: Option<f64>,
+) {
+    let (state, detail) = match cores {
+        Some(cores) if cores >= f64::from(P5E_MIN_EFFECTIVE_CORES) => (
+            PreflightState::Pass,
+            format!("{cores:.2} effective CPU cores"),
+        ),
+        Some(cores) => (
+            PreflightState::Fail,
+            format!(
+                "{cores:.2} effective CPU cores; P5e requires at least {P5E_MIN_EFFECTIVE_CORES}"
+            ),
+        ),
+        None => (
+            PreflightState::Pending,
+            "host CPU measurement unavailable".to_string(),
+        ),
+    };
+    push_p5e_step(preflight, reasons, "effective_cpu_cores", state, detail);
+}
+
+fn push_delegation_preflight(
+    preflight: &mut Vec<PreflightStep>,
+    reasons: &mut Vec<String>,
+    environment: &EnvironmentSummary,
+) {
+    let (state, detail) = match (
+        environment.cgroup_v2_mounted,
+        environment.required_controllers_delegated,
+    ) {
+        (Some(true), Some(true)) => (
+            PreflightState::Pass,
+            "cgroup v2 mounted with memory, cpu and pids delegated".to_string(),
+        ),
+        (Some(false), _) => (
+            PreflightState::Fail,
+            "cgroup v2 unified hierarchy is not mounted".to_string(),
+        ),
+        (_, Some(false)) => (
+            PreflightState::Fail,
+            "memory, cpu or pids controller is not delegated".to_string(),
+        ),
+        _ => (
+            PreflightState::Pending,
+            "cgroup v2 delegation was not observed".to_string(),
+        ),
+    };
+    push_p5e_step(preflight, reasons, "cgroup_v2_delegation", state, detail);
+    let (state, detail) = match environment.systemd_user_active {
+        Some(true) => (
+            PreflightState::Pass,
+            format!(
+                "systemd user manager active ({})",
+                environment
+                    .systemd_delegation_path
+                    .as_deref()
+                    .unwrap_or("delegation path observed")
+            ),
+        ),
+        Some(false) => (
+            PreflightState::Fail,
+            "systemd user manager or delegation path is unavailable".to_string(),
+        ),
+        None => (
+            PreflightState::Pending,
+            "systemd user manager was not observed".to_string(),
+        ),
+    };
+    push_p5e_step(preflight, reasons, "systemd_user_manager", state, detail);
+    let (state, detail) = match environment.cpu_psi_readable {
+        Some(true) => (PreflightState::Pass, "CPU PSI readable".to_string()),
+        Some(false) => (PreflightState::Fail, "CPU PSI is not readable".to_string()),
+        None => (
+            PreflightState::Pending,
+            "CPU PSI readability was not observed".to_string(),
+        ),
+    };
+    push_p5e_step(preflight, reasons, "cpu_psi", state, detail);
+}
+
+fn push_pending_preflight(preflight: &mut Vec<PreflightStep>) {
+    for (id, detail) in [
+        (
+            "cpu_affinity_cpuset_ancestor_quota",
+            "live preflight must verify CPU affinity, cpuset and ancestor quota for the benchmark account",
+        ),
+        (
+            "writable_delegation_scope_create",
+            "live preflight must create a temporary `systemd-run --user --scope` with MemoryMax; doctor is read-only",
+        ),
+        (
+            "representable_memory_ceiling",
+            "P5e calibration must confirm a representable grant/bound RAM ceiling on the target host",
+        ),
+    ] {
+        preflight.push(PreflightStep {
+            id,
+            state: PreflightState::Pending,
+            detail: detail.to_string(),
+        });
+    }
+}
+
+impl P5eEligibility {
+    fn from_observation(effective: &EffectiveResources, environment: &EnvironmentSummary) -> Self {
+        let mut preflight = Vec::new();
+        let mut reasons = Vec::new();
+        push_platform_preflight(&mut preflight, &mut reasons, environment);
+        let cores = effective.effective_cpu_cores;
+        push_core_preflight(&mut preflight, &mut reasons, cores);
+        push_delegation_preflight(&mut preflight, &mut reasons, environment);
+        push_pending_preflight(&mut preflight);
+        let status = p5e_status(&preflight);
+        let pending = preflight
+            .iter()
+            .filter(|step| step.state == PreflightState::Pending)
+            .map(|step| step.id)
+            .collect();
+        Self {
+            status,
+            min_effective_cores: P5E_MIN_EFFECTIVE_CORES,
+            effective_cores: cores,
+            reasons,
+            pending,
+            preflight,
+        }
+    }
+}
+
+fn readiness_status(effective: &EffectiveResources, checks: &[Check]) -> &'static str {
+    if !effective.measured || checks.iter().any(|check| check.status == CheckStatus::Fail) {
+        "not_ready"
+    } else if checks.iter().any(|check| check.status == CheckStatus::Warn) {
+        "degraded"
+    } else {
+        "ready"
+    }
+}
+
+/// Concise execution-readiness report derived from the full doctor report.
+#[derive(Debug, Clone)]
+struct ReadinessReport {
+    /// CLI package version.
+    tool_version: &'static str,
+    /// Wire protocol version.
+    protocol_version: u16,
+    /// Aggregated readiness: `ready`, `degraded`, or `not_ready`.
+    status: &'static str,
+    /// Effective host resources.
+    effective: EffectiveResources,
+    /// Environment and containment observations.
+    environment: EnvironmentSummary,
+    /// Pressure and safe-headroom observations.
+    pressure: PressureSummary,
+    /// P5e benchmark eligibility summary.
+    p5e: P5eEligibility,
+    /// Full diagnostic checks with fixes.
+    checks: Vec<Check>,
+}
+
+impl ReadinessReport {
+    fn from_report(report: &DoctorReport) -> Self {
+        let effective = EffectiveResources::from_report(report);
+        let environment = EnvironmentSummary::from_report(report);
+        let pressure = PressureSummary::from_report(report, &effective);
+        let p5e = P5eEligibility::from_observation(&effective, &environment);
+        let status = readiness_status(&effective, &report.checks);
+        Self {
+            tool_version: report.tool_version,
+            protocol_version: report.protocol_version,
+            status,
+            effective,
+            environment,
+            pressure,
+            p5e,
+            checks: report.checks.clone(),
+        }
+    }
+}
+
+/// P5e benchmark eligibility report derived from the full doctor report.
+#[derive(Debug, Clone)]
+struct BenchmarkReport {
+    /// CLI package version.
+    tool_version: &'static str,
+    /// Wire protocol version.
+    protocol_version: u16,
+    /// Aggregated P5e eligibility status.
+    status: &'static str,
+    /// Effective host resources.
+    effective: EffectiveResources,
+    /// Environment and containment observations.
+    environment: EnvironmentSummary,
+    /// Pressure and safe-headroom observations.
+    pressure: PressureSummary,
+    /// P5e eligibility and preflight details.
+    p5e: P5eEligibility,
+}
+
+impl BenchmarkReport {
+    fn from_report(report: &DoctorReport) -> Self {
+        let effective = EffectiveResources::from_report(report);
+        let environment = EnvironmentSummary::from_report(report);
+        let pressure = PressureSummary::from_report(report, &effective);
+        let p5e = P5eEligibility::from_observation(&effective, &environment);
+        let status = p5e.status;
+        Self {
+            tool_version: report.tool_version,
+            protocol_version: report.protocol_version,
+            status,
+            effective,
+            environment,
+            pressure,
+            p5e,
+        }
+    }
+}
+
 async fn build_report(args: &DoctorArgs) -> anyhow::Result<DoctorReport> {
     let cfg = crate::config::load_host_config(args.config.as_deref())?;
     let socket = crate::config::resolve_socket_path(args.socket.as_deref());
@@ -418,6 +971,20 @@ re-run `tinycorgi doctor`",
     let ipc = probe_ipc(&socket).await;
     let shims = shim_report(&cfg);
     let budget = BudgetReport::from_config(&cfg, snapshot.effective_total_mb);
+    #[cfg(target_os = "linux")]
+    if cfg.policy.monitor_host_pressure {
+        let hold = tinycorgi_core::platform::linux::host_admission_hold(true).await;
+        checks.push(Check::new(
+            "admission_preflight",
+            if hold.is_some() {
+                CheckStatus::Warn
+            } else {
+                CheckStatus::Ok
+            },
+            hold.unwrap_or("Host meets admission start thresholds")
+                .to_owned(),
+        ));
+    }
 
     checks.extend(build_checks(
         &capabilities,
@@ -1242,441 +1809,6 @@ fn shim_report(cfg: &HostConfig) -> ShimsReport {
     }
 }
 
-fn report_to_json(report: &DoctorReport) -> Value {
-    json!({
-        "schema": REPORT_SCHEMA,
-        "schema_version": REPORT_SCHEMA_VERSION,
-        "tool": {
-            "name": "tinycorgi",
-            "version": report.tool_version,
-            "protocol_version": report.protocol_version,
-        },
-        "status": report.status,
-        "platform": {
-            "os_name": report.platform.os_name,
-            "os_family": report.platform.capabilities.os_family,
-            "kernel": report.platform.kernel,
-            "architecture": report.platform.architecture,
-            "is_wsl": report.platform.is_wsl,
-            "capability_level": report.platform.capabilities.level,
-            "capability_label": report.platform.capabilities.level.to_string(),
-            "capabilities": {
-                "has_kernel_memory_high": report.platform.capabilities.has_kernel_memory_high,
-                "has_kernel_memory_max": report.platform.capabilities.has_kernel_memory_max,
-                "memory_limit_is_commit_based":
-                    report.platform.capabilities.memory_limit_is_commit_based,
-                "has_psi_pressure": report.platform.capabilities.has_psi_pressure,
-                "has_atomic_tree_kill": report.platform.capabilities.has_atomic_tree_kill,
-                "degradation_reasons": report.platform.capabilities.degradation_reasons,
-            },
-        },
-        "host": host_json(&report.host),
-        "cgroup": report.cgroup.as_ref().map(cgroup_json),
-        "workspace": workspace_json(&report.workspace),
-        "ipc": ipc_json(&report.ipc),
-        "shims": shims_json(&report.shims),
-        "checks": report.checks.iter().map(check_json).collect::<Vec<_>>(),
-    })
-}
-
-fn host_json(host: &HostReport) -> Value {
-    let snapshot = &host.snapshot;
-    json!({
-        "physical": {
-            "total_memory_mb": snapshot.physical_total_mb,
-            "available_memory_mb": snapshot.physical_available_mb,
-            "logical_cores": snapshot.physical_cores,
-        },
-        "effective": {
-            "total_memory_mb": snapshot.effective_total_mb,
-            "available_memory_mb": snapshot.effective_available_mb,
-            "cpu_cores": snapshot.effective_cpu_cores,
-            "cgroup_limited": snapshot.effective_total_mb < snapshot.physical_total_mb,
-        },
-        "swap": snapshot.swap.map(|swap| json!({
-            "total_mb": swap.total_mb,
-            "used_mb": swap.used_mb,
-        })),
-        "pressure": {
-            "psi_memory_some_avg10": snapshot.pressure.psi_memory_some_avg10,
-            "psi_memory_full_avg10": snapshot.pressure.psi_memory_full_avg10,
-            "windows_commit_pct": snapshot.pressure.windows_commit_pct,
-            "mac_pressure_level": snapshot.pressure.mac_pressure_level,
-        },
-        "budget": {
-            "safety_reserve_mb": host.budget.safety_reserve_mb,
-            "max_managed_memory_pct": host.budget.max_managed_memory_pct,
-            "max_managed_pool_mb": host.budget.max_managed_pool_mb,
-            "worker_cap": host.budget.worker_cap,
-            "unknown_job_mb": host.budget.unknown_job_mb,
-        },
-        "cgroup_limits": limits_json(&snapshot.cgroup_limits),
-    })
-}
-
-fn limits_json(limits: &CgroupLimits) -> Value {
-    json!({
-        "memory_max_mb": limits.memory_max_mb,
-        "memory_high_mb": limits.memory_high_mb,
-        "memory_current_mb": limits.memory_current_mb,
-        "memory_headroom_mb": limits.memory_headroom_mb,
-        "memory_high_headroom_mb": limits.memory_high_headroom_mb,
-        "cpu_quota_cores": limits.cpu_quota_cores,
-        "memory_source_group": limits.memory_source_group,
-        "cpu_source_group": limits.cpu_source_group,
-    })
-}
-
-fn cgroup_json(cgroup: &CgroupV2Report) -> Value {
-    let has = |name: &str| cgroup.available_controllers.iter().any(|item| item == name);
-    json!({
-        "version": "v2",
-        "mounted": cgroup.mounted,
-        "mount_root": cgroup.mount_root,
-        "delegation_path": cgroup.delegation_path,
-        "current_group": cgroup.current_group,
-        "pid1_is_systemd": cgroup.pid1_is_systemd,
-        "controllers": {
-            "required": {
-                "memory": has("memory"),
-                "cpu": has("cpu"),
-                "pids": has("pids"),
-                "all_present": REQUIRED_CONTROLLERS.iter().all(|name| has(name)),
-            },
-            "optional": {
-                "io": has("io"),
-            },
-            "available": cgroup.available_controllers,
-            "enabled_for_children": cgroup.enabled_controllers,
-        },
-        "memory_peak_supported": cgroup.memory_peak_supported,
-        "cgroup_kill_supported": cgroup.cgroup_kill_supported,
-        "psi": {
-            "memory": cgroup.psi_memory,
-            "cpu": cgroup.psi_cpu,
-            "io": cgroup.psi_io,
-        },
-        "latency_controls": {
-            "io_weight_exposed": cgroup.latency_controls.io_weight_exposed,
-            "io_latency_exposed": cgroup.latency_controls.io_latency_exposed,
-            "io_stat_readable": cgroup.latency_controls.io_stat_readable,
-            "workspace_block_device": cgroup.latency_controls.workspace_block_device,
-            "workspace_queue_device": cgroup.latency_controls.workspace_queue_device,
-            "workspace_queue_scheduler": cgroup.latency_controls.workspace_queue_scheduler,
-            "workspace_io_cost_enabled": cgroup.latency_controls.workspace_io_cost_enabled,
-            "workspace_io_cost_model": cgroup.latency_controls.workspace_io_cost_model,
-            "sched_ext_state": cgroup.latency_controls.sched_ext_state,
-            "sched_ext_ops": cgroup.latency_controls.sched_ext_ops,
-        },
-        "effective_limits": limits_json(&cgroup.limits),
-    })
-}
-
-fn workspace_json(workspace: &WorkspaceReport) -> Value {
-    json!({
-        "cwd": workspace.cwd,
-        "filesystem": if workspace.is_windows_mount() { "windows_mount" } else { "native" },
-        "windows_mount": workspace.windows_mount,
-    })
-}
-
-fn ipc_json(ipc: &IpcReport) -> Value {
-    json!({
-        "transport": ipc.transport,
-        "endpoint": ipc.endpoint,
-        "status": ipc.status.as_str(),
-        "detail": ipc.detail,
-        "transport_verified": ipc.transport_verified,
-        "daemon": ipc.daemon.map(|daemon| json!({
-            "headroom_mb": daemon.headroom_mb,
-            "pressure_throttled": daemon.pressure_throttled,
-            "running": daemon.running,
-            "queued": daemon.queued,
-            "locks": daemon.locks,
-        })),
-    })
-}
-
-fn shims_json(shims: &ShimsReport) -> Value {
-    json!({
-        "directory": shims.directory,
-        "directory_exists": shims.directory_exists,
-        "on_path": shims.on_path,
-        "first_in_path": shims.first_in_path,
-        "active_shims": shims.active_shims,
-        "runners": shims.runners.iter().map(|runner| json!({
-            "name": runner.name,
-            "kind": runner.kind,
-            "path": runner.path,
-        })).collect::<Vec<_>>(),
-    })
-}
-
-fn check_json(check: &Check) -> Value {
-    json!({
-        "id": check.id,
-        "status": check.status.as_str(),
-        "summary": check.summary,
-        "fix": check.fix,
-    })
-}
-
-fn render_text(report: &DoctorReport) -> String {
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "tinycorgi doctor {} (protocol v{})",
-        report.tool_version, report.protocol_version
-    );
-    let _ = writeln!(out, "{}", "=".repeat(52));
-    render_summary(&mut out, report);
-    render_check_rows(&mut out, &report.checks);
-    render_fix_rows(&mut out, &report.checks);
-    render_status_line(&mut out, report);
-    out
-}
-
-/// Host/platform summary block of the text report.
-fn render_summary(out: &mut String, report: &DoctorReport) {
-    let platform = &report.platform;
-    let capabilities = &platform.capabilities;
-    let _ = writeln!(
-        out,
-        "{:<19}: {} {} ({})",
-        "OS / Kernel",
-        os_label(&platform.os_name),
-        platform.kernel.as_deref().unwrap_or("unknown"),
-        platform.architecture
-    );
-    let environment = if platform.is_wsl {
-        "WSL2"
-    } else {
-        os_label(&capabilities.os_family)
-    };
-    let _ = writeln!(out, "{:<19}: {environment}", "Environment");
-    let _ = writeln!(out, "{:<19}: {}", "Capability Level", capabilities.level);
-    if !capabilities.degradation_reasons.is_empty() {
-        let _ = writeln!(
-            out,
-            "{:<19}: {}",
-            "Degraded because",
-            capabilities.degradation_reasons.join("; ")
-        );
-    }
-
-    let snapshot = &report.host.snapshot;
-    let _ = writeln!(
-        out,
-        "{:<19}: {} MB total | {} MB available | {} logical cores",
-        "Host Memory",
-        snapshot.physical_total_mb,
-        snapshot.physical_available_mb,
-        snapshot.physical_cores
-    );
-    let quota = snapshot
-        .effective_cpu_cores
-        .map_or_else(String::new, |cores| format!(" | {cores:.2} core quota"));
-    let _ = writeln!(
-        out,
-        "{:<19}: {} MB total | {} MB available{quota}",
-        "Effective Memory", snapshot.effective_total_mb, snapshot.effective_available_mb
-    );
-    let _ = writeln!(
-        out,
-        "{:<19}: {} MB safety reserve | {} MB max managed pool | {} worker cap",
-        "Host Budget",
-        report.host.budget.safety_reserve_mb,
-        report.host.budget.max_managed_pool_mb,
-        report.host.budget.worker_cap
-    );
-    let _ = writeln!(out, "{:<19}: {}", "Swap / Commit", swap_line(snapshot.swap));
-    let _ = writeln!(
-        out,
-        "{:<19}: {}",
-        "Pressure",
-        pressure_line(&snapshot.pressure)
-    );
-    if let Some(cgroup) = report.cgroup.as_ref() {
-        let _ = writeln!(out, "{:<19}: {}", "Cgroup v2", cgroup_line(cgroup));
-    }
-    let mount_note = report
-        .workspace
-        .windows_mount
-        .as_ref()
-        .map_or_else(String::new, |mount| {
-            format!(" (Windows drive mount {mount})")
-        });
-    let _ = writeln!(
-        out,
-        "{:<19}: {}{mount_note}",
-        "Workspace", report.workspace.cwd
-    );
-    let _ = writeln!(
-        out,
-        "{:<19}: {} ({})",
-        "Local IPC",
-        report.ipc.endpoint,
-        report.ipc.status.as_str()
-    );
-    let _ = writeln!(
-        out,
-        "{:<19}: {} ({} shim(s) active)",
-        "PATH Shims",
-        report.shims.directory.as_deref().unwrap_or("<unknown>"),
-        report.shims.active_shims
-    );
-}
-
-fn render_check_rows(out: &mut String, checks: &[Check]) {
-    let _ = writeln!(out);
-    let _ = writeln!(out, "Checks");
-    let _ = writeln!(out, "------");
-    for check in checks {
-        let _ = writeln!(
-            out,
-            "{} {:<27} {}",
-            check.status.tag(),
-            check.id,
-            check.summary
-        );
-    }
-}
-
-fn render_fix_rows(out: &mut String, checks: &[Check]) {
-    let fixes: Vec<&Check> = checks.iter().filter(|check| check.fix.is_some()).collect();
-    if fixes.is_empty() {
-        return;
-    }
-    let _ = writeln!(out);
-    let _ = writeln!(out, "Fixes");
-    let _ = writeln!(out, "-----");
-    for check in fixes {
-        if let Some(fix) = check.fix.as_deref() {
-            let _ = writeln!(out, "- {}: {fix}", check.id);
-        }
-    }
-}
-
-fn render_status_line(out: &mut String, report: &DoctorReport) {
-    let failures = report
-        .checks
-        .iter()
-        .filter(|check| check.status == CheckStatus::Fail)
-        .count();
-    let warnings = report
-        .checks
-        .iter()
-        .filter(|check| check.status == CheckStatus::Warn)
-        .count();
-    let _ = writeln!(out);
-    let _ = writeln!(
-        out,
-        "Status: {} ({failures} failure(s), {warnings} warning(s))",
-        report.status.to_uppercase()
-    );
-}
-
-/// Human-readable OS name for the text report (`linux` -> `Linux`).
-fn os_label(os: &str) -> &str {
-    match os {
-        "linux" => "Linux",
-        "windows" => "Windows",
-        "macos" => "macOS",
-        other => other,
-    }
-}
-
-fn swap_line(swap: Option<SwapUsage>) -> String {
-    swap.map_or_else(
-        || "swap disabled or not inspected on this platform".to_string(),
-        |swap| format!("{} MB used of {} MB", swap.used_mb, swap.total_mb),
-    )
-}
-
-fn pressure_line(pressure: &HostPressureSample) -> String {
-    let mut parts = Vec::new();
-    if let (Some(some), Some(full)) = (
-        pressure.psi_memory_some_avg10,
-        pressure.psi_memory_full_avg10,
-    ) {
-        parts.push(format!("PSI memory some {some:.2}% / full {full:.2}%"));
-    }
-    if let Some(pct) = pressure.windows_commit_pct {
-        parts.push(format!("commit charge {pct}%"));
-    }
-    if let Some(level) = pressure.mac_pressure_level {
-        parts.push(format!("macOS pressure level {level}"));
-    }
-    if parts.is_empty() {
-        "unavailable".to_string()
-    } else {
-        parts.join("; ")
-    }
-}
-
-fn cgroup_line(cgroup: &CgroupV2Report) -> String {
-    let mut line = format!(
-        "{} (delegation {}; {} active)",
-        if cgroup.mounted {
-            "unified"
-        } else {
-            "not mounted"
-        },
-        cgroup.delegation_path.as_deref().unwrap_or("absent"),
-        cgroup.delegation_summary()
-    );
-    if let Some(max_mb) = cgroup.limits.memory_max_mb {
-        let _ = write!(
-            line,
-            " | memory.max {max_mb} MB from {}",
-            cgroup
-                .limits
-                .memory_source_group
-                .as_deref()
-                .unwrap_or("unknown")
-        );
-    }
-    if let Some(cores) = cgroup.limits.cpu_quota_cores {
-        let _ = write!(line, " | cpu.max {cores:.2} cores");
-    }
-    let latency = &cgroup.latency_controls;
-    let _ = write!(
-        line,
-        " | io.weight {} | io.latency {} | sched_ext {}",
-        yes_no(latency.io_weight_exposed),
-        yes_no(latency.io_latency_exposed),
-        latency.sched_ext_state.as_deref().unwrap_or("unavailable")
-    );
-    if let Some(ops) = &latency.sched_ext_ops {
-        let _ = write!(line, " ({ops})");
-    }
-    if let Some(queue) = &latency.workspace_queue_device {
-        let enabled = match latency.workspace_io_cost_enabled {
-            Some(true) => "enabled",
-            Some(false) => "disabled",
-            None => "unknown",
-        };
-        let _ = write!(line, " | IOCost {enabled} on queue {queue}");
-        if let Some(scheduler) = &latency.workspace_queue_scheduler {
-            let _ = write!(line, " ({scheduler})");
-        }
-    } else if cgroup.mounted {
-        line.push_str(" | IOCost unknown (workspace queue unresolved)");
-    }
-    line
-}
-
-impl CgroupV2Report {
-    /// Comma-joined delegated controllers for text output.
-    fn delegation_summary(&self) -> String {
-        if self.available_controllers.is_empty() {
-            "none".to_string()
-        } else {
-            self.available_controllers.join(", ")
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1866,7 +1998,7 @@ mod tests {
         }
 
         let json = report_to_json(&report);
-        assert_eq!(json["schema"], REPORT_SCHEMA);
+        assert_eq!(json["schema"], "tinycorgi.doctor");
         assert_eq!(json["status"], "degraded");
         assert_eq!(json["workspace"]["windows_mount"], "/mnt/c");
         assert_eq!(json["cgroup"]["effective_limits"]["memory_max_mb"], 8192);
@@ -1875,5 +2007,227 @@ mod tests {
             true
         );
         assert_eq!(json["cgroup"]["controllers"]["optional"]["io"], false);
+    }
+
+    /// Measured fixture with configurable core count, cgroup quota, and WSL2 state.
+    fn measured_report(
+        is_wsl: bool,
+        cores: u32,
+        quota: Option<f64>,
+        psi_cpu: bool,
+    ) -> DoctorReport {
+        let mut report = synthetic_report();
+        report.status = "ready";
+        report.platform.is_wsl = is_wsl;
+        report.platform.capabilities.os_family = if is_wsl { "wsl2" } else { "linux" }.to_string();
+        report.platform.capabilities.level = CapabilityLevel::L3Contain;
+        report.platform.capabilities.has_psi_pressure = psi_cpu;
+        report.platform.capabilities.degradation_reasons = Vec::new();
+        report.host.snapshot = HostSnapshot {
+            physical_total_mb: 16_384,
+            physical_available_mb: 12_000,
+            physical_cores: cores,
+            effective_total_mb: 12_288,
+            effective_available_mb: 12_000,
+            effective_cpu_cores: quota,
+            pressure: HostPressureSample {
+                mem_total_mb: 16_384,
+                mem_available_mb: 12_000,
+                logical_cores: cores,
+                psi_memory_some_avg10: Some(1.0),
+                psi_memory_full_avg10: Some(0.2),
+                windows_commit_pct: None,
+                mac_pressure_level: None,
+            },
+            swap: None,
+            cgroup_limits: CgroupLimits {
+                memory_max_mb: Some(12_288),
+                memory_current_mb: Some(288),
+                memory_headroom_mb: Some(12_000),
+                memory_high_headroom_mb: None,
+                memory_high_mb: None,
+                cpu_quota_cores: quota,
+                memory_source_group: Some("/user.slice".to_string()),
+                cpu_source_group: quota.map(|_| "/user.slice".to_string()),
+            },
+        };
+        report.host.budget = BudgetReport {
+            safety_reserve_mb: 3_072,
+            max_managed_memory_pct: 75,
+            max_managed_pool_mb: 9_216,
+            worker_cap: 8,
+            unknown_job_mb: 2_048,
+        };
+        if let Some(cgroup) = report.cgroup.as_mut() {
+            cgroup.psi_cpu = psi_cpu;
+        }
+        report.checks = vec![
+            Check::new("capability_level", CheckStatus::Ok, "L3 Contain (linux)"),
+            Check::new(
+                "host_pressure",
+                CheckStatus::Ok,
+                "below high pressure watermark",
+            ),
+            Check::new("host_budget", CheckStatus::Ok, "budget ok"),
+        ];
+        report
+    }
+
+    #[test]
+    fn p5e_status_requires_all_preflight_steps_to_pass() {
+        let step = |state| PreflightStep {
+            id: "probe",
+            state,
+            detail: String::new(),
+        };
+        assert_eq!(p5e_status(&[step(PreflightState::Pass)]), "eligible");
+        assert_eq!(
+            p5e_status(&[step(PreflightState::Pass), step(PreflightState::Pending)]),
+            "pending"
+        );
+        assert_eq!(
+            p5e_status(&[
+                step(PreflightState::Pass),
+                step(PreflightState::Fail),
+                step(PreflightState::Pending)
+            ]),
+            "ineligible"
+        );
+    }
+
+    #[test]
+    fn readiness_reports_effective_resources_and_checked_environment() {
+        let report = measured_report(false, 12, Some(6.5), true);
+        let readiness = ReadinessReport::from_report(&report);
+        assert_eq!(readiness.status, "ready");
+        assert!(readiness.effective.measured);
+        assert_eq!(readiness.effective.effective_cpu_cores, Some(6.5));
+        assert!(readiness.effective.cgroup_limited);
+        assert_eq!(readiness.pressure.state, "open");
+        assert_eq!(readiness.pressure.available_mb, Some(12_000));
+        assert_eq!(readiness.pressure.available_above_reserve_mb, Some(8_928));
+        assert_eq!(readiness.pressure.below_reserve, Some(false));
+        assert_eq!(readiness.environment.cgroup_v2_mounted, Some(true));
+        assert_eq!(
+            readiness.environment.required_controllers_delegated,
+            Some(true)
+        );
+        assert_eq!(readiness.environment.systemd_user_active, Some(true));
+        assert_eq!(readiness.environment.cpu_psi_readable, Some(true));
+        assert_eq!(readiness.p5e.status, "ineligible");
+        assert!(
+            readiness
+                .p5e
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("at least 8"))
+        );
+
+        let json = readiness_to_json(&readiness);
+        assert_eq!(json["schema"], "tinycorgi.readiness");
+        assert_eq!(json["status"], "ready");
+        assert_eq!(json["effective_resources"]["effective_cpu_cores"], 6.5);
+        assert_eq!(json["effective_resources"]["total_memory_mb"], 12_288);
+        assert_eq!(json["p5e"]["status"], "ineligible");
+        assert_eq!(json["checks"].as_array().map(Vec::len), Some(3));
+
+        let text = render_readiness_text(&readiness);
+        for required in [
+            "Status: READY",
+            "Effective resources",
+            "Environment",
+            "WSL / L3",
+            "Pressure",
+            "P5e benchmark",
+            "Checks",
+        ] {
+            assert!(text.contains(required), "missing section {required}");
+        }
+    }
+
+    #[test]
+    fn readiness_does_not_invent_missing_measurements() {
+        let report = synthetic_report();
+        let readiness = ReadinessReport::from_report(&report);
+        assert_eq!(readiness.status, "not_ready");
+        assert!(!readiness.effective.measured);
+        assert_eq!(readiness.effective.logical_cores, None);
+        assert_eq!(readiness.effective.total_memory_mb, None);
+        assert_eq!(readiness.effective.effective_cpu_cores, None);
+        assert_eq!(readiness.effective.max_managed_pool_mb, None);
+        assert_eq!(readiness.pressure.state, "unavailable");
+
+        let json = readiness_to_json(&readiness);
+        assert!(json["effective_resources"]["total_memory_mb"].is_null());
+        assert!(json["effective_resources"]["effective_cpu_cores"].is_null());
+        assert_eq!(json["pressure"]["state"], "unavailable");
+
+        let text = render_readiness_text(&readiness);
+        assert!(text.contains("Status: NOT_READY"));
+        assert!(text.contains("unavailable"));
+    }
+
+    #[test]
+    fn benchmark_marks_live_preflight_pending_on_observed_host() {
+        let report = measured_report(false, 16, None, true);
+        let benchmark = BenchmarkReport::from_report(&report);
+        assert_eq!(benchmark.status, "pending");
+        assert_eq!(benchmark.p5e.status, "pending");
+        assert_eq!(benchmark.p5e.reasons, Vec::<String>::new());
+        assert_eq!(benchmark.p5e.pending.len(), 3);
+        assert!(benchmark.p5e.preflight.iter().any(|step| {
+            step.id == "writable_delegation_scope_create" && step.state == PreflightState::Pending
+        }));
+
+        let json = benchmark_to_json(&benchmark);
+        assert_eq!(json["schema"], "tinycorgi.benchmark");
+        assert_eq!(json["status"], "pending");
+        assert_eq!(json["p5e"]["status"], "pending");
+        assert_eq!(
+            json["preflight"].as_array().map(Vec::len),
+            Some(benchmark.p5e.preflight.len())
+        );
+
+        let text = render_benchmark_text(&benchmark);
+        for required in [
+            "Status: PENDING",
+            "Effective resources",
+            "WSL / L3",
+            "Pressure",
+            "P5e eligibility",
+            "Observed blockers: none",
+            "Preflight",
+            "[pending]",
+        ] {
+            assert!(text.contains(required), "missing section {required}");
+        }
+    }
+
+    #[test]
+    fn benchmark_rejects_wsl_host_and_reports_reasons() {
+        let report = measured_report(true, 4, Some(4.0), true);
+        let benchmark = BenchmarkReport::from_report(&report);
+        assert_eq!(benchmark.status, "ineligible");
+        assert!(
+            benchmark
+                .p5e
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("WSL2"))
+        );
+        assert!(
+            benchmark
+                .p5e
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("at least 8"))
+        );
+        assert_eq!(benchmark.p5e.preflight[0].id, "linux_outside_wsl2");
+        assert_eq!(benchmark.p5e.preflight[0].state, PreflightState::Fail);
+
+        let json = benchmark_to_json(&benchmark);
+        assert_eq!(json["status"], "ineligible");
+        assert_eq!(json["p5e"]["status"], "ineligible");
+        assert_eq!(json["preflight"][0]["state"], "fail");
     }
 }

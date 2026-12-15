@@ -11,12 +11,36 @@ use crate::config::load_host_config;
 
 #[derive(Debug, Args)]
 pub struct PresetArgs {
+    /// Choose how much CPU to leave available for other work.
+    #[arg(long, value_enum, default_value_t = Mode::Balanced)]
+    mode: Mode,
     /// Render recommendations as versioned JSON.
     #[arg(long)]
     json: bool,
     /// Host policy used as input to the recommendations.
     #[arg(long)]
     config: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Mode {
+    Safe,
+    Balanced,
+    Interactive,
+    Performance,
+    Ci,
+}
+
+impl Mode {
+    fn cpu_budget(self, cores: u32) -> u32 {
+        match self {
+            Self::Safe => 1,
+            Self::Balanced => cores.saturating_sub(1).max(1),
+            Self::Interactive => cores.saturating_sub(2).max(1),
+            Self::Performance | Self::Ci => cores.max(1),
+        }
+    }
 }
 
 const COMPILE_PEAK_FLOOR_MIB: u64 = 4_096;
@@ -139,6 +163,7 @@ fn memory_budget(total_mib: u64, policy: &HostBudgetConfig) -> u64 {
 }
 
 fn report(
+    mode: Mode,
     logical_cores: u32,
     usable_cores: u32,
     total_mib: u64,
@@ -146,26 +171,33 @@ fn report(
     memory_high_headroom_mib: Option<u64>,
     policy: &HostBudgetConfig,
 ) -> serde_json::Value {
-    let cpu_budget = usable_cores.saturating_sub(1).max(1);
+    let cpu_budget = mode.cpu_budget(usable_cores);
     let budget_mib = memory_budget(total_mib, policy);
     let launch_headroom_mib = available_mib
         .saturating_sub(policy.memory_reserve_mb)
         .min(budget_mib)
         .min(memory_high_headroom_mib.unwrap_or(u64::MAX));
     let profiles: Vec<_> = Profile::ALL.into_iter().map(|profile| {
-        let recommendation = recommendations(profile, cpu_budget, budget_mib, policy);
+        let mut recommendation = recommendations(profile, cpu_budget, budget_mib, policy);
+        if mode == Mode::Performance && let Some(settings) = &mut recommendation {
+            settings.command_slots = 1;
+        }
+        let current = recommendations(profile, cpu_budget, launch_headroom_mib, policy);
         let commands = recommendation.map_or_else(Vec::new, |settings| profile.commands(settings.workers));
         json!({
             "profile": profile.label(),
             "workers_per_command": recommendation.map(|settings| settings.workers),
             "command_slots": recommendation.map(|settings| settings.command_slots),
             "estimated_peak_mib": recommendation.map(|settings| settings.estimated_peak_mib),
+            "current_command_slots": recommendation.map(|settings| u64::from(settings.command_slots).min(launch_headroom_mib / settings.estimated_peak_mib)),
+            "current_workers_per_command": current.map(|settings| settings.workers),
             "fits_current_available_memory": recommendation.map(|settings| settings.estimated_peak_mib <= launch_headroom_mib),
             "commands": commands,
         })
     }).collect();
     json!({
         "schema": "tinycorgi.preset",
+        "mode": mode,
         "schema_version": 1,
         "cpu_budget": cpu_budget,
         "logical_cores": logical_cores,
@@ -188,8 +220,16 @@ fn report(
 
 fn print_report(report: &serde_json::Value) {
     println!(
-        "tinycorgi presets · {} logical CPUs · {} MiB memory budget · {} MiB current headroom",
-        report["logical_cores"], report["memory_budget_mib"], report["current_launch_headroom_mib"],
+        "tinycorgi presets · {} logical CPUs · {} usable · {} MiB memory budget · {} MiB current headroom",
+        report["logical_cores"],
+        report["usable_cores"],
+        report["memory_budget_mib"],
+        report["current_launch_headroom_mib"],
+    );
+    println!(
+        "Mode {} · {} CPU slots",
+        report["mode"].as_str().unwrap_or_default(),
+        report["cpu_budget"]
     );
     for profile in report["profiles"].as_array().into_iter().flatten() {
         let label = profile["profile"].as_str().unwrap_or_default();
@@ -201,8 +241,21 @@ fn print_report(report: &serde_json::Value) {
             "\n{label} · {workers} workers per command · {} command slot(s) · {} MiB estimated peak",
             profile["command_slots"], profile["estimated_peak_mib"]
         );
+        println!(
+            "  Estimated slots at current headroom · {}",
+            profile["current_command_slots"]
+        );
         if profile["fits_current_available_memory"] == false {
-            println!("  Current headroom is below the estimated peak.");
+            if let Some(current) = profile["current_workers_per_command"].as_u64() {
+                println!(
+                    "  Current headroom is below the estimated peak. For one command now, try {current} worker(s) if the worker count is unset."
+                );
+            } else {
+                println!(
+                    "  Current headroom is below the estimated peak. Wait for more memory before starting this profile."
+                );
+            }
+            println!("  Examples for the full budget");
         }
         for command in profile["commands"]
             .as_array()
@@ -254,6 +307,7 @@ pub async fn execute(args: PresetArgs) -> anyhow::Result<()> {
         .and_then(|cores| u32::try_from(cores.get()).ok())
         .unwrap_or(configured_cores);
     let mut report = report(
+        args.mode,
         resources.logical_cores,
         configured_cores.min(allowed_cores),
         resources.effective_memory_total_mb,
@@ -280,6 +334,23 @@ pub async fn execute(args: PresetArgs) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modes_respect_small_hosts_and_bound_parallel_commands() {
+        let policy = HostBudgetConfig::default();
+        assert_eq!(Mode::Interactive.cpu_budget(1), 1);
+        assert_eq!(Mode::Interactive.cpu_budget(6), 4);
+        assert_eq!(Mode::Balanced.cpu_budget(6), 5);
+        let run = |mode| report(mode, 8, 8, 64000, 60000, None, &policy);
+        assert_eq!(run(Mode::Safe)["cpu_budget"], 1);
+        assert_eq!(run(Mode::Performance)["profiles"][1]["command_slots"], 1);
+        assert!(
+            run(Mode::Ci)["profiles"][1]["command_slots"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 2
+        );
+    }
 
     #[test]
     fn presets_are_bounded_by_cpu_memory_and_host_policy() {
@@ -322,7 +393,7 @@ mod tests {
     #[test]
     fn current_pressure_is_a_warning_and_unfit_profiles_have_no_commands() {
         let policy = HostBudgetConfig::default();
-        let low_free = report(4, 4, 12_000, 2_000, None, &policy);
+        let low_free = report(Mode::Balanced, 4, 4, 12_000, 2_000, None, &policy);
         assert_eq!(low_free["profiles"][0]["workers_per_command"], 2);
         assert_eq!(
             low_free["profiles"][0]["fits_current_available_memory"],
@@ -330,10 +401,16 @@ mod tests {
         );
         assert_eq!(low_free["profiles"][1]["commands"][2], "pytest -n 3");
         assert_eq!(low_free["profiles"][2]["command_slots"], 1);
-        let small_host = report(4, 4, 4_000, 4_000, None, &policy);
-        let constrained_cpu = report(8, 2, 12_000, 12_000, None, &policy);
-        let constrained_high = report(4, 4, 12_000, 9_000, Some(128), &policy);
+        let small_host = report(Mode::Balanced, 4, 4, 4_000, 4_000, None, &policy);
+        let constrained_cpu = report(Mode::Balanced, 8, 2, 12_000, 12_000, None, &policy);
+        let constrained_high = report(Mode::Balanced, 4, 4, 12_000, 9_000, Some(128), &policy);
         assert_eq!(constrained_high["current_launch_headroom_mib"], 128);
+        assert_eq!(constrained_high["profiles"][0]["current_command_slots"], 0);
+        assert!(constrained_high["profiles"][0]["current_workers_per_command"].is_null());
+        let peak = Profile::Test.peak_mib(2, &policy);
+        let limited = report(Mode::Balanced, 6, 6, 12_000, 9_000, Some(peak), &policy);
+        assert_eq!(limited["profiles"][1]["current_workers_per_command"], 2);
+        assert_eq!(limited["profiles"][1]["current_command_slots"], 0);
         assert_eq!(
             constrained_high["profiles"][1]["fits_current_available_memory"],
             false

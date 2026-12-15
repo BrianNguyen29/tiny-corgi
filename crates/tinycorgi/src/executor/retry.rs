@@ -172,6 +172,9 @@ mod tests {
                 normalized_target: "default".to_string(),
             },
             execution: ExecutionSummary {
+                queue_ms: None,
+                queue_reason: None,
+                peak_mb: None,
                 command: vec!["cargo".to_string(), "test".to_string()],
                 cwd: "/tmp/repo".to_string(),
                 allocated_workers: 4,

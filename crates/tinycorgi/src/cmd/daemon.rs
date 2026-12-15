@@ -14,30 +14,35 @@ use tinycorgi_core::diagnostics::{log_evidence, redact_secrets};
 use tinycorgi_core::estimator::{
     HistoricalRunSample, MEMORY_SAFETY_FACTOR, MemoryModel, historical_p90_at,
 };
-use tinycorgi_core::ipc::{read_frame, write_frame};
-use tinycorgi_core::locks::normalize_lock_keys;
 use tinycorgi_core::platform::{PlatformBackend, PlatformError, current_backend};
 use tinycorgi_core::scheduler::{
     HostPressureSample, QueuedRequest, ScheduleDecision, SchedulerState, decide,
 };
-use tinycorgi_core::store::{DEFAULT_MAX_SAMPLES_PER_FINGERPRINT, HistoryStore, RecordedRun};
+use tinycorgi_core::store::{DEFAULT_MAX_SAMPLES_PER_FINGERPRINT, HistoryStore};
 use tinycorgi_protocol::{
-    ActiveJobView, ClientMsg, ContainmentHandle, DaemonMsg, DiagnosisPayload, Evidence,
-    ExecutionSummary, Fingerprint, HeldLockView, HostConfig, HostStatusSnapshot, IngressOrigin,
-    LeaseId, LockKey, OutcomeClass, Priority, QueuedJobView, ReannouncedLease, RecommendedAction,
+    ActiveJobView, ContainmentHandle, DaemonMsg, DiagnosisPayload, Evidence, ExecutionSummary,
+    Fingerprint, HeldLockView, HostConfig, HostStatusSnapshot, IngressOrigin, LeaseId, LockKey,
+    OutcomeClass, Priority, QueuedJobView, ReannouncedLease, RecommendedAction,
     RecommendedActionType, SessionId,
 };
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
 use crate::config::{load_host_config, resolve_socket_path};
 
+mod connection;
+mod persistence;
+use connection::handle_client_connection;
 mod reservation_shadow;
+use persistence::{PersistCompletion, PersistTask, init_store_and_worker};
 mod scheduler_trace;
 use reservation_shadow::{ReservationShadow, ShadowGrant};
 use scheduler_trace::SchedulerTrace;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "daemon/actor_failure_tests.rs"]
+mod actor_failure_tests;
 
 const SCHEDULER_TICK_MS: u64 = 250;
 const PRESSURE_SAMPLE_SEC: u64 = 1;
@@ -45,7 +50,6 @@ const QUEUE_NOTICE_MIN_INTERVAL: Duration = Duration::from_secs(1);
 const DEFAULT_HEARTBEAT_ORPHAN_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_RECONCILE_WINDOW_MS: u64 = 5_000;
 const DEFAULT_ORPHAN_RECLAIM_MS: u64 = 10_000;
-const COMPACT_EVERY_N_RUNS: u64 = 50;
 const CLEANUP_RETRY_DELAY: Duration = Duration::from_secs(1);
 const CANCEL_DELIVERY_GRACE: Duration = Duration::from_secs(4);
 const MAX_DIAGNOSIS_PRESSURE_AGE: Duration = Duration::from_secs(3);
@@ -88,9 +92,11 @@ pub async fn execute(args: DaemonArgs) -> anyhow::Result<()> {
     let backend: Arc<dyn PlatformBackend> = Arc::from(current_backend());
     let (initial_pressure, discovered_handles) = tokio::join!(
         backend.sample_host_pressure(),
-        backend.discover_active_handles(),
+        backend.discover_active_handles_checked(),
     );
     let initial_pressure = initial_pressure.context("failed to sample initial host pressure")?;
+    let discovered_handles =
+        discovered_handles.context("failed to discover existing containment")?;
     let store_init = store_task.await.unwrap_or_default();
 
     tracing::info!(
@@ -107,7 +113,7 @@ pub async fn execute(args: DaemonArgs) -> anyhow::Result<()> {
     let listener = tinycorgi_core::ipc::unix::bind_listener(&socket_path)
         .with_context(|| format!("failed to bind IPC listener at {}", socket_path.display()))?;
     #[cfg(windows)]
-    let listener = tinycorgi_core::ipc::windows_pipe::bind_listener(&socket_path)
+    let mut listener = tinycorgi_core::ipc::windows_pipe::bind_listener(&socket_path)
         .with_context(|| format!("failed to bind Named Pipe at {}", socket_path.display()))?;
     let telemetry = DaemonTelemetry::start(&args, &cfg).inspect_err(|_| {
         #[cfg(unix)]
@@ -115,6 +121,11 @@ pub async fn execute(args: DaemonArgs) -> anyhow::Result<()> {
     })?;
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<ActorCommand>(256);
+    #[cfg(target_os = "linux")]
+    let host_monitor = cfg
+        .policy
+        .monitor_host_pressure
+        .then(|| tokio::spawn(monitor_admission(cmd_tx.clone())));
     let actor_backend = Arc::clone(&backend);
     let db_worker_handle = store_init.worker;
     let actor_task = tokio::spawn(async move {
@@ -131,22 +142,7 @@ pub async fn execute(args: DaemonArgs) -> anyhow::Result<()> {
         .await;
     });
 
-    let pressure_tx = cmd_tx.clone();
-    let pressure_backend = Arc::clone(&backend);
-    let pressure_task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(PRESSURE_SAMPLE_SEC));
-        loop {
-            interval.tick().await;
-            if let Ok(sample) = pressure_backend.sample_host_pressure().await
-                && pressure_tx
-                    .send(ActorCommand::PressureSample(sample))
-                    .await
-                    .is_err()
-            {
-                break;
-            }
-        }
-    });
+    let pressure_task = tokio::spawn(sample_host_pressure(backend, cmd_tx.clone()));
 
     let tick_tx = cmd_tx.clone();
     let tick_period = tick_interval_for_timeout(heartbeat_orphan_timeout());
@@ -161,40 +157,100 @@ pub async fn execute(args: DaemonArgs) -> anyhow::Result<()> {
     });
 
     #[cfg(unix)]
-    accept_loop_unix(listener, &cmd_tx).await;
-
+    let accept = accept_loop_unix(&listener, &cmd_tx);
     #[cfg(windows)]
-    accept_loop_windows(listener, &cmd_tx).await;
-
+    let accept = accept_loop_windows(&mut listener, &cmd_tx);
     #[cfg(not(any(unix, windows)))]
-    {
-        wait_for_shutdown_signal().await;
-    }
+    let accept = wait_for_shutdown_signal();
 
-    let _ = cmd_tx.send(ActorCommand::Shutdown).await;
+    let result = supervise_actor(accept, &cmd_tx, actor_task).await;
     pressure_task.abort();
-    tick_task.abort();
-    let _ = actor_task.await;
-    if let Some(handle) = db_worker_handle {
-        let _ = tokio::task::spawn_blocking(move || handle.join()).await;
+    #[cfg(target_os = "linux")]
+    if let Some(monitor) = host_monitor {
+        monitor.abort();
     }
-
+    tick_task.abort();
     #[cfg(unix)]
     {
         let _ = std::fs::remove_file(&socket_path);
     }
-    Ok(())
+    #[cfg(any(unix, windows))]
+    drop(listener);
+
+    if let Some(handle) = db_worker_handle {
+        let _ = tokio::task::spawn_blocking(move || handle.join()).await;
+    }
+    result
+}
+
+#[cfg(target_os = "linux")]
+async fn monitor_admission(tx: mpsc::Sender<ActorCommand>) {
+    let mut recovering = true;
+    loop {
+        let hold = tinycorgi_core::platform::linux::host_admission_hold(recovering).await;
+        recovering = hold.is_some();
+        if tx.send(ActorCommand::HostHold(hold)).await.is_err() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+async fn sample_host_pressure(
+    backend: Arc<dyn PlatformBackend>,
+    cmd_tx: mpsc::Sender<ActorCommand>,
+) {
+    let mut interval = tokio::time::interval(Duration::from_secs(PRESSURE_SAMPLE_SEC));
+    loop {
+        interval.tick().await;
+        if let Ok(sample) = backend.sample_host_pressure().await
+            && cmd_tx
+                .send(ActorCommand::PressureSample(sample))
+                .await
+                .is_err()
+        {
+            break;
+        }
+    }
+}
+
+async fn supervise_actor(
+    accept: impl Future<Output = ()>,
+    cmd_tx: &mpsc::Sender<ActorCommand>,
+    mut actor_task: JoinHandle<()>,
+) -> anyhow::Result<()> {
+    tokio::select! {
+        biased;
+        result = &mut actor_task => {
+            result.context("scheduler actor task failed")?;
+            anyhow::bail!("scheduler actor stopped before daemon shutdown");
+        }
+        () = accept => {
+            let requested = cmd_tx.send(ActorCommand::Shutdown).await.is_ok();
+            actor_task.await.context("scheduler actor task failed")?;
+            anyhow::ensure!(requested, "scheduler actor stopped before daemon shutdown");
+            Ok(())
+        }
+    }
 }
 
 #[cfg(unix)]
-async fn accept_loop_unix(listener: tokio::net::UnixListener, cmd_tx: &mpsc::Sender<ActorCommand>) {
+async fn accept_loop_unix(
+    listener: &tokio::net::UnixListener,
+    cmd_tx: &mpsc::Sender<ActorCommand>,
+) {
+    // Keep the signal subscription alive across accepts. A client can connect
+    // and signal the daemon before the next iteration starts.
+    let shutdown = wait_for_shutdown_signal();
+    tokio::pin!(shutdown);
     loop {
         tokio::select! {
-            () = wait_for_shutdown_signal() => {
+            biased;
+            () = &mut shutdown => {
                 tracing::info!("received shutdown signal, stopping daemon accept loop");
                 break;
             }
-            accepted = tinycorgi_core::ipc::unix::accept_verified(&listener) => {
+            accepted = tinycorgi_core::ipc::unix::accept_verified(listener) => {
                 match accepted {
                     Ok((stream, _peer)) => {
                         let tx = cmd_tx.clone();
@@ -215,16 +271,19 @@ async fn accept_loop_unix(listener: tokio::net::UnixListener, cmd_tx: &mpsc::Sen
 
 #[cfg(windows)]
 async fn accept_loop_windows(
-    mut listener: tinycorgi_core::ipc::windows_pipe::PipeListener,
+    listener: &mut tinycorgi_core::ipc::windows_pipe::PipeListener,
     cmd_tx: &mpsc::Sender<ActorCommand>,
 ) {
+    let shutdown = wait_for_shutdown_signal();
+    tokio::pin!(shutdown);
     loop {
         tokio::select! {
-            () = wait_for_shutdown_signal() => {
+            biased;
+            () = &mut shutdown => {
                 tracing::info!("received shutdown signal, stopping Windows pipe accept loop");
                 break;
             }
-            accepted = tinycorgi_core::ipc::windows_pipe::accept_verified(&mut listener) => {
+            accepted = tinycorgi_core::ipc::windows_pipe::accept_verified(listener) => {
                 match accepted {
                     Ok(stream) => {
                         let tx = cmd_tx.clone();
@@ -266,254 +325,6 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
-async fn handle_client_connection<S>(
-    mut stream: S,
-    cmd_tx: mpsc::Sender<ActorCommand>,
-) -> anyhow::Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
-{
-    loop {
-        let msg: ClientMsg = match read_frame(&mut stream).await {
-            Ok(msg) => msg,
-            Err(tinycorgi_core::ipc::IpcError::UnexpectedEof) => return Ok(()),
-            Err(err) => return Err(err.into()),
-        };
-
-        if dispatch_client_message(&mut stream, &cmd_tx, msg).await? {
-            return Ok(());
-        }
-    }
-}
-
-/// Dispatches one client IPC frame; returns `true` when the request completes the connection.
-async fn dispatch_client_message<S>(
-    stream: &mut S,
-    cmd_tx: &mpsc::Sender<ActorCommand>,
-    msg: ClientMsg,
-) -> anyhow::Result<bool>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
-{
-    match msg {
-        ClientMsg::LeaseRequest { .. } => forward_lease_request_msg(stream, cmd_tx, msg).await,
-        ClientMsg::Attached { lease_id, handle } => {
-            cmd_tx
-                .send(ActorCommand::Attach { lease_id, handle })
-                .await
-                .context("daemon scheduler actor stopped")?;
-            Ok(false)
-        }
-        ClientMsg::Heartbeat {
-            lease_id,
-            usage_mb,
-            cpu_pct: _,
-        } => {
-            send_oneshot_rpc(stream, cmd_tx, |reply| ActorCommand::Heartbeat {
-                lease_id,
-                usage_mb,
-                reply,
-            })
-            .await?;
-            Ok(false)
-        }
-        ClientMsg::Report { .. } => forward_report_msg(stream, cmd_tx, msg).await,
-        ClientMsg::Reannounce { active_leases } => {
-            send_oneshot_rpc(stream, cmd_tx, |reply| ActorCommand::Reannounce {
-                active_leases,
-                reply,
-            })
-            .await?;
-            Ok(false)
-        }
-        ClientMsg::QueryStatus { session_filter } => {
-            let (reply_tx, reply_rx) = oneshot::channel();
-            cmd_tx
-                .send(ActorCommand::QueryStatus {
-                    session_filter,
-                    reply: reply_tx,
-                })
-                .await
-                .context("daemon scheduler actor stopped")?;
-            let snapshot = reply_rx
-                .await
-                .context("daemon actor dropped status query")?;
-            write_frame(stream, &DaemonMsg::StatusSnapshot(snapshot)).await?;
-            Ok(true)
-        }
-        ClientMsg::CancelJob {
-            lease_id,
-            requester_session_id,
-            force,
-            reason,
-        } => {
-            send_oneshot_rpc(stream, cmd_tx, |reply| ActorCommand::CancelJob {
-                lease_id,
-                requester_session_id,
-                force,
-                reason,
-                reply,
-            })
-            .await?;
-            Ok(true)
-        }
-    }
-}
-
-async fn send_oneshot_rpc<S, F>(
-    stream: &mut S,
-    cmd_tx: &mpsc::Sender<ActorCommand>,
-    make_cmd: F,
-) -> anyhow::Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
-    F: FnOnce(oneshot::Sender<DaemonMsg>) -> ActorCommand,
-{
-    let (reply_tx, reply_rx) = oneshot::channel();
-    cmd_tx
-        .send(make_cmd(reply_tx))
-        .await
-        .context("daemon scheduler actor stopped")?;
-    let reply = reply_rx.await.context("daemon actor dropped reply")?;
-    write_frame(stream, &reply).await?;
-    Ok(())
-}
-
-async fn forward_lease_request_msg<S>(
-    stream: &mut S,
-    cmd_tx: &mpsc::Sender<ActorCommand>,
-    msg: ClientMsg,
-) -> anyhow::Result<bool>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
-{
-    let ClientMsg::LeaseRequest {
-        fingerprint,
-        session_id,
-        worktree_path,
-        git_tree_hash,
-        raw_command,
-        priority,
-        explicit_workers,
-        max_workers_cap,
-        memory_mb_hint,
-        deadline_sec,
-        locks,
-        origin,
-        client_pid,
-        client_start_time,
-        retried,
-    } = msg
-    else {
-        return Ok(false);
-    };
-
-    // Older clients can send unqualified worktree locks. Resolve their path outside the actor.
-    let locks = if locks.is_empty() {
-        locks
-    } else {
-        let lock_repo = fingerprint.repo_id.clone();
-        let lock_path = PathBuf::from(&worktree_path);
-        tokio::task::spawn_blocking(move || normalize_lock_keys(&locks, &lock_repo, &lock_path))
-            .await?
-    };
-    let (wait_tx, mut wait_rx) = mpsc::channel::<DaemonMsg>(8);
-    cmd_tx
-        .send(ActorCommand::EnqueueLease(EnqueuePayload {
-            fingerprint,
-            session_id,
-            worktree_path,
-            git_tree_hash,
-            raw_command,
-            priority,
-            explicit_workers,
-            max_workers_cap,
-            memory_mb_hint,
-            deadline_sec,
-            locks,
-            origin,
-            client_identity: (client_start_time != 0).then_some((client_pid, client_start_time)),
-            retried,
-            wait_tx,
-        }))
-        .await
-        .context("daemon scheduler actor stopped")?;
-
-    loop {
-        let reply = tokio::select! {
-            reply = wait_rx.recv() => reply.context("daemon dropped lease negotiation")?,
-            // The client cannot send a follow-up until it has received the grant.
-            _ = read_frame::<_, ClientMsg>(stream) => return Ok(true),
-        };
-        let grant = match &reply {
-            DaemonMsg::Granted { lease_id, .. } => Some(lease_id.clone()),
-            _ => None,
-        };
-        if let Err(err) = write_frame(stream, &reply).await {
-            if let Some(lease_id) = grant {
-                let _ = cmd_tx.send(ActorCommand::AbandonGrant(lease_id)).await;
-            }
-            return Err(err.into());
-        }
-        if grant.is_some() || matches!(reply, DaemonMsg::Rejected { .. }) {
-            return Ok(false);
-        }
-    }
-}
-
-async fn forward_report_msg<S>(
-    stream: &mut S,
-    cmd_tx: &mpsc::Sender<ActorCommand>,
-    msg: ClientMsg,
-) -> anyhow::Result<bool>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
-{
-    let ClientMsg::Report {
-        lease_id,
-        duration_ms,
-        exit_code,
-        signal,
-        peak_mb,
-        cgroup_peak_mb,
-        launch_failed,
-        deadline_cpu,
-        verified_git_tree_hash,
-        cgroup_oom_kills,
-        cgroup_memory_high_events,
-        win32_job_memory_limit_hit,
-        matched_log_patterns: _,
-        stderr_tail,
-        stdout_tail,
-    } = msg
-    else {
-        return Ok(true);
-    };
-
-    send_oneshot_rpc(stream, cmd_tx, |reply| {
-        ActorCommand::Report(ReportPayload {
-            lease_id,
-            duration_ms,
-            exit_code,
-            signal,
-            peak_mb,
-            cgroup_peak_mb,
-            launch_failed,
-            deadline_cpu,
-            verified_git_tree_hash,
-            cgroup_oom_kills,
-            cgroup_memory_high_events,
-            win32_job_memory_limit_hit,
-            stderr_tail,
-            stdout_tail,
-            pressure_at_report: None,
-            reply,
-        })
-    })
-    .await?;
-    Ok(true)
-}
-
 enum ActorCommand {
     EnqueueLease(EnqueuePayload),
     AbandonGrant(LeaseId),
@@ -522,6 +333,7 @@ enum ActorCommand {
         handle: ContainmentHandle,
     },
     Heartbeat {
+        cpu_pct: f32,
         lease_id: LeaseId,
         usage_mb: u64,
         reply: oneshot::Sender<DaemonMsg>,
@@ -543,6 +355,8 @@ enum ActorCommand {
         reply: oneshot::Sender<DaemonMsg>,
     },
     PressureSample(HostPressureSample),
+    #[cfg(target_os = "linux")]
+    HostHold(Option<&'static str>),
     Tick,
     Shutdown,
 }
@@ -585,6 +399,7 @@ struct ReportPayload {
 }
 
 struct PendingMeta {
+    enqueued_at: Duration,
     fingerprint: Fingerprint,
     client_identity: Option<(u32, u64)>,
     worktree_path: String,
@@ -597,6 +412,9 @@ struct PendingMeta {
 }
 
 struct ActiveMeta {
+    queue_ms: Option<u64>,
+    queue_reason: Option<String>,
+    cpu_millicores: Option<u32>,
     client_identity: Option<(u32, u64)>,
     worktree_path: String,
     git_tree_hash: Option<String>,
@@ -612,6 +430,40 @@ struct ActiveMeta {
 }
 
 impl ActiveMeta {
+    fn granted(
+        meta: PendingMeta,
+        now: Duration,
+        memory_max_mb: Option<u64>,
+        shadow_grant: Option<ShadowGrant>,
+    ) -> Self {
+        Self {
+            queue_ms: u64::try_from(now.saturating_sub(meta.enqueued_at).as_millis()).ok(),
+            queue_reason: meta
+                .last_notice
+                .map(|(_, _, reason)| redact_secrets(&reason)),
+            cpu_millicores: None,
+            client_identity: meta.client_identity,
+            worktree_path: meta.worktree_path,
+            git_tree_hash: meta.git_tree_hash,
+            raw_command: meta.raw_command,
+            explicit_workers: meta.explicit_workers,
+            retried: meta.retried,
+            memory_max_mb,
+            handle: None,
+            #[cfg(target_os = "macos")]
+            darwin_tree: None,
+            cancel_reason: None,
+            shadow_grant,
+        }
+    }
+
+    fn redacted_command(&self) -> Vec<String> {
+        self.raw_command
+            .iter()
+            .map(|arg| redact_secrets(arg))
+            .collect()
+    }
+
     fn attach_handle(&mut self, handle: ContainmentHandle) {
         #[cfg(target_os = "macos")]
         if self.darwin_tree.is_none() {
@@ -649,6 +501,9 @@ impl DaemonTelemetry {
 }
 
 struct ContainmentCleanup {
+    started_at: Duration,
+    failures: u32,
+    handle_mismatch: bool,
     // None denotes an in-flight backend operation.
     retry_at: Option<Duration>,
     grace: Duration,
@@ -713,9 +568,19 @@ impl DaemonActor {
             payload.explicit_workers.unwrap_or(capped_workers),
             self.cfg.host.unknown_job_mb,
         );
+        let generic_probe_match = self
+            .cfg
+            .policy
+            .interactive_probe
+            .as_ref()
+            .and_then(|probe| probe.generic_program.as_ref())
+            .is_some_and(
+                |program| matches!(payload.raw_command.as_slice(), [arg] if arg == program),
+            );
         self.pending.insert(
             req_id,
             PendingMeta {
+                enqueued_at: now,
                 fingerprint: payload.fingerprint.clone(),
                 client_identity: payload.client_identity,
                 worktree_path: payload.worktree_path,
@@ -737,6 +602,7 @@ impl DaemonActor {
             max_workers_cap: capped_workers,
             memory_model,
             locks: payload.locks,
+            generic_probe_match,
             origin: payload.origin,
             deadline_sec: self.runtime_limit(payload.deadline_sec),
             enqueued_at: now,
@@ -775,6 +641,17 @@ impl DaemonActor {
         if self.is_reconciling(now) {
             self.notify_pending_reconciling(now);
             return;
+        }
+        if self.cfg.policy.adaptive_cpu_reserve.is_some() {
+            for lease in self.state.running.values_mut() {
+                lease.cpu_millicores = self
+                    .active
+                    .get(&lease.lease_id)
+                    .and_then(|meta| meta.cpu_millicores)
+                    .filter(|_| {
+                        now.saturating_sub(lease.last_heartbeat_at) < self.heartbeat_timeout
+                    });
+            }
         }
         let decisions = match &mut self.telemetry.scheduler_trace {
             Some(trace) => trace.decide(&mut self.state, &self.cfg, now),
@@ -826,20 +703,7 @@ impl DaemonActor {
                             );
                             self.active.insert(
                                 lease_id,
-                                ActiveMeta {
-                                    client_identity: meta.client_identity,
-                                    worktree_path: meta.worktree_path,
-                                    git_tree_hash: meta.git_tree_hash,
-                                    raw_command: meta.raw_command,
-                                    explicit_workers: meta.explicit_workers,
-                                    retried: meta.retried,
-                                    memory_max_mb,
-                                    handle: None,
-                                    #[cfg(target_os = "macos")]
-                                    darwin_tree: None,
-                                    cancel_reason: None,
-                                    shadow_grant,
-                                },
+                                ActiveMeta::granted(meta, now, memory_max_mb, shadow_grant),
                             );
                         } else {
                             self.state.release_lease(&lease_id);
@@ -986,6 +850,9 @@ impl DaemonActor {
                 self.cleanups
                     .entry(lease_id.clone())
                     .or_insert(ContainmentCleanup {
+                        started_at: now,
+                        failures: 0,
+                        handle_mismatch: false,
                         retry_at: Some(now),
                         grace: Duration::from_secs(self.cfg.policy.kill_grace_sec),
                         report: None,
@@ -1005,6 +872,9 @@ impl DaemonActor {
             self.cleanups
                 .entry(lease_id.clone())
                 .or_insert(ContainmentCleanup {
+                    started_at: now,
+                    failures: 0,
+                    handle_mismatch: false,
                     retry_at: Some(now),
                     grace: Duration::ZERO,
                     report: None,
@@ -1024,11 +894,18 @@ impl DaemonActor {
         let (retry_at, grace) = if client_unresponsive {
             (now, grace)
         } else {
-            (now + grace + CANCEL_DELIVERY_GRACE, Duration::ZERO)
+            (
+                now.saturating_add(grace)
+                    .saturating_add(CANCEL_DELIVERY_GRACE),
+                Duration::ZERO,
+            )
         };
         self.cleanups
             .entry(lease_id.clone())
             .or_insert(ContainmentCleanup {
+                started_at: now,
+                failures: 0,
+                handle_mismatch: false,
                 retry_at: Some(retry_at),
                 grace,
                 report: None,
@@ -1057,7 +934,7 @@ impl DaemonActor {
                 continue;
             }
             cleanup.retry_at = None;
-            let grace = std::mem::take(&mut cleanup.grace);
+            let grace = cleanup.grace;
             let backend = Arc::clone(&self.backend);
             let target = lease_id.clone();
             let had_handle = handle.is_some();
@@ -1069,14 +946,13 @@ impl DaemonActor {
             let task = self.cleanup_tasks.spawn(async move {
                 if handle.is_none() {
                     // The client can die after the local spawn but before sending Attached.
-                    handle =
-                        backend
-                            .discover_active_handles()
-                            .await
-                            .into_iter()
-                            .find(|candidate| {
-                                lease_id_from_handle(candidate).as_ref() == Some(&target)
-                            });
+                    handle = backend
+                        .discover_active_handles_checked()
+                        .await?
+                        .into_iter()
+                        .find(|candidate| {
+                            lease_id_from_handle(candidate).as_ref() == Some(&target)
+                        });
                 }
                 if let Some(handle) = handle {
                     #[cfg(target_os = "macos")]
@@ -1095,12 +971,24 @@ impl DaemonActor {
     fn handle_cleanup_result(
         &mut self,
         result: Result<(tokio::task::Id, Result<(), PlatformError>), tokio::task::JoinError>,
-    ) {
+        commands: &mut mpsc::Receiver<ActorCommand>,
+    ) -> bool {
         let (task_id, result) = match result {
             Ok((id, result)) => (id, result.map_err(anyhow::Error::from)),
             Err(error) => (error.id(), Err(error.into())),
         };
         if let Some((lease_id, had_handle)) = self.cleanup_leases.remove(&task_id) {
+            // A ready join can win select! ahead of an already queued Attach. Process
+            // the bounded FIFO prefix first so continuous traffic cannot starve cleanup.
+            if !had_handle && result.is_ok() {
+                for _ in 0..commands.len() {
+                    match commands.try_recv() {
+                        Ok(ActorCommand::Shutdown) => return false,
+                        Ok(command) => dispatch_actor_command(self, command),
+                        Err(_) => break,
+                    }
+                }
+            }
             match result {
                 Ok(())
                     if !had_handle
@@ -1118,14 +1006,28 @@ impl DaemonActor {
                 }
                 Ok(()) => self.finish_reclaimed_lease(&lease_id),
                 Err(error) => {
-                    let retry_at = self.now_monotonic() + CLEANUP_RETRY_DELAY;
+                    // A reused PID must never be signalled. Recheck less often until
+                    // the platform can confirm that the original scope is empty.
+                    let now = self.now_monotonic();
                     if let Some(cleanup) = self.cleanups.get_mut(&lease_id) {
-                        cleanup.retry_at = Some(retry_at);
+                        cleanup.handle_mismatch = matches!(
+                            error.downcast_ref::<PlatformError>(),
+                            Some(PlatformError::HandleMismatch { .. })
+                        );
+                        let delay = if cleanup.handle_mismatch {
+                            Duration::from_secs(30)
+                        } else {
+                            (CLEANUP_RETRY_DELAY * (1 << cleanup.failures.min(5)))
+                                .min(Duration::from_secs(30))
+                        };
+                        cleanup.failures = cleanup.failures.saturating_add(1);
+                        cleanup.retry_at = Some(now.saturating_add(delay));
                     }
                     tracing::warn!(lease = %lease_id, %error, "cleanup unconfirmed; retaining lease and locks");
                 }
             }
         }
+        true
     }
 
     fn finish_reclaimed_lease(&mut self, lease_id: &LeaseId) {
@@ -1217,6 +1119,9 @@ impl DaemonActor {
                             darwin_tree: None,
                             cancel_reason: None,
                             shadow_grant: None,
+                            queue_ms: None,
+                            queue_reason: None,
+                            cpu_millicores: None,
                         });
                     meta.attach_handle(announced.handle.clone());
                     meta.retried |= announced.retried;
@@ -1254,6 +1159,9 @@ impl DaemonActor {
                 self.cleanups
                     .entry(report.lease_id.clone())
                     .or_insert(ContainmentCleanup {
+                        started_at: now,
+                        failures: 0,
+                        handle_mismatch: false,
                         retry_at: Some(now),
                         grace: Duration::ZERO,
                         report: None,
@@ -1288,6 +1196,9 @@ impl DaemonActor {
             session_id,
             fingerprint: meta.fingerprint,
             execution: ExecutionSummary {
+                queue_ms: None,
+                queue_reason: None,
+                peak_mb: None,
                 command: Vec::new(),
                 cwd: redact_secrets(&meta.worktree_path),
                 allocated_workers: 0,
@@ -1484,12 +1395,10 @@ impl DaemonActor {
             session_id,
             fingerprint,
             execution: ExecutionSummary {
-                command: meta.map_or_else(Vec::new, |m| {
-                    m.raw_command
-                        .iter()
-                        .map(|arg| redact_secrets(arg))
-                        .collect()
-                }),
+                queue_ms: meta.and_then(|m| m.queue_ms),
+                queue_reason: meta.and_then(|m| m.queue_reason.clone()),
+                peak_mb: report.peak_mb.filter(|p| *p > 0),
+                command: meta.map_or_else(Vec::new, ActiveMeta::redacted_command),
                 cwd: meta.map_or_else(String::new, |m| m.worktree_path.clone()),
                 allocated_workers,
                 explicit_workers: meta.and_then(|m| m.explicit_workers),
@@ -1543,6 +1452,21 @@ impl DaemonActor {
         classify_oom(peak_ratio, host_pressure)
     }
 
+    // Observe only. All active sessions consume budget even for a filtered status query.
+    fn shadow_available(&self, now: Duration) -> u64 {
+        let mut remaining = u64::from(self.state.pressure.logical_cores) * 1000;
+        for lease in self.state.running.values() {
+            let measured = self
+                .active
+                .get(&lease.lease_id)
+                .and_then(|m| m.cpu_millicores)
+                .filter(|_| now.saturating_sub(lease.last_heartbeat_at) < self.heartbeat_timeout);
+            let demand = measured.map_or(u64::from(lease.allocated_workers) * 1000, u64::from);
+            remaining = remaining.saturating_sub(demand);
+        }
+        remaining / 1000
+    }
+
     fn status_snapshot(&self, session_filter: Option<&str>) -> HostStatusSnapshot {
         let now = self.now_monotonic();
         let running = self
@@ -1558,15 +1482,43 @@ impl DaemonActor {
                 reservation_mb: l.reservation_mb,
                 usage_mb: l.usage_mb,
                 elapsed_sec: now.saturating_sub(l.granted_at).as_secs(),
+                cpu_millicores: self
+                    .active
+                    .get(&l.lease_id)
+                    .and_then(|m| m.cpu_millicores)
+                    .filter(|_| now.saturating_sub(l.last_heartbeat_at) < self.heartbeat_timeout),
+                cleanup: self.cleanups.get(&l.lease_id).map(|cleanup| {
+                    tinycorgi_protocol::ipc::CleanupView {
+                        failures: cleanup.failures,
+                        stalled: cleanup.failures >= 3,
+                        elapsed_sec: now.saturating_sub(cleanup.started_at).as_secs(),
+                        handle_mismatch: cleanup.handle_mismatch,
+                        retry_in_sec: cleanup.retry_at.map(|at| {
+                            at.saturating_sub(now)
+                                .saturating_add(Duration::from_nanos(999_999_999))
+                                .as_secs()
+                        }),
+                    }
+                }),
             })
             .collect();
 
+        let free = u32::try_from(self.shadow_available(now)).unwrap_or(u32::MAX);
         let mut queued = Vec::new();
         let mut pos = 1u32;
         for q in self.state.session_queues.values() {
             for req in q {
                 if session_filter.is_none_or(|f| req.session_id.as_str() == f) {
                     queued.push(QueuedJobView {
+                        cpu_shadow_workers: Some([2, 1, 0].map(|reserve| {
+                            let budget = free.saturating_sub(reserve);
+                            match req.explicit_workers {
+                                Some(w) if w > budget => 0,
+                                Some(w) => w,
+                                None => req.max_workers_cap.min(budget),
+                            }
+                        })),
+                        memory_samples: Some(req.memory_model.sample_count),
                         position: pos,
                         session_id: req.session_id.clone(),
                         runner: req.fingerprint.runner.clone(),
@@ -1602,8 +1554,8 @@ impl DaemonActor {
             mem_total_mb: self.state.pressure.mem_total_mb,
             mem_available_mb: self.state.pressure.mem_available_mb,
             headroom_mb: self.state.headroom_mb(&self.cfg),
-            pressure_throttled: self.state.gate_state
-                == tinycorgi_core::scheduler::GateState::Throttled,
+            pressure_throttled: self.state.host_hold.is_some()
+                || self.state.gate_state == tinycorgi_core::scheduler::GateState::Throttled,
             running,
             queued,
             locks,
@@ -1611,8 +1563,7 @@ impl DaemonActor {
     }
 }
 
-async fn run_scheduler_actor(
-    mut cmd_rx: mpsc::Receiver<ActorCommand>,
+fn new_actor(
     cfg: HostConfig,
     backend: Arc<dyn PlatformBackend>,
     initial_pressure: HostPressureSample,
@@ -1620,11 +1571,15 @@ async fn run_scheduler_actor(
     initial_history: HashMap<Fingerprint, VecDeque<HistoricalRunSample>>,
     db_tx: Option<std::sync::mpsc::Sender<PersistTask>>,
     telemetry: DaemonTelemetry,
-) {
+) -> DaemonActor {
     let mut state = SchedulerState::new(initial_pressure);
+    #[cfg(target_os = "linux")]
+    if cfg.policy.monitor_host_pressure {
+        state.host_hold = Some("waiting for host pressure sample".to_owned());
+    }
     let lease_epoch = compute_daemon_lease_epoch();
     state.set_lease_epoch(lease_epoch);
-    let mut actor = DaemonActor {
+    DaemonActor {
         started_at: Instant::now(),
         lease_epoch,
         cfg,
@@ -1645,7 +1600,28 @@ async fn run_scheduler_actor(
         heartbeat_timeout: heartbeat_orphan_timeout(),
         reconcile_until: reconcile_window_duration(),
         orphan_reclaim_until: orphan_reclaim_duration(),
-    };
+    }
+}
+
+async fn run_scheduler_actor(
+    mut cmd_rx: mpsc::Receiver<ActorCommand>,
+    cfg: HostConfig,
+    backend: Arc<dyn PlatformBackend>,
+    initial_pressure: HostPressureSample,
+    discovered_handles: Vec<ContainmentHandle>,
+    initial_history: HashMap<Fingerprint, VecDeque<HistoricalRunSample>>,
+    db_tx: Option<std::sync::mpsc::Sender<PersistTask>>,
+    telemetry: DaemonTelemetry,
+) {
+    let mut actor = new_actor(
+        cfg,
+        backend,
+        initial_pressure,
+        discovered_handles,
+        initial_history,
+        db_tx,
+        telemetry,
+    );
 
     loop {
         let cmd = tokio::select! {
@@ -1654,8 +1630,8 @@ async fn run_scheduler_actor(
                 Some(cmd) => cmd,
             },
             result = actor.cleanup_tasks.join_next_with_id(), if !actor.cleanup_tasks.is_empty() => {
-                if let Some(result) = result {
-                    actor.handle_cleanup_result(result);
+                if let Some(result) = result && !actor.handle_cleanup_result(result, &mut cmd_rx) {
+                    break;
                 }
                 continue;
             }
@@ -1690,11 +1666,16 @@ fn dispatch_actor_command(actor: &mut DaemonActor, cmd: ActorCommand) {
             }
         }
         ActorCommand::Heartbeat {
+            cpu_pct,
             lease_id,
             usage_mb,
             reply,
         } => {
             let now = actor.now_monotonic();
+            if let Some(meta) = actor.active.get_mut(&lease_id) {
+                meta.cpu_millicores =
+                    (cpu_pct.is_finite() && cpu_pct > 0.0).then(|| (cpu_pct * 10.0).round() as u32);
+            }
             let known = actor.state.record_heartbeat(&lease_id, usage_mb, now);
             let cancel_reason = if known {
                 actor
@@ -1733,6 +1714,11 @@ fn dispatch_actor_command(actor: &mut DaemonActor, cmd: ActorCommand) {
             &reason,
             reply,
         ),
+        #[cfg(target_os = "linux")]
+        ActorCommand::HostHold(reason) => {
+            actor.state.host_hold = reason.map(str::to_owned);
+            actor.run_scheduler_step();
+        }
         ActorCommand::PressureSample(sample) => {
             let now = actor.now_monotonic();
             actor.last_pressure_at = now;
@@ -1809,6 +1795,15 @@ fn diagnosis_action(
     });
     if let Some(message) = message {
         message.clone_into(&mut action.message);
+    }
+    if classification == OutcomeClass::OomKilledEnvironmentalPressure
+        && evidence.iter().any(|item| {
+            matches!(item, Evidence::HistoricalComparison { ratio_to_p90, .. } if *ratio_to_p90 >= 1.5)
+        })
+    {
+        action.message.push_str(
+            " Peak memory also reached at least 1.5× historical p90. Check recent allocation changes and compare peaks at the same worker count after pressure eases.",
+        );
     }
     action
 }
@@ -1987,168 +1982,6 @@ fn tick_interval_for_timeout(hb_timeout: Duration) -> Duration {
     Duration::from_millis(quarter.clamp(50, SCHEDULER_TICK_MS))
 }
 
-#[derive(Default)]
-struct StoreInit {
-    initial_history: HashMap<Fingerprint, VecDeque<HistoricalRunSample>>,
-    tx: Option<std::sync::mpsc::Sender<PersistTask>>,
-    worker: Option<std::thread::JoinHandle<()>>,
-}
-
-struct PersistTask {
-    diagnosis: DiagnosisPayload,
-    recorded_at_unix_s: i64,
-    completion: PersistCompletion,
-}
-
-enum PersistCompletion {
-    Run {
-        retry_candidate: bool,
-        peak_mb: u64,
-        verified_tree: Option<String>,
-        reply: oneshot::Sender<DaemonMsg>,
-    },
-    Admission {
-        reply: mpsc::Sender<DaemonMsg>,
-        reason: String,
-        agent_hint: String,
-    },
-}
-
-impl PersistTask {
-    fn complete(self, persisted: bool) {
-        match self.completion {
-            PersistCompletion::Run {
-                retry_candidate,
-                reply,
-                ..
-            } => {
-                let _ = reply.send(DaemonMsg::DiagnosisResult {
-                    diagnosis: Box::new(self.diagnosis),
-                    retry_allowed: retry_candidate && persisted,
-                });
-            }
-            PersistCompletion::Admission {
-                reply,
-                reason,
-                agent_hint,
-            } => {
-                let _ = reply.try_send(DaemonMsg::Rejected {
-                    reason,
-                    exit_code_suggestion: 75,
-                    agent_hint,
-                    diagnosis_id: persisted.then_some(self.diagnosis.job_id),
-                });
-            }
-        }
-    }
-}
-
-fn init_store_and_worker(db_path: &std::path::Path, retention_days: u32) -> StoreInit {
-    let store = match HistoryStore::open_or_recover(db_path) {
-        Ok(outcome) => {
-            if let Some(q_path) = outcome.quarantined_path {
-                tracing::warn!(
-                    db = %db_path.display(),
-                    quarantined = %q_path.display(),
-                    "recovered corrupt history DB without blocking daemon startup"
-                );
-            }
-            outcome.store
-        }
-        Err(err) => {
-            tracing::warn!(
-                db = %db_path.display(),
-                error = %err,
-                "failed opening SQLite store; continuing with in-memory history only"
-            );
-            return StoreInit::default();
-        }
-    };
-
-    let initial_history = store
-        .load_all_recent_samples(DEFAULT_MAX_SAMPLES_PER_FINGERPRINT)
-        .unwrap_or_else(|err| {
-            tracing::warn!(error = %err, "failed preloading historical samples");
-            HashMap::new()
-        });
-
-    let (tx, rx) = std::sync::mpsc::channel::<PersistTask>();
-    let worker = std::thread::Builder::new()
-        .name("tc-sqlite-wal".to_string())
-        .spawn(move || run_store_worker(store, &rx, retention_days))
-        .ok();
-
-    if worker.is_none() {
-        return StoreInit {
-            initial_history,
-            tx: None,
-            worker: None,
-        };
-    }
-
-    StoreInit {
-        initial_history,
-        tx: Some(tx),
-        worker,
-    }
-}
-
-fn run_store_worker(
-    mut store: HistoryStore,
-    rx: &std::sync::mpsc::Receiver<PersistTask>,
-    retention_days: u32,
-) {
-    if let Err(err) = store.compact(
-        DEFAULT_MAX_SAMPLES_PER_FINGERPRINT,
-        retention_days,
-        unix_timestamp_secs(),
-    ) {
-        tracing::warn!(error = %err, "startup SQLite compaction failed cleanly");
-    }
-
-    let mut persisted_count = 0u64;
-    while let Ok(mut task) = rx.recv() {
-        let diagnosis = &task.diagnosis;
-        let persisted = match &task.completion {
-            PersistCompletion::Run {
-                peak_mb,
-                verified_tree,
-                ..
-            } => store.record_run_with_tree(
-                &RecordedRun {
-                    lease_id: diagnosis.job_id.as_str(),
-                    fingerprint: &diagnosis.fingerprint,
-                    session_id: diagnosis.session_id.as_str(),
-                    allocated_workers: diagnosis.execution.allocated_workers,
-                    peak_mb: *peak_mb,
-                    duration_ms: diagnosis.execution.duration_ms,
-                    outcome_class: diagnosis.classification,
-                    diagnosis: Some(diagnosis),
-                    recorded_at_unix_s: task.recorded_at_unix_s,
-                },
-                verified_tree.as_deref(),
-            ),
-            PersistCompletion::Admission { .. } => store
-                .record_admission_diagnosis(diagnosis, task.recorded_at_unix_s)
-                .map(|()| false),
-        };
-        if let Err(ref err) = persisted {
-            tracing::warn!(job = %diagnosis.job_id, error = %err, "failed persisting diagnosis to SQLite");
-        } else {
-            persisted_count = persisted_count.saturating_add(1);
-            if persisted_count.is_multiple_of(COMPACT_EVERY_N_RUNS) {
-                let _ = store.compact(
-                    DEFAULT_MAX_SAMPLES_PER_FINGERPRINT,
-                    retention_days,
-                    task.recorded_at_unix_s,
-                );
-            }
-        }
-        task.diagnosis.flaky_candidate = matches!(persisted, Ok(true));
-        task.complete(persisted.is_ok());
-    }
-}
-
 fn unix_timestamp_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2157,8 +1990,69 @@ fn unix_timestamp_secs() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{OutcomeClass, classify_oom, deadline_cpu_guidance, recommend_for_outcome};
+    use super::{
+        ActorCommand, Duration, OutcomeClass, classify_oom, deadline_cpu_guidance, mpsc, oneshot,
+        recommend_for_outcome, supervise_actor,
+    };
     use tinycorgi_protocol::{DeadlineCpuWindow, RecommendedActionType};
+
+    #[test]
+    fn pressure_and_large_peak_prompt_both_checks() {
+        let outcome = OutcomeClass::OomKilledEnvironmentalPressure;
+        for ratio in [1.49, 1.5, 4.46] {
+            let comparison = super::Evidence::HistoricalComparison {
+                observed_peak_mb: (100.0 * ratio) as u64,
+                historical_p90_mb: 100,
+                sample_count: 3,
+                ratio_to_p90: ratio,
+            };
+            let action = super::diagnosis_action(outcome, 1, &[comparison]);
+            assert!(action.message.contains("pressure"));
+            assert_eq!(action.message.contains("allocation changes"), ratio >= 1.5);
+            assert_eq!(action.suggested_workers, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn actor_failure_interrupts_accept() -> anyhow::Result<()> {
+        let (tx, _rx) = mpsc::channel(1);
+        let actor = tokio::spawn(std::future::pending::<()>());
+        actor.abort();
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            supervise_actor(std::future::pending(), &tx, actor),
+        )
+        .await?
+        .expect_err("an interrupted actor must fail the daemon");
+        assert_eq!(error.to_string(), "scheduler actor task failed");
+        assert!(error.downcast_ref::<tokio::task::JoinError>().is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn actor_exit_before_shutdown_fails_the_daemon() {
+        let (tx, _rx) = mpsc::channel(1);
+        let result = supervise_actor(std::future::pending(), &tx, tokio::spawn(async {})).await;
+        assert_eq!(
+            result
+                .expect_err("actor must serve until shutdown")
+                .to_string(),
+            "scheduler actor stopped before daemon shutdown"
+        );
+    }
+
+    #[tokio::test]
+    async fn normal_shutdown_waits_for_actor() -> anyhow::Result<()> {
+        let (tx, mut rx) = mpsc::channel(1);
+        let (done_tx, mut done_rx) = oneshot::channel();
+        let actor = tokio::spawn(async move {
+            assert!(matches!(rx.recv().await, Some(ActorCommand::Shutdown)));
+            let _ = done_tx.send(());
+        });
+        supervise_actor(std::future::ready(()), &tx, actor).await?;
+        done_rx.try_recv()?;
+        Ok(())
+    }
 
     #[test]
     fn timeout_guidance_requires_cpu_evidence_for_its_specific_claim() {

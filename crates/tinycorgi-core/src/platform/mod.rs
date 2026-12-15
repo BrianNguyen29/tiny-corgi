@@ -111,8 +111,14 @@ pub struct ContainmentStats {
     pub cgroup_oom_kills: u64,
     /// Count of kernel cgroup `memory.events` `high` throttle events.
     pub cgroup_memory_high_events: u64,
+    /// Time spent stopping the Linux sampler and collecting its final snapshot.
+    pub cgroup_stats_finish: Option<std::time::Duration>,
+    /// Linux systemd OOM fallback including any failed-unit reset, when attempted.
+    pub systemd_oom_check: Option<std::time::Duration>,
     /// Whether Win32 Job Object emitted `JOB_OBJECT_MSG_JOB_MEMORY_LIMIT`.
     pub win32_job_memory_limit_hit: bool,
+    /// Latest sampled Linux scope CPU usage, throttling count and throttled microseconds.
+    pub scope_cpu: Option<(u64, Option<u64>, Option<u64>)>,
     /// Latest Win32 Job Object CPU sample as the monotonic time and total user/kernel microseconds.
     pub win32_job_cpu_sample: Option<(std::time::Instant, u64)>,
 }
@@ -322,8 +328,16 @@ pub trait PlatformBackend: Send + Sync {
         grace: Duration,
     ) -> Result<(), PlatformError>;
 
-    /// Scans the host OS (e.g. `tinycorgi.slice`) for active containment handles surviving a daemon restart.
+    /// Performs a best-effort scan for active containment handles surviving a daemon restart.
     async fn discover_active_handles(&self) -> Vec<ContainmentHandle>;
+
+    /// Scans for active containment handles, propagating failures on backends that support discovery.
+    /// Backends that rely on client reannouncement or kernel cleanup return their usual snapshot.
+    async fn discover_active_handles_checked(
+        &self,
+    ) -> Result<Vec<ContainmentHandle>, PlatformError> {
+        Ok(self.discover_active_handles().await)
+    }
 }
 
 /// Reads the OS start-time identity for a process that still exists.

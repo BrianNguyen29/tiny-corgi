@@ -18,3 +18,7 @@
 Thumbs.db
 *.swp
 *.bak
+
+# Python benchmark caches
+__pycache__/
+*.py[cod]

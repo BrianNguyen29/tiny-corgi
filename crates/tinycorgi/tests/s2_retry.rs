@@ -12,16 +12,22 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tempfile::TempDir;
 
 #[path = "support/timing.rs"]
 mod timing;
 use tinycorgi_core::ipc::{read_frame, write_frame};
+#[cfg(target_os = "linux")]
+use tinycorgi_core::store::{HistoryStore, RecordedRun};
 use tinycorgi_protocol::{
     ClientMsg, DaemonMsg, DiagnosisPayload, ExecutionSummary, Fingerprint, IngressOrigin, LeaseId,
     OutcomeClass, RecommendedAction, RecommendedActionType, SessionId,
 };
+#[cfg(target_os = "linux")]
+use tinycorgi_protocol::{ContainmentHandle, HostStatusSnapshot, LockKey};
 
 fn tinycorgi_bin() -> &'static str {
     env!("CARGO_BIN_EXE_tinycorgi")
@@ -162,6 +168,9 @@ fn diagnosis_for(lease_id: &LeaseId, classification: OutcomeClass) -> DiagnosisP
             normalized_target: "default".to_string(),
         },
         execution: ExecutionSummary {
+            queue_ms: None,
+            queue_reason: None,
+            peak_mb: None,
             command: vec!["cargo".to_string(), "test".to_string()],
             cwd: "/tmp/scripted".to_string(),
             allocated_workers: 4,
@@ -637,7 +646,7 @@ async fn retry_grant_beyond_the_original_budget_never_starts_a_workload() {
 /// Starts an isolated real daemon; dropping the child kills it.
 async fn start_real_daemon(dir: &Path, slice: &str) -> (tokio::process::Child, PathBuf, PathBuf) {
     let socket = dir.join("ipc/retry.sock");
-    fs::create_dir(dir.join("ipc")).expect("create IPC and DB directory");
+    fs::create_dir_all(dir.join("ipc")).expect("create IPC and DB directory");
     let log = dir.join("daemon.stderr");
     let config = dir.join("host.toml");
     fs::write(
@@ -763,6 +772,290 @@ async fn explain_json(db: &Path, lease_id: &LeaseId) -> serde_json::Value {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("diagnosis for {lease_id} never persisted");
+}
+
+#[cfg(target_os = "linux")]
+const STORE_FAILURE_WAIT: Duration = Duration::from_secs(5);
+
+#[cfg(target_os = "linux")]
+fn seed_environmental_oom_baseline(db: &Path, fingerprint: &Fingerprint) {
+    let mut store = HistoryStore::open_or_recover(db)
+        .expect("open seeded history store")
+        .store;
+    let recorded_at_unix_s = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after UNIX epoch")
+            .as_secs(),
+    )
+    .expect("timestamp fits i64");
+    for index in 0..3 {
+        let lease_id = format!("tc_seed_{index}");
+        store
+            .record_run(&RecordedRun {
+                lease_id: &lease_id,
+                fingerprint,
+                session_id: "s_store_failure_seed",
+                allocated_workers: 4,
+                peak_mb: 1_000,
+                duration_ms: 10,
+                outcome_class: OutcomeClass::Passed,
+                diagnosis: None,
+                recorded_at_unix_s,
+            })
+            .expect("seed environmental OOM baseline");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn set_run_history_write_failure(db: &Path, enabled: bool) {
+    let connection = rusqlite::Connection::open(db).expect("open trigger connection");
+    connection
+        .busy_timeout(Duration::from_secs(3))
+        .expect("set trigger busy timeout");
+    if enabled {
+        connection
+            .execute_batch(
+                "CREATE TRIGGER tinycorgi_test_fail_run_history
+                 BEFORE INSERT ON run_history
+                 BEGIN
+                     SELECT RAISE(ABORT, 'tinycorgi test SQLite write failure');
+                 END;",
+            )
+            .expect("install failing run_history trigger");
+    } else {
+        connection
+            .execute_batch("DROP TRIGGER tinycorgi_test_fail_run_history;")
+            .expect("remove failing run_history trigger");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct ReportOutcome {
+    lease_id: LeaseId,
+    diagnosis: Box<DiagnosisPayload>,
+    retry_allowed: bool,
+}
+
+#[cfg(target_os = "linux")]
+async fn status_snapshot(socket: &Path) -> HostStatusSnapshot {
+    let mut stream = tinycorgi_core::ipc::unix::connect_verified(socket)
+        .await
+        .expect("connect for status");
+    write_frame(
+        &mut stream,
+        &ClientMsg::QueryStatus {
+            session_filter: None,
+        },
+    )
+    .await
+    .expect("send status query");
+    match read_frame::<_, DaemonMsg>(&mut stream)
+        .await
+        .expect("read status reply")
+    {
+        DaemonMsg::StatusSnapshot(snapshot) => snapshot,
+        other => panic!("unexpected status reply: {other:?}"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn environmental_oom_report(lease_id: LeaseId) -> ClientMsg {
+    ClientMsg::Report {
+        lease_id,
+        duration_ms: 25,
+        exit_code: Some(137),
+        signal: None,
+        peak_mb: Some(100),
+        cgroup_peak_mb: None,
+        launch_failed: false,
+        deadline_cpu: None,
+        verified_git_tree_hash: None,
+        cgroup_oom_kills: 1,
+        cgroup_memory_high_events: 0,
+        win32_job_memory_limit_hit: false,
+        matched_log_patterns: Vec::new(),
+        stderr_tail: String::new(),
+        stdout_tail: String::new(),
+    }
+}
+
+/// Reports a completed environmental OOM with a live process-group scope and a held lock.
+#[cfg(target_os = "linux")]
+async fn report_environmental_oom(
+    socket: &Path,
+    fingerprint: &Fingerprint,
+    lock: &LockKey,
+    session: &str,
+) -> ReportOutcome {
+    let mut stream = tinycorgi_core::ipc::unix::connect_verified(socket)
+        .await
+        .expect("connect for lease");
+    write_frame(
+        &mut stream,
+        &ClientMsg::LeaseRequest {
+            fingerprint: fingerprint.clone(),
+            session_id: session.to_string(),
+            worktree_path: socket
+                .parent()
+                .expect("socket parent")
+                .to_string_lossy()
+                .into_owned(),
+            git_tree_hash: None,
+            raw_command: vec!["cargo".to_string(), "test".to_string()],
+            priority: tinycorgi_protocol::Priority::Normal,
+            explicit_workers: Some(4),
+            max_workers_cap: 4,
+            memory_mb_hint: None,
+            deadline_sec: Some(60),
+            locks: vec![lock.clone()],
+            origin: IngressOrigin::CliRun,
+            client_pid: std::process::id(),
+            client_start_time: tinycorgi_core::platform::process_start_time(std::process::id())
+                .expect("test process start time"),
+            retried: false,
+        },
+    )
+    .await
+    .expect("send lease request");
+    let lease_id = loop {
+        match read_frame::<_, DaemonMsg>(&mut stream)
+            .await
+            .expect("read lease reply")
+        {
+            DaemonMsg::Granted { lease_id, .. } => break lease_id,
+            DaemonMsg::Queued { .. } => {}
+            other => panic!("unexpected lease reply: {other:?}"),
+        }
+    };
+
+    let mut workload = tokio::process::Command::new("/bin/sleep")
+        .arg("60")
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn contained workload");
+    let root_pid = workload.id().expect("workload PID");
+    write_frame(
+        &mut stream,
+        &ClientMsg::Attached {
+            lease_id: lease_id.clone(),
+            handle: ContainmentHandle::ProcessGroup {
+                pgid: root_pid,
+                root_pid,
+                start_time_ticks: tinycorgi_core::platform::process_start_time(root_pid)
+                    .expect("workload start time"),
+            },
+        },
+    )
+    .await
+    .expect("attach workload containment");
+    write_frame(&mut stream, &environmental_oom_report(lease_id.clone()))
+        .await
+        .expect("report environmental OOM");
+    let (diagnosis, retry_allowed) =
+        match tokio::time::timeout(STORE_FAILURE_WAIT, read_frame::<_, DaemonMsg>(&mut stream))
+            .await
+            .expect("diagnosis reply before timeout")
+            .expect("read diagnosis reply")
+        {
+            DaemonMsg::DiagnosisResult {
+                diagnosis,
+                retry_allowed,
+            } => (diagnosis, retry_allowed),
+            other => panic!("unexpected diagnosis reply: {other:?}"),
+        };
+    let exit = tokio::time::timeout(STORE_FAILURE_WAIT, workload.wait())
+        .await
+        .expect("contained workload reaped")
+        .expect("wait for contained workload");
+    assert!(
+        !exit.success(),
+        "the daemon must terminate the live scope before releasing the lock"
+    );
+    let snapshot = status_snapshot(socket).await;
+    assert!(
+        snapshot.running.is_empty(),
+        "completed lease remains running: {snapshot:?}"
+    );
+    assert!(
+        snapshot.locks.is_empty(),
+        "completed lease retains locks: {snapshot:?}"
+    );
+    ReportOutcome {
+        lease_id,
+        diagnosis,
+        retry_allowed,
+    }
+}
+
+/// A SQLite write failure must return the best-effort diagnosis without retry authority.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sqlite_write_failure_blocks_retry_permission_and_releases_locks() {
+    let tmp = timing::timing_tempdir().expect("timing fixture directory");
+    let dir = tmp.path();
+    let fingerprint = Fingerprint {
+        repo_id: "r_store_failure".to_string(),
+        runner: "cargo".to_string(),
+        subcommand: "test".to_string(),
+        normalized_target: "default".to_string(),
+    };
+    let db = dir.join("ipc/retry.db");
+    fs::create_dir_all(dir.join("ipc")).expect("create IPC and DB directory");
+    seed_environmental_oom_baseline(&db, &fingerprint);
+    let (_daemon, socket, db) = start_real_daemon(dir, "tinycorgi_store_failure").await;
+    let lock = LockKey::try_new("host:store-failure").expect("lock key");
+
+    set_run_history_write_failure(&db, true);
+    let failed = report_environmental_oom(&socket, &fingerprint, &lock, "s_store_failure").await;
+    assert_eq!(
+        failed.diagnosis.classification,
+        OutcomeClass::OomKilledEnvironmentalPressure
+    );
+    assert!(
+        failed
+            .diagnosis
+            .evidence
+            .iter()
+            .any(|evidence| matches!(evidence, tinycorgi_protocol::Evidence::CgroupOomKill { .. })),
+        "the report must retain its OOM evidence: {failed:?}"
+    );
+    assert!(
+        !failed.retry_allowed,
+        "a diagnosis that was not persisted must not authorize a retry"
+    );
+    let store = HistoryStore::open_read_only(&db).expect("open read-only store");
+    assert!(
+        store
+            .get_diagnosis(failed.lease_id.as_str())
+            .expect("query failed diagnosis")
+            .is_none(),
+        "the failed write must not become a durable diagnosis"
+    );
+    drop(store);
+
+    set_run_history_write_failure(&db, false);
+    let persisted =
+        report_environmental_oom(&socket, &fingerprint, &lock, "s_store_failure_retry").await;
+    assert_eq!(
+        persisted.diagnosis.classification,
+        OutcomeClass::OomKilledEnvironmentalPressure
+    );
+    assert!(
+        persisted.retry_allowed,
+        "a persisted environmental OOM must authorize the opt-in retry"
+    );
+    let store = HistoryStore::open_read_only(&db).expect("open recovered read-only store");
+    let stored = store
+        .get_diagnosis(persisted.lease_id.as_str())
+        .expect("query persisted diagnosis")
+        .expect("the second diagnosis must be durable");
+    assert_eq!(
+        stored.classification,
+        OutcomeClass::OomKilledEnvironmentalPressure
+    );
 }
 
 /// Real daemon, real store: the retry flag must survive into the persisted diagnosis.
