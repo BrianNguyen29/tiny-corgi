@@ -1,12 +1,6 @@
 name: G3 shared-memory reference
 
 on:
-  push:
-    branches: [validation/m3-managed-pressure]
-    paths:
-      - .github/workflows/g3-pressure-reference.yml
-      - bench/tinycorgi-bench/scripts/managed-pressure-reference.py
-      - bench/tinycorgi-bench/scripts/accelerated-pressure-reference.sh
   workflow_dispatch:
 
 permissions:

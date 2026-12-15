@@ -1,8 +1,6 @@
 name: macOS L2 validation
 
 on:
-  push:
-    branches: [validation/m3-darwin-ev050]
   workflow_dispatch:
 
 permissions:

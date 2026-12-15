@@ -1,8 +1,6 @@
 name: G2 release reference
 
 on:
-  push:
-    branches: [bench/g2-alpha-reference]
   workflow_dispatch:
 
 permissions:

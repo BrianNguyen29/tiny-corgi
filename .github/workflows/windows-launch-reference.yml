@@ -1,8 +1,6 @@
 name: Windows shim launch controls
 
 on:
-  push:
-    branches: [bench/windows-launch-control]
   workflow_dispatch:
 
 permissions:
