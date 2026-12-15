@@ -44,6 +44,10 @@ jobs:
       PYTHON: ${{ matrix.python }}
       RUSTUP_TOOLCHAIN: stable
     steps:
+      - name: Preserve repository line endings on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           persist-credentials: false
@@ -68,6 +72,9 @@ jobs:
           test "$(git symbolic-ref --quiet HEAD)" = "refs/heads/main"
           origin_main="$(git rev-parse --verify refs/remotes/origin/main)"
           test "$origin_main" = "$EXPECTED_SHA"
+          for file in Cargo.lock LICENSE-APACHE LICENSE-MIT; do
+            test "$(git hash-object --no-filters "$file")" = "$(git rev-parse "HEAD:$file")"
+          done
       - name: Install stable Rust toolchain
         shell: bash
         run: rustup toolchain install stable --profile minimal --no-self-update
