@@ -1,0 +1,132 @@
+name: Release packaging rehearsal
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Exact commit SHA on main (must equal github.sha)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    if: github.ref == 'refs/heads/main' && github.ref_type == 'branch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            machine: x86_64
+            binary: target/release/tinycorgi
+            python: python3
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            machine: x86_64
+            binary: target/release/tinycorgi.exe
+            python: python
+          - os: macos-15
+            target: aarch64-apple-darwin
+            machine: arm64
+            binary: target/release/tinycorgi
+            python: python3
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      EXPECTED_SHA: ${{ github.sha }}
+      REQUESTED_SHA: ${{ inputs.sha }}
+      EXPECTED_TARGET: ${{ matrix.target }}
+      EXPECTED_MACHINE: ${{ matrix.machine }}
+      BINARY_PATH: ${{ matrix.binary }}
+      PYTHON: ${{ matrix.python }}
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Require main, requested SHA, and exact github.sha revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${GITHUB_REF:-}" = "refs/heads/main"
+          test "${GITHUB_REF_TYPE:-}" = "branch"
+          requested_sha="${REQUESTED_SHA:-}"
+          test "${#requested_sha}" -eq 40
+          case "$requested_sha" in
+              *[!0-9a-f]*) exit 1 ;;
+          esac
+          test "$requested_sha" = "$EXPECTED_SHA"
+          test "$requested_sha" = "${GITHUB_SHA:-}"
+          head_sha="$(git rev-parse --verify HEAD)"
+          test "$head_sha" = "$EXPECTED_SHA"
+          test "$(git symbolic-ref --quiet HEAD)" = "refs/heads/main"
+          origin_main="$(git rev-parse --verify refs/remotes/origin/main)"
+          test "$origin_main" = "$EXPECTED_SHA"
+      - name: Install stable Rust toolchain
+        shell: bash
+        run: rustup toolchain install stable --profile minimal --no-self-update
+      - name: Verify native runner and Rust host
+        shell: bash
+        run: |
+          set -euo pipefail
+          machine="$(uname -m)"
+          test "$machine" = "$EXPECTED_MACHINE"
+          host="$(rustc -vV | tr -d '\r' | sed -n 's/^host: //p')"
+          test "$host" = "$EXPECTED_TARGET"
+          rustc -vV | tr -d '\r'
+          printf 'runner machine: %s\nrust host: %s\n' "$machine" "$host"
+      - name: Configure build path remapping
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$PYTHON" -B - <<'PY'
+          import os
+          from pathlib import Path
+
+          home = Path.home()
+          flags = [
+              f"--remap-path-prefix={home / '.cargo'}=/cargo",
+              f"--remap-path-prefix={home}=/home",
+          ]
+          encoded = "\x1f".join(flags)
+          github_env = Path(os.environ["GITHUB_ENV"])
+          with github_env.open("a", encoding="utf-8", newline="\n") as stream:
+              stream.write(f"CARGO_ENCODED_RUSTFLAGS={encoded}\n")
+          PY
+      - name: Build release binary
+        shell: bash
+        run: cargo build --locked --release -p tinycorgi
+      - name: Package release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          tree="$(git rev-parse --verify 'HEAD^{tree}')"
+          mkdir -p dist
+          "$PYTHON" -B scripts/package_release.py build \
+            --binary "$BINARY_PATH" \
+            --target "$EXPECTED_TARGET" \
+            --ref "$EXPECTED_SHA" \
+            --tree "$tree" \
+            --toolchain "$(rustc -vV | tr -d '\r')" \
+            --output-dir dist
+      - name: Verify checksum, clean extract, temporary install, and uninstall
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$PYTHON" -B scripts/package_release.py verify \
+            --root . \
+            --target "$EXPECTED_TARGET" \
+            --output-dir dist
+      # actions/upload-artifact v4.6.2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tinycorgi-package-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
