@@ -10,16 +10,6 @@ use crate::locks::worktree_identity;
 use crate::platform::process_start_time;
 
 const MAX_ANCESTORS: usize = 8;
-const AGENTS: &[&str] = &[
-    "claude",
-    "codex",
-    "cursor",
-    "cursor-agent",
-    "grok",
-    "aider",
-    "windsurf",
-    "opencode",
-];
 const RUNTIME_SESSIONS: &[(&str, &str)] = &[
     ("CLAUDE_CODE_SESSION_ID", "claude"),
     ("CODEX_THREAD_ID", "codex"),
@@ -126,13 +116,18 @@ fn agent_ancestor() -> Option<SessionId> {
         let process = sys.process(pid)?;
         let executable = process.exe().and_then(executable_stem);
         let mut agent = executable.and_then(known_agent);
-        if agent.is_none() && executable.is_some_and(|name| name.eq_ignore_ascii_case("node")) {
+        if agent.is_none()
+            && executable.is_some_and(|name| {
+                name.eq_ignore_ascii_case("node") || name.eq_ignore_ascii_case("bun")
+            })
+        {
             sys.refresh_processes_specifics(
                 ProcessesToUpdate::Some(&[pid]),
                 true,
                 ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
             );
-            agent = cursor_node_launcher(sys.process(pid)?.cmd());
+            let args = sys.process(pid)?.cmd();
+            agent = cursor_node_launcher(args).or_else(|| runtime_launcher(args));
         }
         let process = sys.process(pid)?;
         if process_start_time(pid.as_u32()) != Some(started) {
@@ -151,10 +146,36 @@ fn executable_stem(path: &Path) -> Option<&str> {
 }
 
 fn known_agent(name: &str) -> Option<&'static str> {
-    AGENTS
+    crate::agents::AGENTS
         .iter()
+        .filter(|agent| agent.detects_session())
+        .flat_map(|agent| agent.binaries)
         .copied()
         .find(|agent| name.eq_ignore_ascii_case(agent))
+}
+
+fn runtime_launcher(args: &[std::ffi::OsString]) -> Option<&'static str> {
+    let script = args
+        .iter()
+        .skip(1)
+        .take(12)
+        .find(|arg| !arg.to_string_lossy().starts_with('-'))?;
+    let path = Path::new(script);
+    if !path.is_absolute() {
+        return None;
+    }
+    for suffix in [
+        "@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+        "@mariozechner/pi-coding-agent/dist/cli.js",
+    ] {
+        if path.ends_with(suffix) {
+            return Some("pi");
+        }
+    }
+    if path.ends_with("@google/gemini-cli/dist/index.js") {
+        return Some("gemini");
+    }
+    None
 }
 
 fn cursor_node_launcher(args: &[std::ffi::OsString]) -> Option<&'static str> {
@@ -201,6 +222,25 @@ fn terminal_identity() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_and_runtime_agents_exclude_shared_hosts() {
+        for name in ["pi", "copilot", "gemini", "cursor-agent"] {
+            assert_eq!(known_agent(name), Some(name));
+        }
+        for name in ["node", "bun", "code", "herdr", "agent"] {
+            assert_eq!(known_agent(name), None);
+        }
+        let root = std::env::current_dir().expect("test cwd");
+        let args = [
+            "bun".into(),
+            "--no-install".into(),
+            root.join("@earendil-works/pi-coding-agent/dist/bundle/cli.js")
+                .into_os_string(),
+        ];
+        assert_eq!(runtime_launcher(&args), Some("pi"));
+        assert_eq!(runtime_launcher(&["node".into(), "cli.js".into()]), None);
+    }
 
     #[test]
     fn session_resolution_precedence_and_ancestor_walk() {

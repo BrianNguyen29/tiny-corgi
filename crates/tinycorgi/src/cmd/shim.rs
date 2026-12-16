@@ -156,7 +156,7 @@ fn link_paths(dir: &Path) -> impl Iterator<Item = (OsString, PathBuf)> {
     })
 }
 
-fn shim_names() -> impl Iterator<Item = &'static str> {
+pub(super) fn shim_names() -> impl Iterator<Item = &'static str> {
     DIRECT_RUNNERS
         .iter()
         .chain(ENTRYPOINTS)

@@ -1,5 +1,6 @@
 //! CLI subcommand implementations.
 
+pub mod agent;
 pub mod cancel;
 pub mod daemon;
 pub mod doctor;

@@ -21,6 +21,9 @@ tinycorgi-core = { version = "0.3.1", path = "crates/tinycorgi-core" }
 anyhow = "1"
 async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
+crossterm = { version = "0.29", features = ["event-stream", "osc52"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 libc = "0.2"
 nix = { version = "0.32", features = ["fs", "process", "signal", "socket", "user"] }
 proptest = "1"

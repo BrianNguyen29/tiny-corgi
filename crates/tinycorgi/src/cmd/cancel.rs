@@ -30,18 +30,43 @@ pub struct CancelArgs {
 /// Sends the request to the running daemon and returns its acceptance or rejection code.
 pub async fn execute(args: CancelArgs) -> anyhow::Result<i32> {
     let lease_id = LeaseId::try_new(args.lease_id).context("invalid lease identifier")?;
-    let requester_session_id = if args.force {
+    match request(
+        lease_id.clone(),
+        args.socket.as_deref(),
+        args.force,
+        args.reason,
+    )
+    .await?
+    {
+        Ok(()) => {
+            println!("[tinycorgi] cancellation requested for {lease_id}");
+            Ok(0)
+        }
+        Err((reason, code)) => {
+            eprintln!("[tinycorgi] cancel rejected: {reason}");
+            Ok(code)
+        }
+    }
+}
+
+pub(super) async fn request(
+    lease_id: LeaseId,
+    socket: Option<&std::path::Path>,
+    force: bool,
+    reason: String,
+) -> anyhow::Result<Result<(), (String, i32)>> {
+    let requester_session_id = if force {
         None
     } else {
         let cwd = std::env::current_dir()?;
         Some(tokio::task::spawn_blocking(move || resolve_session(&cwd).into()).await?)
     };
-    let socket = resolve_socket_path(args.socket.as_deref());
+    let socket = resolve_socket_path(socket);
     let request = ClientMsg::CancelJob {
-        lease_id: lease_id.clone(),
+        lease_id,
         requester_session_id,
-        force: args.force,
-        reason: args.reason,
+        force,
+        reason,
     };
     let reply = tokio::time::timeout(DAEMON_RESPONSE_TIMEOUT, async {
         let mut stream = connect_local_verified(&socket).await?;
@@ -54,18 +79,12 @@ pub async fn execute(args: CancelArgs) -> anyhow::Result<i32> {
         DaemonMsg::HeartbeatAck {
             should_cancel: true,
             ..
-        } => {
-            println!("[tinycorgi] cancellation requested for {lease_id}");
-            Ok(0)
-        }
+        } => Ok(Ok(())),
         DaemonMsg::Rejected {
             reason,
             exit_code_suggestion,
             ..
-        } => {
-            eprintln!("[tinycorgi] cancel rejected: {reason}");
-            Ok(exit_code_suggestion)
-        }
+        } => Ok(Err((reason, exit_code_suggestion))),
         _ => anyhow::bail!("unexpected cancellation reply from daemon"),
     }
 }

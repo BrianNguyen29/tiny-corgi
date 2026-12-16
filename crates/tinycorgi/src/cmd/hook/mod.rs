@@ -72,6 +72,21 @@ pub async fn execute(args: &HookArgs) -> anyhow::Result<i32> {
     }
 }
 
+pub(super) fn configure(name: &str, root: Option<&Path>, remove: bool) -> anyhow::Result<i32> {
+    let agent = match name {
+        "claude" => AgentArg::Claude,
+        "codex" => AgentArg::Codex,
+        "cursor" => AgentArg::Cursor,
+        _ => bail!("unsupported hook target {name}"),
+    };
+    let root = config_root(agent, root)?;
+    if remove {
+        uninstall(agent, &root)
+    } else {
+        install(agent, &root)
+    }
+}
+
 fn config_root(agent: AgentArg, explicit: Option<&Path>) -> anyhow::Result<PathBuf> {
     if let Some(root) = explicit {
         return Ok(root.to_path_buf());

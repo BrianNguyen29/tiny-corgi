@@ -35,6 +35,9 @@ jobs:
           cargo +stable clippy --locked --workspace --all-targets
           --all-features -- -D warnings
       - run: cargo +stable test --locked --workspace --no-fail-fast
+      - name: Test dashboard rendering, search and terminal restoration
+        if: runner.os == 'Linux'
+        run: python3 -B scripts/test_top_pty.py target/debug/tinycorgi
       - name: G1 scheduler property tests
         if: runner.os == 'Linux'
         env:

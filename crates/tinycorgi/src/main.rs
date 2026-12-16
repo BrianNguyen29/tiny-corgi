@@ -24,6 +24,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Discover, configure and check local coding agent integrations.
+    Agent(cmd::agent::AgentArgs),
     /// Starts the local control plane daemon (`INV-01`: schedules leases, never spawns workloads).
     Daemon(cmd::daemon::DaemonArgs),
     /// Executes a command under resource-aware scheduling and OS containment.
@@ -101,6 +103,7 @@ async fn run_cli() -> i32 {
     }
 
     let (command, result) = match cli.command {
+        Some(Commands::Agent(args)) => ("agent", cmd::agent::execute(args).await),
         Some(Commands::Daemon(args)) => ("daemon", cmd::daemon::execute(args).await.map(|()| 0)),
         Some(Commands::Run(args)) => ("run", cmd::run::execute(args).await),
         #[cfg(any(unix, windows))]

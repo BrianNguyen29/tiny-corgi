@@ -673,6 +673,18 @@ async fn cancel_remote_job_terminates_tree_cleanly() {
             serde_json::from_slice(&response.stdout).expect("status JSON");
         assert_eq!(scoped.running.len(), usize::from(expected));
         assert_eq!(scoped.locks.len(), usize::from(expected));
+        let verification = Command::new(tinycorgi_bin())
+            .args(["agent", "verify", "custom", "--json", "--socket"])
+            .arg(&sock)
+            .env("TINYCORGI_SESSION", requester)
+            .output()
+            .await
+            .expect("session verification");
+        assert_eq!(verification.status.success(), expected);
+        let evidence: serde_json::Value =
+            serde_json::from_slice(&verification.stdout).expect("verification JSON");
+        assert_eq!(evidence["session_verified"], expected);
+        assert_eq!(evidence["leases"][0].as_str(), expected.then_some(*lease));
         if expected {
             assert_eq!(scoped.running[0].lease_id.as_str(), *lease);
             assert_eq!(scoped.running[0].session_id.as_str(), session);

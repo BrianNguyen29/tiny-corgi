@@ -10,6 +10,8 @@ on:
       - 'crates/**'
       - 'scripts/*package_release.py'
       - 'scripts/*native_check.py'
+      - 'scripts/test_top_pty.py'
+      - 'bench/tinycorgi-bench/scripts/*top-overhead.py'
   workflow_dispatch:
     inputs:
       sha:
@@ -170,4 +172,32 @@ jobs:
           name: tinycorgi-package-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
+          retention-days: 7
+      - name: Check dashboard and measure release latency on Linux
+        if: runner.os == 'Linux'
+        timeout-minutes: 6
+        env:
+          TC_BENCH_GUARD: '1'
+        run: |
+          set -euo pipefail
+          mkdir dashboard
+          sha256sum "$BINARY_PATH" > dashboard/binary.sha256
+          "$PYTHON" -B scripts/test_top_pty.py "$BINARY_PATH" | tee dashboard/pty.log
+          for order in off-off off-on on-off; do
+            "$PYTHON" -B bench/tinycorgi-bench/scripts/top-overhead.py \
+              --binary "$BINARY_PATH" --pairs 30 --order "$order" \
+              --out "dashboard/$order"
+          done
+      - name: Keep dashboard measurements and guard diagnostics
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tinycorgi-dashboard-${{ github.sha }}
+          path: |
+            dashboard/*.log
+            dashboard/*.sha256
+            dashboard/*/evidence.json
+            dashboard/*/guard-failure.json
+            dashboard/*/traces/*.json
+          if-no-files-found: warn
           retention-days: 7

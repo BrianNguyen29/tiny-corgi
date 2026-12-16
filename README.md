@@ -40,6 +40,8 @@ On macOS, a descendant that changes groups and loses its parent before observati
 
 ## Inspect jobs and resource usage
 
+Run `tinycorgi top --demo` to explore the dashboard with sample data. With the daemon running, use `tinycorgi top` for live sessions, jobs, queues and locks. Press `Tab` to switch views, `/` to search, `Enter` for details, `?` for help and `q` to quit. The default view is read-only. `tinycorgi top --control` enables confirmed cancellation for jobs owned by your session.
+
 ```sh
 tinycorgi doctor --readiness
 tinycorgi status --verbose
@@ -50,6 +52,10 @@ tinycorgi stats --runner cargo --compare-workers
 Use `status --verbose` to inspect pending reservations and cleanup retries. `stats` summarizes managed runs stored in local history. For a finished job, pass its lease ID to `tinycorgi explain JOB_ID` to read the recorded diagnosis. Add `--json` to these commands for machine-readable output.
 
 ## Agent integration
+
+Use `tinycorgi agent list` to see integration methods and `tinycorgi agent detect --json` to find launchers on your PATH. Preview changes with `tinycorgi agent setup pi --dry-run`. Apply them with `tinycorgi agent setup pi` and undo them with `tinycorgi agent remove pi`. For VS Code, pass `--root <workspace>` to setup and remove.
+
+Run `tinycorgi agent doctor pi` to inspect the launcher, shims and daemon. While a managed job is active, `tinycorgi agent verify pi` checks for a lease in the current session. Use a distinct `TINYCORGI_SESSION` per terminal and share it with that terminal's agent. The lease identifies the session, which can include commands launched from the shell.
 
 Register `tinycorgi mcp` as a local stdio server in your agent. Use `tinycorgi_run` to submit a command and `tinycorgi_explain` to inspect the outcome. Run `tinycorgi hook --help` for opt-in integrations with Claude Code, Codex and Cursor.
 
