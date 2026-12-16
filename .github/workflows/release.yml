@@ -1,6 +1,15 @@
 name: Release packaging rehearsal
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/release.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+      - 'scripts/*package_release.py'
+      - 'scripts/*native_check.py'
   workflow_dispatch:
     inputs:
       sha:
@@ -34,10 +43,10 @@ jobs:
             binary: target/release/tinycorgi
             python: python3
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       EXPECTED_SHA: ${{ github.sha }}
-      REQUESTED_SHA: ${{ inputs.sha }}
+      REQUESTED_SHA: ${{ github.event_name == 'push' && github.sha || inputs.sha }}
       EXPECTED_TARGET: ${{ matrix.target }}
       EXPECTED_MACHINE: ${{ matrix.machine }}
       BINARY_PATH: ${{ matrix.binary }}
@@ -122,14 +131,39 @@ jobs:
             --tree "$tree" \
             --toolchain "$(rustc -vV | tr -d '\r')" \
             --output-dir dist
-      - name: Verify checksum, clean extract, temporary install, and uninstall
+      - name: Check out the 0.3.0-beta baseline
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: c41735d70fa22c47c1a1cf0f8a5fb90558abef77
+          path: previous
+          persist-credentials: false
+      - name: Build the previous native binary
+        working-directory: previous
+        run: cargo build --release --locked -p tinycorgi
+      - name: Start Linux user manager for lease containment
+        if: runner.os == 'Linux'
+        run: |
+          sudo loginctl enable-linger "$(id -un)"
+          sudo systemctl start "user@$(id -u).service"
+          runtime_dir="/run/user/$(id -u)"
+          echo "XDG_RUNTIME_DIR=$runtime_dir" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime_dir/bus" >> "$GITHUB_ENV"
+      - name: Verify archive, install, lease lifecycle, upgrade and rollback
         shell: bash
         run: |
           set -euo pipefail
           "$PYTHON" -B scripts/package_release.py verify \
             --root . \
             --target "$EXPECTED_TARGET" \
-            --output-dir dist
+            --output-dir dist \
+            --previous "previous/$BINARY_PATH" \
+            --receipt native.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tinycorgi-native-${{ matrix.target }}
+          path: native.json
+          if-no-files-found: error
+          retention-days: 7
       # actions/upload-artifact v4.6.2
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

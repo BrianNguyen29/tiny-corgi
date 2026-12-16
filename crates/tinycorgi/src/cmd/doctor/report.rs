@@ -616,6 +616,16 @@ pub(super) fn render_readiness_text(report: &ReadinessReport) -> String {
     render_effective_lines(&mut out, &report.effective);
     render_environment_lines(&mut out, &report.environment);
     render_pressure_lines(&mut out, &report.pressure);
+    if report
+        .pressure
+        .available_above_reserve_mb
+        .is_some_and(|free| free < report.effective.unknown_job_mb)
+    {
+        let _ = writeln!(
+            out,
+            "Memory above reserve is below the unknown job estimate. Inspect queued work with `tinycorgi status --verbose` and check `tinycorgi preset --mode safe` before starting more jobs."
+        );
+    }
     render_p5e_summary(&mut out, &report.p5e);
     render_check_rows(&mut out, &report.checks);
     render_fix_rows(&mut out, &report.checks);

@@ -192,6 +192,7 @@ fn report(
             "current_command_slots": recommendation.map(|settings| u64::from(settings.command_slots).min(launch_headroom_mib / settings.estimated_peak_mib)),
             "current_workers_per_command": current.map(|settings| settings.workers),
             "fits_current_available_memory": recommendation.map(|settings| settings.estimated_peak_mib <= launch_headroom_mib),
+            "current_commands": current.map_or_else(Vec::new, |settings| profile.commands(settings.workers)),
             "commands": commands,
         })
     }).collect();
@@ -242,22 +243,21 @@ fn print_report(report: &serde_json::Value) {
             profile["command_slots"], profile["estimated_peak_mib"]
         );
         println!(
-            "  Estimated slots at current headroom · {}",
+            "  Slots at this worker count with current headroom · {}",
             profile["current_command_slots"]
         );
         if profile["fits_current_available_memory"] == false {
             if let Some(current) = profile["current_workers_per_command"].as_u64() {
                 println!(
-                    "  Current headroom is below the estimated peak. For one command now, try {current} worker(s) if the worker count is unset."
+                    "  For one command now, try {current} worker(s) if the worker count is unset."
                 );
             } else {
                 println!(
                     "  Current headroom is below the estimated peak. Wait for more memory before starting this profile."
                 );
             }
-            println!("  Examples for the full budget");
         }
-        for command in profile["commands"]
+        for command in profile["current_commands"]
             .as_array()
             .into_iter()
             .flatten()
@@ -407,9 +407,15 @@ mod tests {
         assert_eq!(constrained_high["current_launch_headroom_mib"], 128);
         assert_eq!(constrained_high["profiles"][0]["current_command_slots"], 0);
         assert!(constrained_high["profiles"][0]["current_workers_per_command"].is_null());
+        assert_eq!(
+            constrained_high["profiles"][0]["current_commands"],
+            json!([])
+        );
         let peak = Profile::Test.peak_mib(2, &policy);
         let limited = report(Mode::Balanced, 6, 6, 12_000, 9_000, Some(peak), &policy);
         assert_eq!(limited["profiles"][1]["current_workers_per_command"], 2);
+        assert_eq!(limited["profiles"][1]["commands"][2], "pytest -n 4");
+        assert_eq!(limited["profiles"][1]["current_commands"][2], "pytest -n 2");
         assert_eq!(limited["profiles"][1]["current_command_slots"], 0);
         assert_eq!(
             constrained_high["profiles"][1]["fits_current_available_memory"],

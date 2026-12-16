@@ -2146,6 +2146,16 @@ mod tests {
     }
 
     #[test]
+    fn readiness_suggests_a_smaller_preset_when_memory_is_tight() {
+        let mut report = measured_report(false, 6, Some(6.0), true);
+        report.host.snapshot.effective_available_mb = report.host.budget.safety_reserve_mb + 128;
+        let readiness = ReadinessReport::from_report(&report);
+        let text = render_readiness_text(&readiness);
+        assert!(text.contains("tinycorgi preset --mode safe"));
+        assert!(text.contains("tinycorgi status --verbose"));
+    }
+
+    #[test]
     fn readiness_does_not_invent_missing_measurements() {
         let report = synthetic_report();
         let readiness = ReadinessReport::from_report(&report);

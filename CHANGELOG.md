@@ -1,0 +1,17 @@
+# Changelog
+
+All notable changes to TinyCorgi are documented in this file.
+
+## [Unreleased]
+
+### Added
+
+- README quickstart using a build-from-source install, a platform support table, and a release packaging rehearsal note.
+- `CONTRIBUTING.md` with local check commands, CI expectations, and documentation guidance.
+- Automated package checks on Linux x86_64, Windows x86_64, and macOS arm64 covering installation, lease cleanup, upgrade, rollback, and history recovery.
+- `preset --json` includes `current_commands` for examples that fit available memory.
+
+### Changed
+
+- Release packaging rehearsal verifies `Cargo.lock` and license file checksums on every platform before packaging.
+- `preset` shows commands sized for current headroom. `doctor --readiness` suggests how to inspect queues when memory is low, and `run --help` explains daemon outages and explicit worker flags.

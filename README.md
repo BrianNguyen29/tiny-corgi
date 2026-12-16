@@ -2,9 +2,9 @@
 
 TinyCorgi coordinates concurrent builds and tests on a single machine. When several terminals or coding agents compete for memory, a local daemon decides which commands can start and how many workers they can use. The CLI runs each command in your working directory and forwards its exit status.
 
-## Build and run
+## Quickstart
 
-Build from source with Rust 1.95 or later.
+From the repository root, install TinyCorgi with Rust 1.95 or later. Run the last command in a Rust project with a test suite.
 
 ```sh
 cargo install --path crates/tinycorgi --locked
@@ -13,9 +13,30 @@ tinycorgi preset
 tinycorgi run -- cargo test -j 2
 ```
 
-`doctor` reports host resources and available containment. `preset` suggests worker and command-slot limits for your runner or launcher. The `run` command requests a lease and keeps explicit runner worker flags. Run `tinycorgi --help` for available commands.
+`doctor` reports host resources and available containment. `preset` suggests worker and command-slot limits for your runner or launcher. The `run` command requests a lease and keeps explicit runner worker flags. Run `tinycorgi --help` for available commands. Optional PATH shims can be installed with `tinycorgi shim install`. Add the reported directory to `PATH` to enable them.
 
-Kernel containment depends on the host. Linux uses a delegated systemd user scope when available. Windows uses Job Objects. On macOS, TinyCorgi uses QoS shaping and cleans up the workload process group and descendants it can still identify. A descendant that changes groups and loses its parent before observation can escape that cleanup. Restarting the daemon can also lose identities held only in its memory. Use `tinycorgi doctor --json` to inspect capabilities on your machine.
+### Working with limited memory
+
+```sh
+tinycorgi doctor --readiness
+tinycorgi preset --mode safe
+tinycorgi run --max-workers 1 -- cargo test
+```
+
+Check the test profile before running the last command. If even one worker exceeds available memory, wait for other jobs to finish. The safe preset estimates one worker and does not change host settings. With `preset --json`, `commands` uses the full budget and `current_commands` uses current headroom. An empty `current_commands` array means no example fits right now.
+
+If a job waits, run `tinycorgi status --verbose` in another terminal to inspect the queue and locks. A first run may wait while TinyCorgi measures another unfamiliar job. By default, an unreachable daemon causes `run` to warn and execute unmanaged. To require a lease on daemon outage, set `on_daemon_unavailable = "fail"` in the `[policy]` section of your host configuration.
+
+## Platform support
+
+| Platform | Containment and cleanup | Notes |
+| --- | --- | --- |
+| Linux | Delegated `systemd --user` scope for cgroup v2 containment when available. POSIX process-group supervision otherwise | Run `tinycorgi doctor` to check cgroup delegation and kernel support. |
+| WSL2 | Linux backend. Cgroup containment requires a systemd user manager and delegated controllers | WSL2 guests cannot place Windows processes in a Win32 Job Object. |
+| Windows | Win32 Job Objects for process-tree cleanup | Job Object memory limits, when set, apply to committed memory. |
+| macOS | QoS shaping with `taskpolicy` when available. Process-group cleanup for the workload and descendants still tracked | Use `tinycorgi doctor --json` to inspect the active capability level. |
+
+On macOS, a descendant that changes groups and loses its parent before observation can escape cleanup. Restarting the daemon can also lose identities held only in memory.
 
 ## Inspect jobs and resource usage
 
@@ -44,6 +65,24 @@ grok --sandbox workspace
 ```
 
 The MCP server must be able to reach the TinyCorgi daemon socket. To read a submitted job from a terminal, use the same registry with `tinycorgi wait --jobs-dir "$jobs_dir" JOB_ID` or `tinycorgi logs --jobs-dir "$jobs_dir" JOB_ID`.
+
+## Release packaging
+
+The [packaging workflow](.github/workflows/release.yml) builds test archives for Linux x86_64, Windows x86_64, and macOS arm64 after changes to the crates, workspace manifests, or packaging checks on `main`. You can also run it manually with the full current `main` commit SHA.
+
+Each runner verifies the archive and temporary installation, exercises lease cleanup, and checks upgrades and rollback against 0.3.0-beta using isolated history. GitHub Actions retains the packages and separate verification receipts for seven days. See the [changelog](CHANGELOG.md) for unreleased changes.
+
+To check a package locally, use the source checkout for the same commit. Download the `tinycorgi-package-<target>` artifact for your host and unpack the outer GitHub artifact into `dist/`. Leave the inner archive and its `.sha256` file together. From the repository root, run the following with Python 3.12.
+
+```sh
+python3 -B scripts/package_release.py verify --output-dir dist
+```
+
+On Windows, use `python` and a checkout with the original line endings. The verifier checks the checksum, metadata, lockfile and licenses, runs `--version` in a temporary installation, then removes it.
+
+## Contributing
+
+Contribution guidelines and local check commands are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 For vulnerability reporting, see the [security policy](SECURITY.md).
 

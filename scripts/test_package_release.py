@@ -15,6 +15,9 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
+
+import package_release
 
 SCRIPT = Path(__file__).with_name("package_release.py")
 REF = "a" * 40
@@ -350,6 +353,89 @@ class PackageReleaseTest(unittest.TestCase):
                 },
                 before_root,
             )
+
+    def test_native_check_requires_both_inputs_and_propagates_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            fixture = build_fixture(Path(scratch))
+            self.assert_ok(self.build(fixture))
+            receipt = Path(scratch) / "receipt.json"
+            previous = ["--previous", str(Path(scratch) / "missing")]
+            output = ["--receipt", str(receipt)]
+            for extra in (previous, output, previous + output):
+                with self.subTest(extra=extra):
+                    result = self.verify(fixture, extra=extra)
+                    self.assert_failed(result)
+                    self.assertFalse(receipt.exists())
+            self.assert_failed(self.verify(
+                fixture, extra=["--previous", str(fixture["binary"]), *output]
+            ))
+            self.assertFalse(receipt.exists())
+
+    def test_native_receipt_is_bound_to_archive_and_all_four_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            fixture = build_fixture(Path(scratch))
+            previous = Path(scratch) / "old"
+            previous.write_bytes(b"previous version")
+            receipt = Path(scratch) / "result.json"
+            self.assert_ok(self.build(fixture))
+            args = package_release.build_parser().parse_args([
+                "verify", "--root", str(fixture["root"]), "--target", TARGET_LINUX,
+                "--output-dir", str(fixture["out"]), "--previous", str(previous),
+                "--receipt", str(receipt),
+            ])
+            checks = dict(cancel=True, reclaim_after_client_loss=True,
+                          lock_release=True, upgrade_compat=True)
+            digest = sha256_path(fixture["binary"])
+            native = {
+                "binary_sha256": digest,
+                "previous_sha256": sha256_path(previous),
+                "previous_version": "0.3.0-beta",
+                "cleanup": dict(daemons_stopped=True, temp_removed=True, residual_work=False),
+                "version": VERSION,
+                "native": True,
+                "platform": "linux",
+                "checks": checks,
+            }
+            real_run = subprocess.run
+
+            def run(command, **kwargs):
+                if "--receipt" not in command:
+                    return real_run(command, **kwargs)
+                binary = Path(command[command.index("--binary") + 1])
+                self.assertNotEqual(binary, fixture["binary"])
+                self.assertEqual(sha256_path(binary), digest)
+                Path(command[-1]).write_text(json.dumps(native), encoding="utf-8")
+
+            with (
+                patch.object(package_release, "detect_target", return_value=TARGET_LINUX),
+                patch.object(package_release.platform, "system", return_value="Linux"),
+                patch.object(subprocess, "run", side_effect=run),
+            ):
+                for key, value in [
+                    ("binary_sha256", "0" * 64),
+                    ("previous_sha256", digest),
+                    ("previous_version", ""),
+                    ("cleanup", {}),
+                    ("cleanup", dict(native["cleanup"], residual_work=True)),
+                    ("platform", "macos"),
+                    ("native", 1),
+                    ("version", "other"),
+                    ("checks", {}),
+                    ("checks", dict(checks, cancel=1)),
+                ]:
+                    with patch.dict(native, {key: value}), self.assertRaises(package_release.PackagingError):
+                        package_release.verify_package(args)
+                    self.assertFalse(receipt.exists())
+                package_release.verify_package(args)
+                result = json.loads(receipt.read_text(encoding="utf-8"))
+                self.assertEqual(result["checks"], checks)
+                self.assertEqual(result["cleanup"], native["cleanup"])
+                self.assertEqual(result["previous_version"], native["previous_version"])
+                self.assertEqual(result["ref"], REF)
+                self.assertEqual(result["tree"], TREE)
+                self.assertEqual(result["previous_sha256"], sha256_path(previous))
+                with self.assertRaises(package_release.PackagingError):
+                    package_release.verify_package(args)
 
     def test_build_windows_zip_and_macos_tar(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:

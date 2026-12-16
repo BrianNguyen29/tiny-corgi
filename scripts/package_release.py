@@ -749,7 +749,66 @@ def validate_package(
     return metadata
 
 
+def verify_native(top: Path, metadata: dict[str, object], previous: Path, receipt: Path) -> None:
+    if receipt.exists():
+        raise PackagingError("native receipt already exists")
+    previous = previous.resolve(strict=True)
+    previous_sha = sha256_file(previous)
+    if previous_sha == metadata["binary_sha256"]:
+        raise PackagingError("upgrade requires two distinct binaries")
+    if metadata["target"] != detect_target():
+        raise PackagingError("native verification requires the host target")
+    binary = top / _expect_string(metadata, "binary_file")
+    with tempfile.TemporaryDirectory(prefix="tinycorgi-check-") as work:
+        report = Path(work) / "native.json"
+        try:
+            subprocess.run(
+                [sys.executable, "-B", str(Path(__file__).with_name("native_check.py")),
+                 "--binary", str(binary), "--previous", str(previous), "--receipt", str(report)],
+                check=True,
+            )
+            result = json.loads(report.read_text(encoding="utf-8"))
+        except (subprocess.CalledProcessError, ValueError) as error:
+            raise PackagingError(f"native verification failed: {error}") from error
+    system = platform.system().lower()
+    identity = {
+        "platform": "macos" if system == "darwin" else system,
+        "version": metadata["version"],
+        "binary_sha256": metadata["binary_sha256"],
+        "previous_sha256": previous_sha,
+    }
+    if not isinstance(result, dict) or result.get("native") is not True:
+        raise PackagingError("expected a native receipt")
+    if any(result.get(key) != value for key, value in identity.items()):
+        raise PackagingError("native receipt does not match host or binaries")
+    checks = result.get("checks")
+    required = ("cancel", "reclaim_after_client_loss", "lock_release", "upgrade_compat")
+    if not isinstance(checks, dict) or any(checks.get(key) is not True for key in required):
+        raise PackagingError("native receipt lacks a successful lifecycle check")
+    cleanup = result.get("cleanup")
+    if (not isinstance(cleanup, dict) or cleanup.get("daemons_stopped") is not True
+            or cleanup.get("temp_removed") is not True or cleanup.get("residual_work") is not False):
+        raise PackagingError("native cleanup is incomplete")
+    previous_version = _expect_string(result, "previous_version")
+    if not VERSION_RE.fullmatch(previous_version):
+        raise PackagingError("invalid baseline version")
+    record = {
+        **metadata,
+        **identity,
+        "schema": "tinycorgi.native-verification",
+        "native": True,
+        "previous_version": previous_version,
+        "cleanup": cleanup,
+        "checks": {key: checks[key] for key in required},
+    }
+    with receipt.open("x", encoding="utf-8") as stream:
+        json.dump(record, stream, indent=2)
+        stream.write("\n")
+
+
 def verify_package(args: argparse.Namespace) -> dict[str, object]:
+    if (args.previous is None) != (args.receipt is None):
+        raise PackagingError("--previous and --receipt must be supplied together")
     root = Path(args.root).resolve()
     if not root.is_dir():
         raise PackagingError(f"repository root not found: {args.root}")
@@ -814,6 +873,8 @@ def verify_package(args: argparse.Namespace) -> dict[str, object]:
             _expect_string(metadata, "binary_file"),
             _expect_string(metadata, "version"),
         )
+        if args.previous is not None:
+            verify_native(top, metadata, Path(args.previous), Path(args.receipt))
         return metadata
 
 
@@ -852,6 +913,8 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--archive", help="archive path (default: derive from target)")
     verify.add_argument("--checksum", help="external checksum path (default: <archive>.sha256)")
     verify.add_argument("--target", help="expected Rust target triple")
+    verify.add_argument("--previous", help="previous native binary for upgrade and rollback checks")
+    verify.add_argument("--receipt", help="new JSON file for native check results and package identity")
     verify.add_argument(
         "--format",
         choices=("auto", "tar.gz", "zip"),

@@ -38,7 +38,8 @@ pub struct RunArgs {
     /// Exclusive lock key(s) required while executing (`host:...`, `repo:...`, `worktree:...`).
     #[arg(long = "lock")]
     pub locks: Vec<String>,
-    /// Disable automatic `tinycorgi daemon` startup if socket is absent.
+    /// Skip daemon startup. If unreachable, the default policy runs the command unmanaged.
+    /// Set `on_daemon_unavailable = "fail"` in `[policy]` to require a lease on outage.
     #[arg(long)]
     pub no_autostart: bool,
     /// Override daemon IPC socket path.
@@ -47,7 +48,8 @@ pub struct RunArgs {
     /// Override host policy config path.
     #[arg(long)]
     pub config: Option<PathBuf>,
-    /// Cap suggested workers (`1..=default_max_workers`); never overrides explicit runner flags (`INV-05`).
+    /// Limit suggested workers for this command, e.g. `tinycorgi run --max-workers 1 -- cargo test`.
+    /// Explicit runner flags such as `-j 4` take precedence.
     #[arg(long)]
     pub max_workers: Option<u32>,
     /// Target command and arguments (e.g. `tinycorgi run -- cargo test --workspace`).
