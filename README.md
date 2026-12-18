@@ -76,7 +76,7 @@ The MCP server must be able to reach the TinyCorgi daemon socket. To read a subm
 
 The [packaging workflow](.github/workflows/release.yml) builds test archives for Linux x86_64, Windows x86_64, and macOS arm64 after changes to the crates, workspace manifests, or packaging checks on `main`. You can also run it manually with the full current `main` commit SHA.
 
-Each runner verifies the archive and temporary installation, exercises lease cleanup, and checks upgrades and rollback against 0.3.0-beta using isolated history. GitHub Actions retains the packages and separate verification receipts for seven days. See the [changelog](CHANGELOG.md) for unreleased changes.
+Each runner verifies the archive and temporary installation, exercises all five preset modes, runs `doctor --smoke`, checks lease cleanup, and checks upgrades and rollback against 0.3.0-beta using isolated history. GitHub Actions retains the packages and separate verification receipts for seven days. See the [changelog](CHANGELOG.md) for unreleased changes.
 
 To check a package locally, use the source checkout for the same commit. Download the `tinycorgi-package-<target>` artifact for your host and unpack the outer GitHub artifact into `dist/`. Leave the inner archive and its `.sha256` file together. From the repository root, run the following with Python 3.12.
 

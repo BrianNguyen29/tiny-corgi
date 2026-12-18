@@ -14,6 +14,7 @@ All notable changes to TinyCorgi are documented in this file.
 - `CONTRIBUTING.md` with local check commands, CI expectations, and documentation guidance.
 - Automated package checks on Linux x86_64, Windows x86_64, and macOS arm64 covering installation, lease cleanup, upgrade, rollback, and history recovery.
 - `preset --json` includes `current_commands` for examples that fit available memory.
+- Packaged native verification runs `doctor --smoke` and validates all five `preset` modes before a release receipt is accepted.
 
 ### Changed
 
