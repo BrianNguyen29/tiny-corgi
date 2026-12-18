@@ -827,7 +827,13 @@ def verify_native(top: Path, metadata: dict[str, object], previous: Path, receip
     if any(result.get(key) != value for key, value in identity.items()):
         raise PackagingError("native receipt does not match host or binaries")
     checks = result.get("checks")
-    required = ("cancel", "reclaim_after_client_loss", "lock_release", "upgrade_compat")
+    required = (
+        "cancel",
+        "reclaim_after_client_loss",
+        "lock_release",
+        "working_directory",
+        "upgrade_compat",
+    )
     if not isinstance(checks, dict) or any(checks.get(key) is not True for key in required):
         raise PackagingError("native receipt lacks a successful lifecycle check")
     cleanup = result.get("cleanup")

@@ -371,7 +371,7 @@ class PackageReleaseTest(unittest.TestCase):
             ))
             self.assertFalse(receipt.exists())
 
-    def test_native_receipt_is_bound_to_archive_and_all_four_checks(self) -> None:
+    def test_native_receipt_is_bound_to_archive_and_all_five_checks(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
             fixture = build_fixture(Path(scratch))
             previous = Path(scratch) / "old"
@@ -383,8 +383,13 @@ class PackageReleaseTest(unittest.TestCase):
                 "--output-dir", str(fixture["out"]), "--previous", str(previous),
                 "--receipt", str(receipt),
             ])
-            checks = dict(cancel=True, reclaim_after_client_loss=True,
-                          lock_release=True, upgrade_compat=True)
+            checks = dict(
+                cancel=True,
+                reclaim_after_client_loss=True,
+                lock_release=True,
+                working_directory=True,
+                upgrade_compat=True,
+            )
             digest = sha256_path(fixture["binary"])
             native = {
                 "binary_sha256": digest,
