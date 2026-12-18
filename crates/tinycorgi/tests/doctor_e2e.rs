@@ -1,8 +1,8 @@
 //! E2E tests for `S1.4`/Phase `A1`: `tinycorgi doctor [--json] [--config PATH] [--socket PATH]`.
 //!
-//! The report must be produced without starting the daemon, writing configuration, or executing any
-//! binary discovered on `PATH`; these tests therefore run against hermetic sandboxes and assert the
-//! observable side effects (no endpoint, no config directory) alongside the JSON schema.
+//! The default report must be produced without starting the daemon, writing configuration, or
+//! executing any binary discovered on `PATH`. The explicit smoke test below uses isolated temporary
+//! state and asserts the daemon/lease cleanup lifecycle separately.
 
 use std::fs;
 use std::path::Path;
@@ -63,6 +63,79 @@ fn preset_cli_reads_host_policy_and_prints_runner_examples_without_writes() {
             .expect("inspect sandbox")
             .count(),
         1
+    );
+}
+
+#[test]
+fn preset_modes_return_versioned_profiles() {
+    let sandbox = TempDir::new().expect("preset modes sandbox");
+    let config = sandbox.path().join("config.toml");
+    fs::write(
+        &config,
+        "[host]\nmemory_reserve_mb = 128\ndefault_max_workers = 1\n",
+    )
+    .expect("preset config");
+    for mode in ["safe", "balanced", "interactive", "performance", "ci"] {
+        let output = Command::new(tinycorgi_bin())
+            .args(["preset", "--mode", mode, "--config"])
+            .arg(&config)
+            .arg("--json")
+            .current_dir(sandbox.path())
+            .output()
+            .expect("run preset mode");
+        assert!(
+            output.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: Value = serde_json::from_slice(&output.stdout).expect("preset JSON");
+        assert_eq!(report["schema"], "tinycorgi.preset");
+        assert_eq!(report["mode"], mode);
+        assert_eq!(report["schema_version"], 1);
+        assert_eq!(report["profiles"].as_array().map(Vec::len), Some(3));
+    }
+}
+
+#[test]
+fn doctor_smoke_runs_isolated_lease_and_cleanup() {
+    let sandbox = TempDir::new().expect("smoke sandbox");
+    let output = doctor_command(sandbox.path())
+        .args(["--smoke", "--json"])
+        .env_remove("TINYCORGI_DB")
+        .env("TINYCORGI_LEASE", "tc_inherited")
+        .env(
+            "TINYCORGI_BENCH_JOB_TRACE",
+            sandbox.path().join("outer.json"),
+        )
+        .env("TMPDIR", sandbox.path())
+        .env("TMP", sandbox.path())
+        .env("TEMP", sandbox.path())
+        .output()
+        .expect("spawn doctor smoke");
+    assert!(
+        output.status.success(),
+        "doctor smoke failed: {} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).expect("smoke JSON");
+    assert_eq!(report["schema"], "tinycorgi.doctor.smoke");
+    assert_eq!(report["version"], 1);
+    assert_eq!(report["status"], "passed");
+    assert_eq!(report["daemon_ready"], true);
+    assert_eq!(report["lease_verified"], true);
+    assert_eq!(
+        report["degraded"],
+        report["capability_level"] != "L3 Contain"
+    );
+    assert_eq!(report["workload_exit"], 0);
+    assert_eq!(report["cleanup_verified"], true);
+    assert_eq!(
+        fs::read_dir(sandbox.path())
+            .expect("inspect smoke sandbox")
+            .count(),
+        0,
+        "smoke state must be temporary and removed with the sandbox"
     );
 }
 
@@ -548,4 +621,65 @@ fn doctor_warns_on_wsl2_mnt_c_path() {
         assert!(report["workspace"]["windows_mount"].is_null());
         assert_eq!(find_check(&report, "workspace_filesystem")["status"], "ok");
     }
+}
+
+#[test]
+fn smoke_setup_error_returns_structured_failure() {
+    let sandbox = TempDir::new().expect("sandbox");
+    let invalid = sandbox.path().join("file");
+    fs::write(&invalid, b"occupied").expect("fixture");
+    let output = doctor_command(sandbox.path())
+        .args(["--smoke", "--json"])
+        .env("TMPDIR", &invalid)
+        .env("TMP", &invalid)
+        .env("TEMP", &invalid)
+        .output()
+        .expect("smoke");
+    assert_eq!(output.status.code(), Some(3));
+    let report: Value = serde_json::from_slice(&output.stdout).expect("failure JSON");
+    assert_eq!(report["status"], "failed");
+    assert_eq!(report["daemon_ready"], false);
+    assert_eq!(report["lease_verified"], false);
+    assert!(report["workload_exit"].is_null());
+    assert_eq!(report["cleanup_verified"], false);
+}
+
+#[test]
+fn fail_open_zero_exit_has_no_managed_trace() {
+    let sandbox = TempDir::new().expect("sandbox");
+    let trace = sandbox.path().join("trace.json");
+    let config = sandbox.path().join("config.toml");
+    fs::write(&config, "[policy]\non_daemon_unavailable = 'run'\n").expect("config");
+    let output = Command::new(tinycorgi_bin())
+        .args(["run", "--no-autostart", "--config"])
+        .arg(config)
+        .arg("--socket")
+        .arg(sandbox.path().join("missing.sock"))
+        .args(["--", tinycorgi_bin(), "--version"])
+        .env_remove("TINYCORGI_LEASE")
+        .env("TINYCORGI_BENCH_JOB_TRACE", &trace)
+        .output()
+        .expect("fail-open client");
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("fail-open"));
+    assert!(!trace.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn smoke_reports_lower_capability_without_user_bus() {
+    let sandbox = TempDir::new().expect("sandbox");
+    let output = doctor_command(sandbox.path())
+        .args(["--smoke", "--json"])
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={}/missing", sandbox.path().display()),
+        )
+        .output()
+        .expect("smoke without systemd");
+    let report: Value = serde_json::from_slice(&output.stdout).expect("smoke JSON");
+    assert!(output.status.success(), "{report}");
+    assert_eq!(report["degraded"], true);
+    assert_eq!(report["lease_verified"], true);
+    assert_eq!(report["cleanup_verified"], true);
 }

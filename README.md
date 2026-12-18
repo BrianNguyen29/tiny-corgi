@@ -84,7 +84,7 @@ To check a package locally, use the source checkout for the same commit. Downloa
 python3 -B scripts/package_release.py verify --output-dir dist
 ```
 
-On Windows, use `python` and a checkout with the original line endings. The verifier checks the checksum, metadata, lockfile and licenses, runs `--version` in a temporary installation, then removes it.
+On Windows, use `python` and a checkout with the original line endings. The verifier checks the checksum, metadata, lockfile and licenses, runs `--version` in a temporary installation, and removes it. Release verification also runs `doctor --smoke` on the installed binary.
 
 ## Contributing
 

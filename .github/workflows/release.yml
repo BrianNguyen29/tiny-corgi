@@ -159,7 +159,8 @@ jobs:
             --target "$EXPECTED_TARGET" \
             --output-dir dist \
             --previous "previous/$BINARY_PATH" \
-            --receipt native.json
+            --receipt native.json \
+            --smoke
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: tinycorgi-native-${{ matrix.target }}

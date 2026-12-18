@@ -578,7 +578,9 @@ def _expect_digest(mapping: dict[str, object], key: str) -> str:
     return value
 
 
-def check_temporary_install(top: Path, binary_file: str, version: str) -> None:
+def check_temporary_install(
+    top: Path, binary_file: str, version: str, *, smoke: bool = False
+) -> None:
     source = top / binary_file
     with tempfile.TemporaryDirectory(prefix="tinycorgi-install-") as scratch:
         base = Path(scratch)
@@ -622,6 +624,49 @@ def check_temporary_install(top: Path, binary_file: str, version: str) -> None:
             raise PackagingError(
                 f"installed binary --version reported {observed!r}, expected {expected!r}"
             )
+        if smoke:
+            smoke_environment = os.environ.copy()
+            for name in (
+                "TINYCORGI_LEASE",
+                "TINYCORGI_SOCKET",
+                "TINYCORGI_DB",
+                "TINYCORGI_BENCH_JOB_TRACE",
+                "TINYCORGI_SLICE",
+            ):
+                smoke_environment.pop(name, None)
+            try:
+                smoke_result = subprocess.run(
+                    [str(installed), "doctor", "--smoke", "--json"],
+                    cwd=work,
+                    env=smoke_environment,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=45,
+                )
+            except (OSError, subprocess.TimeoutExpired) as error:
+                raise PackagingError(
+                    f"installed binary doctor --smoke could not run: {error}"
+                ) from error
+            try:
+                smoke_report = json.loads(smoke_result.stdout)
+            except (TypeError, ValueError) as error:
+                raise PackagingError(
+                    f"doctor --smoke did not return JSON: {error}"
+                ) from error
+            if (
+                smoke_result.returncode != 0
+                or not isinstance(smoke_report, dict)
+                or smoke_report.get("schema") != "tinycorgi.doctor.smoke"
+                or smoke_report.get("status") != "passed"
+                or smoke_report.get("lease_verified") is not True
+                or smoke_report.get("cleanup_verified") is not True
+            ):
+                detail = smoke_result.stderr.strip().replace("\n", " ")[:300]
+                raise PackagingError(
+                    f"installed binary doctor --smoke failed: "
+                    f"{smoke_report!r} {detail}"
+                )
         try:
             installed.unlink()
         except OSError as error:
@@ -872,6 +917,7 @@ def verify_package(args: argparse.Namespace) -> dict[str, object]:
             top,
             _expect_string(metadata, "binary_file"),
             _expect_string(metadata, "version"),
+            smoke=args.smoke,
         )
         if args.previous is not None:
             verify_native(top, metadata, Path(args.previous), Path(args.receipt))
@@ -915,6 +961,11 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--target", help="expected Rust target triple")
     verify.add_argument("--previous", help="previous native binary for upgrade and rollback checks")
     verify.add_argument("--receipt", help="new JSON file for native check results and package identity")
+    verify.add_argument(
+        "--smoke",
+        action="store_true",
+        help="run doctor --smoke on the extracted installed binary",
+    )
     verify.add_argument(
         "--format",
         choices=("auto", "tar.gz", "zip"),

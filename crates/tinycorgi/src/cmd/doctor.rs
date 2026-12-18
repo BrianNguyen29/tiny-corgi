@@ -1,9 +1,10 @@
 //! `tinycorgi doctor`: read-only platform diagnostics for `S1.4` (Phase `A1.1`–`A1.3`).
 //!
-//! The command only inspects the host: it never writes configuration, never touches the history
-//! store, never starts the daemon, and never executes a binary it discovers on `PATH`. The single
-//! network-ish action is one time-bounded, peer-verified `QueryStatus` probe against the local IPC
-//! endpoint (`A1.3`), which is enough to classify the daemon as reachable, missing, or unavailable.
+//! The default command only inspects the host: it never writes configuration, never touches the
+//! history store, never starts the daemon, and never executes a binary it discovers on `PATH`. The
+//! optional `--smoke` mode uses isolated temporary state to verify daemon, lease, workload, and
+//! cleanup lifecycle. The default network-ish action is one time-bounded, peer-verified
+//! `QueryStatus` probe against the local IPC endpoint (`A1.3`).
 //!
 //! Host measurements come from the same [`tinycorgi_core::platform::PlatformBackend`] probe the
 //! daemon uses, so `tinycorgi preset` (`A2`) can reuse [`sample_resources`] instead of duplicating
@@ -11,6 +12,7 @@
 
 mod host_probe;
 mod report;
+mod smoke;
 
 use report::{
     benchmark_to_json, readiness_to_json, render_benchmark_text, render_readiness_text,
@@ -48,6 +50,7 @@ wsl.exe --shutdown";
 
 /// Arguments for the read-only environment diagnostic.
 #[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct DoctorArgs {
     /// Emit the versioned machine-readable report instead of the human-readable one.
     #[arg(long)]
@@ -64,6 +67,9 @@ pub struct DoctorArgs {
     /// Emit a P5e benchmark eligibility and preflight report (text, or JSON with `--json`).
     #[arg(long, conflicts_with = "readiness")]
     benchmark: bool,
+    /// Verify a temporary daemon, managed workload and cleanup.
+    #[arg(long, conflicts_with_all = ["readiness", "benchmark", "socket", "config"])]
+    smoke: bool,
 }
 
 /// Runs the diagnostic and prints it, returning a process exit code.
@@ -71,6 +77,15 @@ pub struct DoctorArgs {
 /// A degraded host is still a successful diagnostic run: the exit code only reflects whether the
 /// report itself could be produced (for example an unreadable `--config` file).
 pub async fn execute(args: DoctorArgs) -> anyhow::Result<i32> {
+    if args.smoke {
+        let smoke = smoke::run().await;
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&smoke.to_json())?);
+        } else {
+            print!("{}", smoke.to_text());
+        }
+        return Ok(if smoke.passed() { 0 } else { 3 });
+    }
     if args.readiness {
         let report = build_report(&args).await?;
         let readiness = ReadinessReport::from_report(&report);
