@@ -694,6 +694,33 @@ def run_short_job(
     return lines[0]
 
 
+def verify_preset_profiles(
+    binary: Path, config: Path, env: dict[str, str], work: Path
+) -> None:
+    for mode in ("safe", "balanced", "interactive", "performance", "ci"):
+        result = run_cli(
+            binary,
+            ["preset", "--mode", mode, "--json", "--config", str(config)],
+            env=env,
+            cwd=work,
+            label=f"preset {mode}",
+        )
+        try:
+            report = json.loads(result.stdout)
+        except ValueError as error:
+            raise CheckError(f"preset {mode} returned invalid JSON: {error}") from error
+        profiles = report.get("profiles") if isinstance(report, dict) else None
+        if (
+            not isinstance(report, dict)
+            or report.get("schema") != "tinycorgi.preset"
+            or report.get("schema_version") != 1
+            or report.get("mode") != mode
+            or not isinstance(profiles, list)
+            or len(profiles) != 3
+        ):
+            raise CheckError(f"preset {mode} returned an invalid profile report")
+
+
 def start_long_job(
     registry: ProcessRegistry,
     binary: Path,
@@ -894,6 +921,7 @@ def run_checks(
             current_version = _install_and_version(
                 installed, binary, binary_sha, "current binary", base_env, work
             )
+            verify_preset_profiles(installed, config, base_env, work)
             upgrade_lease = ""
             with Daemon(
                 registry, installed, temp_root, "upgrade", config, socket, db, work, base_env
@@ -1167,6 +1195,7 @@ def run_checks(
                         "cancel": True,
                         "reclaim_after_client_loss": True,
                         "lock_release": True,
+                        "preset_profiles": True,
                         "working_directory": True,
                         "upgrade_compat": True,
                     },

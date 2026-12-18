@@ -387,6 +387,7 @@ class PackageReleaseTest(unittest.TestCase):
                 cancel=True,
                 reclaim_after_client_loss=True,
                 lock_release=True,
+                preset_profiles=True,
                 working_directory=True,
                 upgrade_compat=True,
             )

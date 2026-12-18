@@ -831,6 +831,7 @@ def verify_native(top: Path, metadata: dict[str, object], previous: Path, receip
         "cancel",
         "reclaim_after_client_loss",
         "lock_release",
+        "preset_profiles",
         "working_directory",
         "upgrade_compat",
     )

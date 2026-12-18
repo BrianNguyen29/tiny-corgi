@@ -327,6 +327,23 @@ FAKE_BINARY = textwrap.dedent(
         print(json.dumps({"schema_version": 1, "job_id": lease_id, "classification": row[0]}))
         return 0
 
+    def command_preset(args):
+        mode = flag_value(args, "--mode") or "balanced"
+        if mode not in {"safe", "balanced", "interactive", "performance", "ci"}:
+            print("invalid preset mode", file=sys.stderr)
+            return 2
+        print(json.dumps({
+            "schema": "tinycorgi.preset",
+            "schema_version": 1,
+            "mode": mode,
+            "profiles": [
+                {"profile": "compile"},
+                {"profile": "test"},
+                {"profile": "integration"},
+            ],
+        }))
+        return 0
+
     def command_cancel(args):
         lease_id = args[0]
         flags = args[1:]
@@ -366,6 +383,8 @@ FAKE_BINARY = textwrap.dedent(
             return command_status(rest)
         if command == "explain":
             return command_explain(rest)
+        if command == "preset":
+            return command_preset(rest)
         if command == "cancel":
             return command_cancel(rest)
         print(f"unsupported command: {command}", file=sys.stderr)
@@ -639,6 +658,7 @@ class NativeCheckTest(unittest.TestCase):
                 "cancel": True,
                 "reclaim_after_client_loss": True,
                 "lock_release": True,
+                "preset_profiles": True,
                 "working_directory": True,
                 "upgrade_compat": True,
             },
