@@ -666,7 +666,7 @@ def run_short_job(
             "--",
             sys.executable,
             "-c",
-            'import os; print(os.environ["TINYCORGI_LEASE"])',
+            'import os; print(os.environ["TINYCORGI_LEASE"]); print(os.getcwd())',
         ]
     )
     result = run_cli(
@@ -680,6 +680,17 @@ def run_short_job(
     lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
     if not lines or not LEASE_RE.fullmatch(lines[0]):
         raise CheckError(f"short managed job returned an invalid lease: {result.stdout[:160]!r}")
+    if len(lines) < 2:
+        raise CheckError("short managed job did not report its working directory")
+    try:
+        reported_cwd = Path(lines[1]).resolve(strict=True)
+        expected_cwd = work.resolve(strict=True)
+    except OSError as error:
+        raise CheckError(f"cannot resolve short-job working directory: {error}") from error
+    if reported_cwd != expected_cwd:
+        raise CheckError(
+            f"short managed job changed working directory: {reported_cwd} != {expected_cwd}"
+        )
     return lines[0]
 
 
@@ -1156,6 +1167,7 @@ def run_checks(
                         "cancel": True,
                         "reclaim_after_client_loss": True,
                         "lock_release": True,
+                        "working_directory": True,
                         "upgrade_compat": True,
                     },
                 }
