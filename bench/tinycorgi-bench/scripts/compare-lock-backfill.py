@@ -37,7 +37,7 @@ def run_arm(args, path, enabled):
         "    }\n"
         "}\n"
     )
-    config = '[policy]\non_daemon_unavailable="fail"\n'
+    config = '[host]\nunknown_job_mb=128\n[policy]\non_daemon_unavailable="fail"\n'
     if enabled:
         config += '[policy.interactive_probe]\nrunner="generic"\ngeneric_program="/bin/true"\nmax_reservation_mb=256\n'
     (path / "host.toml").write_text(config)
@@ -103,7 +103,14 @@ def run_arm(args, path, enabled):
         job["exit_code"] or not job["reclaim_confirmed"] for job in jobs.values()
     ):
         raise ValueError("incomplete actual outcome or reclaim evidence")
-    observations = decision_observations(args.bench, records, jobs)
+    config = records[0]["config"]
+    policy = config["policy"]
+    probe = {"runner": "generic", "generic_program": "/bin/true", "max_reservation_mb": 256}
+    if (config["host"]["unknown_job_mb"] != 128
+            or any(policy.get(key) is not None for key in ("cold_cargo_pair_max_mb", "known_test_pair_max_mb"))
+            or policy.get("interactive_probe") != (probe if enabled else None)):
+        raise ValueError("trace header does not isolate the requested policy")
+    observations = decision_observations(args.bench, records, jobs, enabled)
     eligible = [row for row in observations if row["held_and_waiting"]]
     if not any(row["age_s"] >= 15 for row in eligible):
         raise ValueError("missing contention evidence beyond the 15-second window")
@@ -115,7 +122,8 @@ def run_arm(args, path, enabled):
                 candidate_observations=counts["shadow"]["candidate_observations"],
                 completed=counts["actual_outcomes"]["completed"],
                 decision_observations=observations,
-                positive_probe_observed=any(row["age_s"] < 15 and row["outcome"] == "Grant" for row in eligible),
+                probe_window_passed=window_passes(observations, enabled),
+                reclaim_confirmed=all(job["reclaim_confirmed"] for job in jobs.values()),
                 probe_wait_reasons=counts["shadow"]["wait_reasons"])
 
 
@@ -123,7 +131,16 @@ def seconds(timestamp):
     return timestamp["secs"] + timestamp["nanos"] / 1e9
 
 
-def decision_observations(bench, records, jobs):
+def window_passes(observations, enabled):
+    window = [row for row in observations if row["held_and_waiting"] and 0 <= row["age_s"] < 15]
+    return bool(window) and all(
+        row["outcome"] == "Grant" if enabled else
+        row["outcome"] == "Wait" and row["reason"] == "cold-start warm-up probe slot busy"
+        for row in window
+    )
+
+
+def decision_observations(bench, records, jobs, enabled):
     """Difference cumulative shadow scores for validated prefixes with exactly one candidate."""
     prefix = [json.dumps(records[0])]
     observations = []
@@ -166,7 +183,13 @@ def decision_observations(bench, records, jobs):
             held = (lease.get("lifecycle") == "Running" and holder == a and blocked
                     and fp.get("runner") == "cargo" and fp.get("subcommand") == "test"
                     and queue[0]["locks"] == ["host:contention"] and not queue[1]["locks"]
-                    and queue[1]["priority"] == "interactive")
+                    and queue[1]["priority"] == "interactive"
+                    and len(state["running"]) == 1 and lease["is_cold_start"]
+                    and queue[1]["fingerprint"]["runner"] == "generic"
+                    and queue[1]["memory_model"]["is_generic_cold_start"]
+                    and queue[1]["memory_model"]["is_cold_start"])
+            if held and queue[1]["generic_probe_match"] is not enabled:
+                raise ValueError("candidate program match does not agree with the arm")
             observations.append(dict(step=step["step"], a_lifecycle=lease.get("lifecycle"),
                                      b_waiting_on_lock=blocked, held_and_waiting=held,
                                      age_s=seconds(step["now"]) - seconds(lease["granted_at"])
@@ -192,20 +215,25 @@ def main():
             name = "on" if enabled else "off"
             pair[name] = run_arm(args, args.out / str(n+1) / name, enabled)
         pairs.append(pair)
-        if not pair["on"]["positive_probe_observed"] or pair["off"]["positive_probe_observed"]:
+        if not all(arm["probe_window_passed"] for arm in pair.values()):
             break
+    distinguished = all(arm["probe_window_passed"] for pair in pairs for arm in pair.values())
+    complete = len(pairs) >= 4 and distinguished
     ratios = {key: statistics.median(
         getter(p["on"]) / getter(p["off"]) for p in pairs)
         for key, getter in [("makespan", lambda a: a["makespan_ms"]),
                             ("C_queue", lambda a: a["queue_wait_ms"]["C"]),
-                            ("B_queue", lambda a: a["queue_wait_ms"]["B"])]}
+                            ("B_queue", lambda a: a["queue_wait_ms"]["B"])]} if complete else None
     result = dict(execution="shadow", measured_benefit=False,
                   execution_thresholds={"C_queue": 0.90, "makespan": 1.05, "B_queue": 1.05},
                   pairs=pairs, median_paired_ratios=ratios,
-                  probe_comparison_passed=len(pairs) >= 4 and all(
-                      pair["on"]["positive_probe_observed"] and not pair["off"]["positive_probe_observed"]
-                      for pair in pairs), backfill_canary="no-go")
+                  pilot_passed=all(arm["probe_window_passed"] for arm in pairs[0].values()),
+                  probe_comparison_passed=complete, backfill_canary="no-go")
     (args.out / "comparison.json").write_text(json.dumps(result, indent=2)+"\n")
+
+
+    if not distinguished:
+        raise SystemExit("probe arms failed to distinguish in the active window; see comparison.json")
 
 
 if __name__ == "__main__":
