@@ -492,6 +492,11 @@ def run_arm(args, path, enabled):
     ):
         raise ValueError(f"missing completed outcomes: {outcomes}")
     jobs = {role: load_json(path / f"{role}.json") for role in clients}
+    if any(
+        job.get("exit_code") != 0 or job.get("reclaim_confirmed") is not True
+        for job in jobs.values()
+    ):
+        raise ValueError(f"actual outcome or reclaim evidence is incomplete: {jobs}")
     role_by_lease = {job["lease_id"]: role for role, job in jobs.items()}
     header_line, steps = load_trace(trace)
     lease_to_request, request_to_lease = build_lease_maps(steps)
@@ -552,6 +557,16 @@ def run_arm(args, path, enabled):
         "candidate_observations": counts["shadow"]["candidate_observations"],
         "shadow_wait_reasons": counts["shadow"]["wait_reasons"],
         "completed": outcomes["completed"],
+        "actual_outcomes": {
+            role: {
+                "exit_code": job.get("exit_code"),
+                "reclaim_confirmed": job.get("reclaim_confirmed"),
+            }
+            for role, job in jobs.items()
+        },
+        "cleanup_confirmed": all(
+            job.get("reclaim_confirmed") is True for job in jobs.values()
+        ),
         "decision_time": decision,
     }
 
@@ -584,6 +599,7 @@ def main():
         for key, getter in [
             ("makespan", lambda a: a["makespan_ms"]),
             ("C_queue", lambda a: a["queue_wait_ms"]["C"]),
+            ("B_queue", lambda a: a["queue_wait_ms"]["B"]),
         ]
     }
     paired_shadow_distinction = all(
