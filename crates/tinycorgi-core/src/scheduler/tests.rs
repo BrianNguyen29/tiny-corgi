@@ -810,3 +810,218 @@ fn cold_cargo_pair_respects_limits_and_explicit_flags() {
     blocked(&state, request(3));
     assert!(HostConfig::from_toml_str("[policy]\ncold_cargo_pair_max_mb=0").is_err());
 }
+
+mod shadow_backfill {
+    use super::*;
+
+    fn lock(name: &str) -> LockKey {
+        LockKey::try_new(name).expect("valid lock key")
+    }
+
+    fn session(name: &str) -> SessionId {
+        SessionId::try_new(name).expect("valid session")
+    }
+
+    /// Builds a state where lease `1` from session `holder-session` already holds `lock_name`.
+    fn granted_lock_state(lock_name: &str) -> (HostConfig, SchedulerState) {
+        let cfg = HostConfig::default();
+        let mut state = SchedulerState::new(base_pressure(14_000));
+        let mut holder = make_req(1, "holder-session", "cargo", Priority::Normal, 0);
+        holder.explicit_workers = Some(1);
+        holder.locks = vec![lock(lock_name)];
+        state.enqueue(holder);
+        let decisions = decide(&mut state, &cfg, Duration::ZERO);
+        assert!(matches!(
+            decisions.as_slice().first(),
+            Some(ScheduleDecision::Grant { request_id: 1, .. })
+        ));
+        assert!(state.held_locks.contains_key(&lock(lock_name)));
+        (cfg, state)
+    }
+
+    #[test]
+    fn reports_non_head_candidates_that_would_fit_behind_blocked_heads() {
+        let (cfg, mut state) = granted_lock_state("host:port:5432");
+        let now = Duration::from_secs(1);
+
+        // Session "sess-lock": head is blocked by the exclusive lock, follower fits on its own.
+        let mut locked_head = make_req(10, "sess-lock", "cargo", Priority::Normal, 0);
+        locked_head.locks = vec![lock("host:port:5432")];
+        state.enqueue(locked_head);
+        let mut follower = make_req(11, "sess-lock", "pytest", Priority::Normal, 0);
+        follower.explicit_workers = Some(2);
+        let follower_model = follower.memory_model;
+        state.enqueue(follower);
+
+        // Session "sess-ram": head asks for more RAM than headroom, follower fits.
+        let mut oversized_head = make_req(20, "sess-ram", "cargo", Priority::Normal, 0);
+        oversized_head.memory_model = MemoryModel {
+            base_mb: 20_000.0,
+            per_worker_mb: 0.0,
+            is_cold_start: false,
+            is_generic_cold_start: false,
+            sample_count: 5,
+        };
+        state.enqueue(oversized_head);
+        let mut small_follower = make_req(21, "sess-ram", "pytest", Priority::Normal, 0);
+        small_follower.explicit_workers = Some(1);
+        let small_model = small_follower.memory_model;
+        state.enqueue(small_follower);
+
+        let candidates = shadow_backfill_candidates(&state, &cfg, now);
+        assert_eq!(candidates.len(), 2, "candidates: {candidates:?}");
+
+        // BTreeMap session order: "sess-lock" precedes "sess-ram"; queue_position skips heads.
+        assert_eq!(candidates[0].session_id, session("sess-lock"));
+        assert_eq!(candidates[0].request_id, 11);
+        assert_eq!(candidates[0].queue_position, 1);
+        assert_eq!(candidates[0].fingerprint.runner, "pytest");
+        assert_eq!(
+            candidates[0].outcome,
+            ShadowBackfillOutcome::Grant {
+                workers: 2,
+                reservation_mb: follower_model.estimate_mb(2),
+            }
+        );
+
+        assert_eq!(candidates[1].session_id, session("sess-ram"));
+        assert_eq!(candidates[1].request_id, 21);
+        assert_eq!(candidates[1].queue_position, 1);
+        assert_eq!(
+            candidates[1].outcome,
+            ShadowBackfillOutcome::Grant {
+                workers: 1,
+                reservation_mb: small_model.estimate_mb(1),
+            }
+        );
+
+        // Default admission is untouched: blocked heads still hold their followers in place.
+        let mut admission = state.clone();
+        let decisions = decide(&mut admission, &cfg, now);
+        assert!(
+            decisions
+                .iter()
+                .all(|decision| !matches!(decision, ScheduleDecision::Grant { .. })),
+            "decide() must not backfill behind a blocked head: {decisions:?}"
+        );
+        assert_eq!(admission.queued_len(), 4);
+    }
+
+    #[test]
+    fn probe_never_mutates_scheduler_state() {
+        let (cfg, mut state) = granted_lock_state("host:port:5432");
+        let mut head = make_req(10, "sess-a", "cargo", Priority::Normal, 0);
+        head.locks = vec![lock("host:port:5432")];
+        state.enqueue(head);
+        let mut follower = make_req(11, "sess-a", "cargo", Priority::Normal, 0);
+        follower.last_wait_reason = Some("queued".to_string());
+        state.enqueue(follower);
+        let mut second = make_req(12, "sess-a", "cargo", Priority::Normal, 0);
+        second.explicit_workers = Some(1);
+        state.enqueue(second);
+
+        let before_json = serde_json::to_string(&state).expect("state serializes");
+        let before_queues = state.session_queues.clone();
+        let before_running = state.running.clone();
+        let before_locks = state.held_locks.clone();
+
+        let candidates = shadow_backfill_candidates(&state, &cfg, Duration::from_secs(1));
+        assert_eq!(candidates.len(), 2, "candidates: {candidates:?}");
+        assert_eq!(candidates[0].request_id, 11);
+        assert_eq!(candidates[0].queue_position, 1);
+        assert_eq!(candidates[1].request_id, 12);
+        assert_eq!(candidates[1].queue_position, 2);
+        assert!(matches!(
+            candidates[1].outcome,
+            ShadowBackfillOutcome::Grant { workers: 1, .. }
+        ));
+
+        // Full serde snapshot covers private monotonic counters (lease seq/epoch) too.
+        assert_eq!(
+            serde_json::to_string(&state).expect("state serializes"),
+            before_json
+        );
+        assert_eq!(state.session_queues, before_queues);
+        assert_eq!(state.running, before_running);
+        assert_eq!(state.held_locks, before_locks);
+    }
+
+    #[test]
+    fn respects_lock_gate_explicit_workers_and_pressure_throttle() {
+        let (cfg, mut state) = granted_lock_state("host:port:5432");
+        let now = Duration::from_secs(1);
+
+        let mut head = make_req(30, "sess-a", "cargo", Priority::Normal, 0);
+        head.locks = vec![lock("host:port:5432")];
+        state.enqueue(head);
+        let mut locked_follower = make_req(31, "sess-a", "cargo", Priority::Normal, 0);
+        locked_follower.locks = vec![lock("host:port:5432")];
+        locked_follower.explicit_workers = Some(1);
+        locked_follower.memory_model.base_mb = 100.0;
+        locked_follower.memory_model.per_worker_mb = 100.0;
+        state.enqueue(locked_follower);
+        let mut free_follower = make_req(32, "sess-a", "cargo", Priority::Normal, 0);
+        free_follower.explicit_workers = Some(3);
+        let free_model = free_follower.memory_model;
+        state.enqueue(free_follower);
+
+        let candidates = shadow_backfill_candidates(&state, &cfg, now);
+        assert_eq!(candidates.len(), 2, "candidates: {candidates:?}");
+
+        // The tiny locked follower would fit on RAM alone, yet the lock gate must still hold it.
+        match &candidates[0].outcome {
+            ShadowBackfillOutcome::Wait { reason } => {
+                assert!(
+                    reason.contains("host:port:5432"),
+                    "lock name missing from reason: {reason}"
+                );
+                assert!(
+                    reason.contains("holder-session"),
+                    "holder session missing from reason: {reason}"
+                );
+            }
+            other @ ShadowBackfillOutcome::Grant { .. } => {
+                panic!("locked non-head candidate must wait, got {other:?}")
+            }
+        }
+
+        // Explicit worker flag (`INV-05`) is honored verbatim instead of being reshaped.
+        assert_eq!(
+            candidates[1].outcome,
+            ShadowBackfillOutcome::Grant {
+                workers: 3,
+                reservation_mb: free_model.estimate_mb(3),
+            }
+        );
+
+        // Throttled pressure gate holds non-head candidates with the same reason as a head.
+        state.gate_state = GateState::Throttled;
+        let throttled = shadow_backfill_candidates(&state, &cfg, now);
+        let free_candidate = throttled
+            .iter()
+            .find(|candidate| candidate.request_id == 32)
+            .expect("candidate 32 is reported");
+        match &free_candidate.outcome {
+            ShadowBackfillOutcome::Wait { reason } => {
+                assert_eq!(reason, "host pressure gate throttled");
+            }
+            other @ ShadowBackfillOutcome::Grant { .. } => {
+                panic!("throttled gate must hold the candidate, got {other:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn reports_only_non_head_queue_entries() {
+        let (cfg, mut state) = granted_lock_state("host:port:5432");
+        let mut head = make_req(40, "sess-a", "cargo", Priority::Normal, 0);
+        head.locks = vec![lock("host:port:5432")];
+        state.enqueue(head);
+
+        // Only a head is queued in "sess-a"; the granted holder already left its queue.
+        assert!(shadow_backfill_candidates(&state, &cfg, Duration::ZERO).is_empty());
+
+        let empty = SchedulerState::new(base_pressure(14_000));
+        assert!(shadow_backfill_candidates(&empty, &cfg, Duration::ZERO).is_empty());
+    }
+}

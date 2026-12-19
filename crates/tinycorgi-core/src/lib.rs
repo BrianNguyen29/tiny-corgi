@@ -12,6 +12,7 @@ pub mod platform;
 pub mod scheduler;
 pub mod scheduler_trace;
 pub mod session;
+pub mod shadow_trace;
 pub mod store;
 
 /// Returns the core crate version string.

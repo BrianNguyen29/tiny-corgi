@@ -37,8 +37,10 @@ use connection::handle_client_connection;
 mod reservation_shadow;
 use persistence::{PersistCompletion, PersistTask, init_store_and_worker};
 mod scheduler_trace;
+mod shadow_trace;
 use reservation_shadow::{ReservationShadow, ShadowGrant};
 use scheduler_trace::SchedulerTrace;
+use shadow_trace::{ShadowTrace, outcome_kind};
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "daemon/actor_failure_tests.rs"]
@@ -69,6 +71,9 @@ pub struct DaemonArgs {
     /// Write scheduler inputs to a new JSONL file. On Windows, use a private directory; the file inherits its ACL.
     #[arg(long)]
     pub scheduler_trace: Option<PathBuf>,
+    /// Write bounded, opt-in live shadow-probe telemetry to a new private JSONL file.
+    #[arg(long)]
+    pub shadow_trace: Option<PathBuf>,
     /// Write Linux reservation shadow observations to a new private JSONL file.
     #[arg(long, requires = "reservation_shadow_profile")]
     pub reservation_shadow: Option<PathBuf>,
@@ -427,6 +432,7 @@ struct ActiveMeta {
     darwin_tree: Option<Arc<tinycorgi_core::platform::DarwinProcessTree>>,
     cancel_reason: Option<String>,
     shadow_grant: Option<ShadowGrant>,
+    request_id: Option<u64>,
 }
 
 impl ActiveMeta {
@@ -435,6 +441,7 @@ impl ActiveMeta {
         now: Duration,
         memory_max_mb: Option<u64>,
         shadow_grant: Option<ShadowGrant>,
+        request_id: Option<u64>,
     ) -> Self {
         Self {
             queue_ms: u64::try_from(now.saturating_sub(meta.enqueued_at).as_millis()).ok(),
@@ -454,6 +461,7 @@ impl ActiveMeta {
             darwin_tree: None,
             cancel_reason: None,
             shadow_grant,
+            request_id,
         }
     }
 
@@ -476,6 +484,7 @@ impl ActiveMeta {
 struct DaemonTelemetry {
     scheduler_trace: Option<SchedulerTrace>,
     reservation_shadow: Option<ReservationShadow>,
+    shadow_trace: Option<ShadowTrace>,
 }
 
 impl DaemonTelemetry {
@@ -496,6 +505,12 @@ impl DaemonTelemetry {
         Ok(Self {
             scheduler_trace: SchedulerTrace::start(args.scheduler_trace.as_deref(), cfg)?,
             reservation_shadow,
+            shadow_trace: ShadowTrace::start(args.shadow_trace.as_deref(), cfg).unwrap_or_else(
+                |error| {
+                    tracing::warn!(%error, "shadow telemetry disabled");
+                    None
+                },
+            ),
         })
     }
 }
@@ -653,10 +668,7 @@ impl DaemonActor {
                     });
             }
         }
-        let decisions = match &mut self.telemetry.scheduler_trace {
-            Some(trace) => trace.decide(&mut self.state, &self.cfg, now),
-            None => decide(&mut self.state, &self.cfg, now),
-        };
+        let decisions = self.decide_with_telemetry(now);
 
         for decision in decisions {
             match decision {
@@ -703,7 +715,13 @@ impl DaemonActor {
                             );
                             self.active.insert(
                                 lease_id,
-                                ActiveMeta::granted(meta, now, memory_max_mb, shadow_grant),
+                                ActiveMeta::granted(
+                                    meta,
+                                    now,
+                                    memory_max_mb,
+                                    shadow_grant,
+                                    Some(request_id),
+                                ),
                             );
                         } else {
                             self.state.release_lease(&lease_id);
@@ -729,6 +747,31 @@ impl DaemonActor {
                     }
                 }
             }
+        }
+    }
+
+    fn decide_with_telemetry(&mut self, now: Duration) -> Vec<ScheduleDecision> {
+        let Self {
+            telemetry,
+            state,
+            cfg,
+            ..
+        } = self;
+        match (
+            telemetry.scheduler_trace.as_mut(),
+            telemetry.shadow_trace.as_mut(),
+        ) {
+            (Some(trace), Some(shadow)) => {
+                let before = shadow.wants_step(state).then(|| state.clone());
+                let decisions = trace.decide(state, cfg, now);
+                if let Some(before) = before {
+                    shadow.record_step(before, now, &decisions);
+                }
+                decisions
+            }
+            (Some(trace), None) => trace.decide(state, cfg, now),
+            (None, Some(shadow)) => shadow.decide(state, cfg, now),
+            (None, None) => decide(state, cfg, now),
         }
     }
 
@@ -1042,10 +1085,8 @@ impl DaemonActor {
         {
             self.finish_report(report);
         } else {
-            if let Some(grant) = self
-                .active
-                .remove(lease_id)
-                .and_then(|meta| meta.shadow_grant)
+            if let Some(meta) = self.active.remove(lease_id)
+                && let Some(grant) = meta.shadow_grant
                 && let Some(shadow) = self.telemetry.reservation_shadow.as_mut()
             {
                 shadow.complete(lease_id.clone(), grant, None, None, false);
@@ -1119,6 +1160,7 @@ impl DaemonActor {
                             darwin_tree: None,
                             cancel_reason: None,
                             shadow_grant: None,
+                            request_id: None,
                             queue_ms: None,
                             queue_reason: None,
                             cpu_millicores: None,
@@ -1247,6 +1289,11 @@ impl DaemonActor {
         let leased = self.state.release_lease(&report.lease_id);
         let mut meta = self.active.remove(&report.lease_id);
         let diagnosis = self.build_diagnosis(&report, leased.as_ref(), meta.as_ref());
+        if let Some(request_id) = meta.as_ref().and_then(|meta| meta.request_id)
+            && let Some(trace) = self.telemetry.shadow_trace.as_mut()
+        {
+            trace.record_outcome(request_id, outcome_kind(diagnosis.classification));
+        }
         if let Some(shadow) = self.telemetry.reservation_shadow.as_mut()
             && let Some(meta) = meta.as_mut()
             && let Some(grant) = meta.shadow_grant.take()
@@ -1640,6 +1687,9 @@ async fn run_scheduler_actor(
     }
     if let Some(trace) = actor.telemetry.scheduler_trace.take() {
         trace.finish().await;
+    }
+    if let Some(shadow_trace) = actor.telemetry.shadow_trace.take() {
+        shadow_trace.finish().await;
     }
     if let Some(mut shadow) = actor.telemetry.reservation_shadow.take() {
         for (lease_id, meta) in actor.active {

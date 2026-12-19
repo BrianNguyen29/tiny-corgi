@@ -1179,5 +1179,97 @@ fn try_emergency_degraded(
     (needed <= headroom).then_some(needed)
 }
 
+/// Hypothetical outcome reported by [`shadow_backfill_candidates`] for a queued request that is not
+/// the head of its session queue.
+///
+/// The variant mirrors the internal candidate outcome without committing any state: `Grant`
+/// describes what *would* be admitted if the request could bypass its session head, and `Wait`
+/// carries the reason the same pure gates would give a head.
+///
+/// `Grant` has no degraded-mode flag because bounded-wait emergency `W=1` degradation is a queue
+/// timeout handled per session head, so the shadow probe can never produce it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShadowBackfillOutcome {
+    /// The candidate would be admitted on its own against the current immutable state.
+    Grant {
+        /// Shaped worker count `W*` that would be granted.
+        workers: u32,
+        /// Memory reservation `R_k` in megabytes that would be reserved.
+        reservation_mb: u64,
+    },
+    /// The candidate would still wait under the same gate that blocks a session head.
+    Wait {
+        /// Human-readable wait reason produced by the pure admission gates.
+        reason: String,
+    },
+}
+
+/// Read-only shadow record for one queued request sitting behind its session head.
+///
+/// Emitted by [`shadow_backfill_candidates`] for conservative-backfill experiments; it is never
+/// consumed by [`decide`] and does not alter admission order or runtime schema.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowBackfillCandidate {
+    /// Owning session whose FIFO queue holds the request.
+    pub session_id: SessionId,
+    /// Internal monotonic request ID.
+    pub request_id: u64,
+    /// Zero-based index inside the owning session queue (`0` is the head and is never reported).
+    pub queue_position: usize,
+    /// Normalized workload fingerprint, kept so experiments can group by workload identity.
+    pub fingerprint: Fingerprint,
+    /// Hypothetical admission outcome evaluated against the current immutable state.
+    pub outcome: ShadowBackfillOutcome,
+}
+
+/// Pure read-only shadow probe reporting hypothetical admission results for queued requests that
+/// are not the head of their session queue (conservative backfill experiment).
+///
+/// The probe borrows [`SchedulerState`] immutably, never mutates it, and reuses the same pure
+/// per-request candidate evaluation that [`decide`] runs for a session head, so the pressure gate,
+/// exclusive locks, drain-for-heavy, cold-start probe slot, warm-up stagger, explicit worker flags
+/// (`INV-05`), and headroom shaping are all honored exactly as for a session head. [`decide`],
+/// admission order, and default admission behavior remain unchanged.
+///
+/// Each candidate is evaluated independently against the current immutable state: the probe does
+/// not simulate cumulative admission, so a `Grant` for one candidate is not reflected in the
+/// headroom or locks seen by the next candidate.
+///
+/// Results are deterministic: sessions are visited in `SessionId` order and each queue in FIFO
+/// order, so the returned candidates are stable for a given state and timestamp.
+#[must_use]
+pub fn shadow_backfill_candidates(
+    state: &SchedulerState,
+    cfg: &HostConfig,
+    now: Duration,
+) -> Vec<ShadowBackfillCandidate> {
+    let mut candidates = Vec::new();
+    for (session_id, queue) in &state.session_queues {
+        for (queue_position, req) in queue.iter().enumerate().skip(1) {
+            let outcome = match evaluate_candidate(state, cfg, req, now) {
+                CandidateOutcome::Grant {
+                    workers,
+                    reservation_mb,
+                    ..
+                } => ShadowBackfillOutcome::Grant {
+                    workers,
+                    reservation_mb,
+                },
+                CandidateOutcome::Wait(reason) => ShadowBackfillOutcome::Wait {
+                    reason: reason.describe(),
+                },
+            };
+            candidates.push(ShadowBackfillCandidate {
+                session_id: session_id.clone(),
+                request_id: req.request_id,
+                queue_position,
+                fingerprint: req.fingerprint.clone(),
+                outcome,
+            });
+        }
+    }
+    candidates
+}
+
 #[cfg(test)]
 mod tests;

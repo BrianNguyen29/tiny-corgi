@@ -22,6 +22,7 @@ mod experiment;
 mod phase_shadow;
 mod replay;
 mod reservation_shadow;
+mod shadow_score;
 
 const PROBE_INTERVAL: Duration = Duration::from_millis(20);
 const PROBE_SCRATCH_KIB: usize = 1024;
@@ -105,6 +106,8 @@ enum Commands {
     PhaseShadow(phase_shadow::PhaseShadowArgs),
     /// Compare reservation models offline over a documented run chronology (`R5` shadow only).
     ReservationShadow(reservation_shadow::ReservationShadowArgs),
+    /// Score a bounded shadow-probe trace or replay existing scheduler traces read-only.
+    ShadowScore(shadow_score::ShadowScoreArgs),
     /// Internal synthetic CPU+RAM worker invoked via cargo/pytest/vitest wrapper scripts.
     Worker(WorkerArgs),
     /// Internal lease evidence probe: prints the `TINYCORGI_LEASE` this process was granted.
@@ -381,6 +384,7 @@ async fn main() -> ExitCode {
         Commands::Replay(args) => replay::run(&args),
         Commands::PhaseShadow(args) => phase_shadow::run(&args),
         Commands::ReservationShadow(args) => reservation_shadow::run(&args),
+        Commands::ShadowScore(args) => return shadow_score::run(&args),
     };
 
     match res {

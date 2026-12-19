@@ -49,6 +49,7 @@ impl InprocDaemon {
             DaemonTelemetry {
                 scheduler_trace: None,
                 reservation_shadow: None,
+                shadow_trace: None,
             },
         ));
         let actor_abort = actor.abort_handle();
@@ -533,6 +534,7 @@ async fn granted_actor() -> (super::DaemonActor, LeaseId) {
         DaemonTelemetry {
             scheduler_trace: None,
             reservation_shadow: None,
+            shadow_trace: None,
         },
     );
     let (tmp, _, fingerprint, lock) = actor_failure_inputs();
