@@ -16,7 +16,7 @@ jobs:
         run: |
           systemd-detect-virt --vm
           test "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs
-          test "$(nproc)" -ge 4
+          test "$(nproc)" -eq 4
           awk '/MemTotal:/ { seen = 1; if ($2 < 14 * 1024 * 1024) exit 1 } END { if (!seen) exit 1 }' /proc/meminfo
           if ! awk '/SwapTotal:/ { exit !($2 >= 2048 * 1024) }' /proc/meminfo; then
               swap_file="$RUNNER_TEMP/mixed.swap"
@@ -47,7 +47,7 @@ jobs:
           cargo build --release --locked -p tinycorgi -p tinycorgi-bench
           cargo test --locked -p tinycorgi-core --lib shadow_
           cargo test --locked -p tinycorgi --bin tinycorgi cmd::daemon::shadow_trace
-      - name: Run four paired comparisons
+      - name: Run a pilot and repeat only on a probe-specific grant
         run: |
           mkdir "$RUNNER_TEMP/lock-results"
           {

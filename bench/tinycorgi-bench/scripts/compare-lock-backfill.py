@@ -6,7 +6,8 @@ import os
 from pathlib import Path
 import statistics
 import subprocess
-import sys
+import tempfile
+from collections import Counter
 import time
 
 
@@ -66,7 +67,7 @@ def run_arm(args, path, enabled):
         until(lambda: "lock 'host:contention' held" in (path / "B.log").read_text())
         launch("C", ["--priority", "interactive"], ["/bin/true"])
         until(lambda: "position 2" in (path / "C.log").read_text())
-        time.sleep(5)
+        time.sleep(17)  # Cover the scheduler's 15-second cold-start window.
         (path / "release").touch()
         for role, process in clients.items():
             if process.wait(timeout=20):
@@ -92,42 +93,87 @@ def run_arm(args, path, enabled):
     jobs = {role: json.loads((path / f"{role}.json").read_bytes()) for role in clients}
     role_by_lease = {job["lease_id"]: role for role, job in jobs.items()}
     order = []
-    observed = False
-    decision_observations = []
-    for line in trace.read_text().splitlines():
-        step = json.loads(line)
-        if step["record"] != "step":
-            continue
-        state = step["state"]
-        queue = state["session_queues"].get("lock-study", [])
-        if state["held_locks"].get("host:contention") == jobs["A"]["lease_id"] and len(queue) == 2:
-            observed |= (queue[0]["locks"] == ["host:contention"] and queue[1]["locks"] == []
-                         and queue[1]["priority"] == "interactive")
-            if observed:
-                decision_observations.append({
-                    "step": step["step"],
-                    "a_running": jobs["A"]["lease_id"] in state["running"],
-                    "b_request_id": queue[0]["request_id"],
-                    "b_waiting": queue[0]["last_wait_reason"] is not None,
-                    "c_request_id": queue[1]["request_id"],
-                    "c_queue_position": 2,
-                    "c_actual_decision": next((d for d in step["decisions"]
-                                               if d.get("UpdateWait", {}).get("request_id") == queue[1]["request_id"]),
-                                              None),
-                })
+    records = [json.loads(line) for line in trace.read_text().splitlines()]
+    steps = [record for record in records if record["record"] == "step"]
+    for step in steps:
         order.extend(role_by_lease[d["Grant"]["lease_id"]] for d in step["decisions"] if "Grant" in d)
-    if not observed or order != ["A", "B", "C"] or counts["shadow"]["distinct_candidates"] != 1:
-        raise ValueError("unexpected lock, queue or grant sequence")
-    if not any(item["a_running"] and item["b_waiting"] for item in decision_observations):
-        raise ValueError("no decision step captured with A running and B waiting")
+    if order != ["A", "B", "C"] or counts["shadow"]["distinct_candidates"] != 1:
+        raise ValueError("unexpected candidate or grant sequence")
+    if report["evidence"] != "actual_outcomes_covered" or any(
+        job["exit_code"] or not job["reclaim_confirmed"] for job in jobs.values()
+    ):
+        raise ValueError("incomplete actual outcome or reclaim evidence")
+    observations = decision_observations(args.bench, records, jobs)
+    eligible = [row for row in observations if row["held_and_waiting"]]
+    if not any(row["age_s"] >= 15 for row in eligible):
+        raise ValueError("missing contention evidence beyond the 15-second window")
+    if not any(row["age_s"] < 15 for row in eligible):
+        raise ValueError("missing contention evidence inside the 15-second window")
     return dict(arm=path.name, makespan_ms=makespan, grant_order=order,
                 queue_wait_ms={r: (j["grant_us"]-j["request_us"])/1000 for r,j in jobs.items()},
                 hypothetical_grants=counts["shadow"]["grant_observations"],
                 candidate_observations=counts["shadow"]["candidate_observations"],
                 completed=counts["actual_outcomes"]["completed"],
-                decision_observations=decision_observations,
-                positive_probe_observed=(counts["shadow"]["grant_observations"] > 0),
+                decision_observations=observations,
+                positive_probe_observed=any(row["age_s"] < 15 and row["outcome"] == "Grant" for row in eligible),
                 probe_wait_reasons=counts["shadow"]["wait_reasons"])
+
+
+def seconds(timestamp):
+    return timestamp["secs"] + timestamp["nanos"] / 1e9
+
+
+def decision_observations(bench, records, jobs):
+    """Difference cumulative shadow scores for validated prefixes with exactly one candidate."""
+    prefix = [json.dumps(records[0])]
+    observations = []
+    grants = outcomes = 0
+    reasons = Counter()
+    request_ids = {grant["lease_id"]: grant["request_id"] for step in records
+                   for decision in step.get("decisions", []) if (grant := decision.get("Grant"))}
+    a = jobs["A"]["lease_id"]
+    b_id, c_id = (request_ids[jobs[role]["lease_id"]] for role in ("B", "C"))
+    with tempfile.TemporaryDirectory() as tmp:
+        source = Path(tmp) / "prefix.jsonl"
+        for step in records[1:]:
+            if step["record"] != "step":
+                continue
+            prefix.append(json.dumps(step))
+            outcomes += len(step.get("actual_outcomes", []))
+            state = step["state"]
+            queue = state["session_queues"].get("lock-study", [])
+            if len(queue) < 2:
+                continue
+            if [req["request_id"] for req in queue] != [b_id, c_id]:
+                raise ValueError("unexpected shadow candidate identity")
+            footer = dict(record="end", steps=step["step"] + 1, actual_outcomes=outcomes)
+            source.write_text("\n".join([*prefix, json.dumps(footer)]) + "\n")
+            result = subprocess.check_output([bench, "shadow-score", source], timeout=10)
+            shadow = json.loads(result)["trace"]["shadow"]
+            if shadow["candidate_observations"] != len(observations) + 1:
+                raise ValueError("ambiguous shadow decision")
+            current = Counter(shadow["wait_reasons"])
+            delta = list((current - reasons).elements())
+            granted = shadow["grant_observations"] - grants
+            if (granted, len(delta)) not in ((1, 0), (0, 1)):
+                raise ValueError("missing shadow outcome")
+            lease = state["running"].get(a, {})
+            holder = state["held_locks"].get("host:contention")
+            blocked = any(wait["request_id"] == b_id and wait["position"] == 1
+                          and wait["reason"] == "lock 'host:contention' held by session 'lock-study'"
+                          for d in step["decisions"] if (wait := d.get("UpdateWait")))
+            fp = lease.get("fingerprint", {})
+            held = (lease.get("lifecycle") == "Running" and holder == a and blocked
+                    and fp.get("runner") == "cargo" and fp.get("subcommand") == "test"
+                    and queue[0]["locks"] == ["host:contention"] and not queue[1]["locks"]
+                    and queue[1]["priority"] == "interactive")
+            observations.append(dict(step=step["step"], a_lifecycle=lease.get("lifecycle"),
+                                     b_waiting_on_lock=blocked, held_and_waiting=held,
+                                     age_s=seconds(step["now"]) - seconds(lease["granted_at"])
+                                     if lease else None, outcome="Grant" if granted else "Wait",
+                                     reason=delta[0] if delta else None))
+            grants, reasons = shadow["grant_observations"], current
+    return observations
 
 
 def main():
@@ -146,16 +192,19 @@ def main():
             name = "on" if enabled else "off"
             pair[name] = run_arm(args, args.out / str(n+1) / name, enabled)
         pairs.append(pair)
+        if not pair["on"]["positive_probe_observed"] or pair["off"]["positive_probe_observed"]:
+            break
     ratios = {key: statistics.median(
         getter(p["on"]) / getter(p["off"]) for p in pairs)
         for key, getter in [("makespan", lambda a: a["makespan_ms"]),
-                            ("C_queue", lambda a: a["queue_wait_ms"]["C"])]}
-    result = dict(pairs=pairs, median_paired_ratios=ratios,
-                  probe_comparison_passed=len(pairs)>=4
-                  and all(pair["on"]["positive_probe_observed"]
-                          and not pair["off"]["positive_probe_observed"] for pair in pairs)
-                  and ratios["C_queue"]<=0.90
-                  and ratios["makespan"]<=1.05, backfill_canary="no-go")
+                            ("C_queue", lambda a: a["queue_wait_ms"]["C"]),
+                            ("B_queue", lambda a: a["queue_wait_ms"]["B"])]}
+    result = dict(execution="shadow", measured_benefit=False,
+                  execution_thresholds={"C_queue": 0.90, "makespan": 1.05, "B_queue": 1.05},
+                  pairs=pairs, median_paired_ratios=ratios,
+                  probe_comparison_passed=len(pairs) >= 4 and all(
+                      pair["on"]["positive_probe_observed"] and not pair["off"]["positive_probe_observed"]
+                      for pair in pairs), backfill_canary="no-go")
     (args.out / "comparison.json").write_text(json.dumps(result, indent=2)+"\n")
 
 
