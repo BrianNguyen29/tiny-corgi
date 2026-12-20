@@ -1,0 +1,56 @@
+name: Linux terminal compatibility
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Release packaging run ID
+        required: true
+        type: string
+      archive_sha256:
+        description: Expected Linux x86_64 archive SHA-256
+        required: true
+        type: string
+      binary_sha256:
+        description: Expected executable SHA-256
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  terminal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Verify the packaged executable
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          ARCHIVE_SHA: ${{ inputs.archive_sha256 }}
+          BINARY_SHA: ${{ inputs.binary_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ && "$ARCHIVE_SHA" =~ ^[a-f0-9]{64}$ && "$BINARY_SHA" =~ ^[a-f0-9]{64}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" \
+            --jq 'select(.path == ".github/workflows/release.yml" and .conclusion == "success") | .head_sha' \
+            | grep -E '^[a-f0-9]{40}$'
+          gh run download "$RUN_ID" -n tinycorgi-package-x86_64-unknown-linux-gnu -D package
+          archive=(package/*.tar.gz)
+          [[ ${#archive[@]} == 1 ]]
+          printf '%s  %s\n' "$ARCHIVE_SHA" "${archive[0]}" | sha256sum -c -
+          tar -xOzf "${archive[0]}" --wildcards '*/tinycorgi' > "$RUNNER_TEMP/tinycorgi"
+          printf '%s  %s\n' "$BINARY_SHA" "$RUNNER_TEMP/tinycorgi" | sha256sum -c -
+          chmod 700 "$RUNNER_TEMP/tinycorgi"
+      - name: Compare foreground terminal and signal behavior
+        run: |
+          sudo loginctl enable-linger "$(id -un)"
+          sudo systemctl start "user@$(id -u).service"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          python3 -B scripts/check_run_pty.py "$RUNNER_TEMP/tinycorgi"
