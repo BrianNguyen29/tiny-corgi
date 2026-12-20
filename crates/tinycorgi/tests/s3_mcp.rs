@@ -543,7 +543,7 @@ fn mcp_cancel_enforces_session_ownership() {
 
     let run = owner.tool(
         "tinycorgi_run",
-        &json!({"command": shell_command("sleep 30"), "wait_sec": 1}),
+        &json!({"command": shell_command("sleep 30"), "locks": ["host:cancel"], "wait_sec": 1}),
     );
     let job_id = run["job_id"].as_str().expect("job id").to_owned();
     assert!(
@@ -553,6 +553,25 @@ fn mcp_cancel_enforces_session_ownership() {
         ),
         "the long job must be detached: {run}"
     );
+
+    // Windows reconciles existing leases before admitting new work.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while fixture.state(&job_id)["status"] == "QUEUED" && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(fixture.state(&job_id)["status"], "RUNNING");
+
+    let queued = owner.tool(
+        "tinycorgi_run",
+        &json!({"command": shell_command("echo unexpected"), "locks": ["host:cancel"], "wait_sec": 1}),
+    );
+    assert_eq!(queued["status"], "QUEUED", "contender: {queued}");
+    let queued_id = queued["job_id"].as_str().expect("queued job id");
+    let cancelled = owner.tool("tinycorgi_cancel", &json!({"job_id": queued_id}));
+    assert_eq!(cancelled["cancelled"], true, "queued cancel: {cancelled}");
+    assert_eq!(cancelled["status"], "FAILED");
+    assert!(cancelled["lease_id"].is_null());
+    assert_eq!(fixture.state(&job_id)["status"], "RUNNING");
 
     let rejection = outsider.tool_error("tinycorgi_cancel", &json!({"job_id": job_id.clone()}));
     assert!(

@@ -775,6 +775,8 @@ mod tests {
                 shadow_trace: Some(shadow),
             },
         );
+        // This fixture starts after reconciliation, with no prior leases to recover.
+        actor.reconcile_until = Duration::ZERO;
         let (wait_tx, mut rx) = mpsc::channel(4);
         actor.enqueue_request(EnqueuePayload {
             fingerprint: Fingerprint {
@@ -862,6 +864,8 @@ mod tests {
                 shadow_trace: Some(shadow),
             },
         );
+        // This fixture starts after reconciliation, with no prior leases to recover.
+        actor.reconcile_until = Duration::ZERO;
         let (wait_tx, mut rx) = mpsc::channel(4);
         actor.enqueue_request(EnqueuePayload {
             fingerprint: Fingerprint {
