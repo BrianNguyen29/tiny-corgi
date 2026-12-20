@@ -151,7 +151,7 @@ fn round_trip_and_deterministic_hypothetical_report() -> Result<(), ShadowTraceE
         !first.measured_benefit,
         "hypothetical grants are not benefit"
     );
-    assert!(first.reasons.is_empty());
+    assert_eq!(first.reasons, Vec::<String>::new());
 
     let summary = first.trace.as_ref().expect("complete trace summary");
     assert_eq!(summary.steps, 2);
@@ -585,7 +585,7 @@ fn fairness_and_starvation_classifications_are_deterministic() -> Result<(), Sha
         summary.fairness.classification,
         ShadowFairnessClass::Balanced
     );
-    assert!(summary.fairness.skipped_sessions.is_empty());
+    assert_eq!(summary.fairness.skipped_sessions, Vec::<String>::new());
     assert_eq!(
         summary.starvation.classification,
         ShadowStarvationClass::NotObserved

@@ -28,6 +28,7 @@ fn report_from_older_client_omits_optional_evidence() {
         ClientMsg::Report {
             cgroup_peak_mb: None,
             launch_failed: false,
+            client_cancelled: false,
             deadline_cpu: None,
             verified_git_tree_hash: None,
             ..
@@ -175,6 +176,7 @@ fn sample_client_messages(
             peak_mb: Some(2180),
             cgroup_peak_mb: Some(2179),
             launch_failed: false,
+            client_cancelled: false,
             deadline_cpu: Some(tinycorgi_protocol::DeadlineCpuWindow {
                 elapsed_us: 500_000,
                 usage_us: 20,

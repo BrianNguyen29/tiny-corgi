@@ -1019,9 +1019,9 @@ mod shadow_backfill {
         state.enqueue(head);
 
         // Only a head is queued in "sess-a"; the granted holder already left its queue.
-        assert!(shadow_backfill_candidates(&state, &cfg, Duration::ZERO).is_empty());
+        assert_eq!(shadow_backfill_candidates(&state, &cfg, Duration::ZERO), []);
 
         let empty = SchedulerState::new(base_pressure(14_000));
-        assert!(shadow_backfill_candidates(&empty, &cfg, Duration::ZERO).is_empty());
+        assert_eq!(shadow_backfill_candidates(&empty, &cfg, Duration::ZERO), []);
     }
 }

@@ -152,6 +152,7 @@ struct PreparedLeaseMeta {
 }
 
 struct ReannounceContext {
+    client_cancelled: bool,
     lease_id: LeaseId,
     fingerprint: Fingerprint,
     session_id: SessionId,
@@ -377,7 +378,14 @@ struct RetryRequest<'a> {
     previous_exit: i32,
 }
 
-type SignalWait<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopRequest {
+    Interrupt,
+    #[cfg(unix)]
+    Terminate,
+}
+
+type SignalWait<'a> = Pin<Box<dyn Future<Output = StopRequest> + Send + 'a>>;
 
 /// Static inputs shared by the attempt negotiation and granted execution stages.
 #[derive(Clone, Copy)]
@@ -422,8 +430,8 @@ async fn run_managed(
     let mut signals: SignalWait<'_> = match req.job_dir.as_deref() {
         Some(job_dir) => Box::pin(async move {
             tokio::select! {
-                () = wait_forward_signal() => {},
-                () = crate::jobs::wait_cancel_request(job_dir) => {},
+                request = wait_forward_signal() => request,
+                () = crate::jobs::wait_cancel_request(job_dir) => StopRequest::Terminate,
             }
         }),
         None => Box::pin(wait_forward_signal()),
@@ -461,7 +469,7 @@ async fn run_managed(
     // Report completes its IPC connection. Negotiate a fresh lease on a new connection.
     let connection = tokio::select! {
         biased;
-        () = &mut signals => return Ok(first.exit_code),
+        _ = &mut signals => return Ok(first.exit_code),
         connection = connect_local_verified(socket_path) => connection,
     };
     let Ok(stream) = connection else {
@@ -597,7 +605,7 @@ async fn run_attempt(
     let grant = if retry.is_some() || ctx.req.job_dir.is_some() {
         tokio::select! {
             biased;
-            () = &mut *signals => None,
+            _ = &mut *signals => None,
             grant = negotiation => Some(grant),
         }
     } else {
@@ -657,7 +665,7 @@ async fn enforce_retry_gate(
     };
     let cancelled = tokio::select! {
         biased;
-        () = &mut *signals => true,
+        _ = &mut *signals => true,
         () = std::future::ready(()) => false,
     };
     if cancelled {
@@ -687,6 +695,7 @@ fn build_reannounce_context(
     retry: Option<RetryRequest<'_>>,
 ) -> ReannounceContext {
     ReannounceContext {
+        client_cancelled: false,
         lease_id: granted.lease_id.clone(),
         fingerprint: ctx.lease_meta.fingerprint.clone(),
         session_id: ctx.lease_meta.session_id.clone(),
@@ -1252,26 +1261,27 @@ async fn run_unmanaged(req: &ExecutionRequest) -> anyhow::Result<i32> {
     }
 }
 
-async fn wait_forward_signal() {
+async fn wait_forward_signal() -> StopRequest {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
         let mut sigterm = signal(SignalKind::terminate()).ok();
         let ctrl_c = tokio::signal::ctrl_c();
         tokio::select! {
-            _ = ctrl_c => {}
+            _ = ctrl_c => StopRequest::Interrupt,
             () = async {
                 if let Some(ref mut term) = sigterm {
                     term.recv().await;
                 } else {
                     std::future::pending::<()>().await;
                 }
-            } => {}
+            } => StopRequest::Terminate,
         }
     }
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+        StopRequest::Interrupt
     }
 }
 

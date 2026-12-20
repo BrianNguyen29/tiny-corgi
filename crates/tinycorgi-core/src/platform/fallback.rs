@@ -248,22 +248,7 @@ pub(crate) async fn terminate_process_group_handle(
 ) -> Result<(), PlatformError> {
     #[cfg(unix)]
     {
-        if let Some(pgid) = signal_process_group(
-            handle,
-            grace,
-            #[cfg(target_os = "macos")]
-            None,
-        )
-        .await?
-        {
-            confirm_process_group_empty(
-                pgid,
-                #[cfg(target_os = "macos")]
-                None,
-            )
-            .await?;
-        }
-        Ok(())
+        stop_process_group(handle, grace, nix::sys::signal::Signal::SIGTERM).await
     }
 
     #[cfg(not(unix))]
@@ -275,13 +260,40 @@ pub(crate) async fn terminate_process_group_handle(
     }
 }
 
+#[cfg(unix)]
+pub(super) async fn stop_process_group(
+    handle: &ContainmentHandle,
+    grace: Duration,
+    signal: nix::sys::signal::Signal,
+) -> Result<(), PlatformError> {
+    if let Some(pgid) = signal_process_group(
+        handle,
+        grace,
+        signal,
+        #[cfg(target_os = "macos")]
+        None,
+    )
+    .await?
+    {
+        confirm_process_group_empty(
+            pgid,
+            #[cfg(target_os = "macos")]
+            None,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 pub(super) async fn terminate_tracked_group(
     handle: &ContainmentHandle,
     grace: Duration,
     tree: &Arc<super::macos::DarwinProcessTree>,
 ) -> Result<(), PlatformError> {
-    if let Some(pgid) = signal_process_group(handle, grace, Some(tree)).await? {
+    if let Some(pgid) =
+        signal_process_group(handle, grace, nix::sys::signal::Signal::SIGTERM, Some(tree)).await?
+    {
         confirm_process_group_empty(pgid, Some(tree)).await?;
     }
     Ok(())
@@ -291,6 +303,7 @@ pub(super) async fn terminate_tracked_group(
 async fn signal_process_group(
     handle: &ContainmentHandle,
     grace: Duration,
+    initial_signal: nix::sys::signal::Signal,
     #[cfg(target_os = "macos")] tree: Option<&Arc<super::macos::DarwinProcessTree>>,
 ) -> Result<Option<nix::unistd::Pid>, PlatformError> {
     use nix::errno::Errno;
@@ -358,7 +371,7 @@ async fn signal_process_group(
         signal_group(signal)
     };
     if !grace.is_zero() {
-        signal_all(Signal::SIGTERM).await?;
+        signal_all(initial_signal).await?;
         if wait_for_empty_process_group(
             nix_pgid,
             grace,
@@ -403,7 +416,13 @@ pub(super) async fn terminate_process_group_child(
     // Keep the root PID reserved through the final signal. The subsequent probe only
     // observes the group, so the root can be reaped without risking a signal to a reused PGID.
     let tree = child.darwin_tree.clone();
-    let remaining = signal_process_group(child.handle(), grace, tree.as_ref()).await?;
+    let remaining = signal_process_group(
+        child.handle(),
+        grace,
+        nix::sys::signal::Signal::SIGTERM,
+        tree.as_ref(),
+    )
+    .await?;
     if let Some(pgid) = remaining {
         let (status, ()) = tokio::try_join!(
             child.wait_for_exit(),

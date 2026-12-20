@@ -321,6 +321,7 @@ fn pass_report(lease_id: LeaseId) -> ClientMsg {
         peak_mb: None,
         cgroup_peak_mb: None,
         launch_failed: false,
+        client_cancelled: false,
         deadline_cpu: None,
         verified_git_tree_hash: None,
         cgroup_oom_kills: 0,

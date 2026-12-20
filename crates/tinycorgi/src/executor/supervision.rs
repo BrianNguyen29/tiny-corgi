@@ -46,14 +46,29 @@ pub(super) async fn supervise_child(
 ) -> anyhow::Result<((ExitStatusSummary, ContainmentStats), bool, bool)> {
     let stats_reader = child.stats_reader();
     let retry_deadline = ctx.retry_deadline;
-    let (exited, grace) = tokio::select! {
-        status = child.wait_for_exit() => (Some(status), Duration::ZERO),
-        () = &mut *signals => (None, kill_grace),
+    let (exited, grace, interrupt) = tokio::select! {
+        biased;
+        request = &mut *signals => {
+            ctx.client_cancelled = true;
+            let interrupt = request == super::StopRequest::Interrupt;
+            if cfg!(target_os = "linux") && interrupt {
+                // A terminal interrupt also reaches the foreground child. Give its handler
+                // a chance to exit before forwarding a CLI-only interrupt to the scope.
+                let started = Instant::now();
+                let window = kill_grace.min(Duration::from_millis(50));
+                let status = timeout(window, child.wait_for_exit()).await.ok();
+                let grace = kill_grace.saturating_sub(started.elapsed());
+                (status, grace, true)
+            } else {
+                (None, kill_grace, false)
+            }
+        }
+        status = child.wait_for_exit() => (Some(status), Duration::ZERO, false),
         reason = watch_daemon(stream, ctx, stats_reader.as_ref()) => {
             if let Some(reason) = reason {
                 eprintln!("[tinycorgi] cancelling workload: {reason}");
             }
-            (None, kill_grace)
+            (None, kill_grace, false)
         }
         () = async {
             match retry_deadline {
@@ -62,10 +77,12 @@ pub(super) async fn supervise_child(
             }
         } => {
             eprintln!("[tinycorgi] cancelling retry: original deadline exceeded");
-            (None, Duration::ZERO)
+            (None, Duration::ZERO, false)
         }
     };
-    let stopped = exited.is_none();
+    #[cfg(not(target_os = "linux"))]
+    let _ = interrupt;
+    let stopped = ctx.client_cancelled || exited.is_none();
     let (status, cleanup_confirmed) = if let Some(status) = exited {
         // Root exit time is recorded before cleanup so it excludes termination/grace work.
         if let Some(trace) = trace.as_mut() {
@@ -87,9 +104,17 @@ pub(super) async fn supervise_child(
         }
         (status, cleanup.is_ok())
     } else {
+        #[cfg(target_os = "linux")]
+        let status = if interrupt {
+            child.interrupt_and_wait(grace).await?
+        } else {
+            child.terminate_and_wait(backend, grace).await?
+        };
+        #[cfg(not(target_os = "linux"))]
         let status = child.terminate_and_wait(backend, grace).await?;
         if let Some(trace) = trace.as_mut() {
             trace.mark_workload_exited();
+            trace.mark_reclaim_finished(true);
         }
         (Ok(status), true)
     };

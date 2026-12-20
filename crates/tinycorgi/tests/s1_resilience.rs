@@ -905,6 +905,7 @@ fn fixture_report(lease_id: LeaseId, peak_mb: Option<u64>) -> ClientMsg {
         peak_mb,
         cgroup_peak_mb: None,
         launch_failed: false,
+        client_cancelled: false,
         deadline_cpu: None,
         verified_git_tree_hash: None,
         cgroup_oom_kills: 0,

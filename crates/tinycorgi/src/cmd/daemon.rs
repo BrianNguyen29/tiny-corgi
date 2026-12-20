@@ -392,6 +392,7 @@ struct ReportPayload {
     peak_mb: Option<u64>,
     cgroup_peak_mb: Option<u64>,
     launch_failed: bool,
+    client_cancelled: bool,
     deadline_cpu: Option<tinycorgi_protocol::DeadlineCpuWindow>,
     verified_git_tree_hash: Option<String>,
     cgroup_oom_kills: u64,
@@ -1337,6 +1338,7 @@ impl DaemonActor {
             == OutcomeClass::OomKilledEnvironmentalPressure
             && leased.is_some()
             && !report.launch_failed
+            && !report.client_cancelled
             && meta
                 .as_ref()
                 .is_some_and(|active| active.cancel_reason.is_none());
@@ -1425,6 +1427,8 @@ impl DaemonActor {
             } else {
                 OutcomeClass::Cancelled
             }
+        } else if report.client_cancelled {
+            OutcomeClass::Cancelled
         } else if report.launch_failed && meta.is_some_and(|m| m.handle.is_none()) {
             evidence.push(Evidence::ContainedLaunchFailed);
             OutcomeClass::InfraError

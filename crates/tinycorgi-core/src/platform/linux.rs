@@ -17,9 +17,7 @@ use tinycorgi_protocol::{CapabilityLevel, ContainmentHandle, PlatformCapabilitie
 use tokio::process::Command;
 use zbus::wire::Variant;
 
-use crate::platform::fallback::{
-    FallbackBackend, build_std_command, sample_sysinfo_pressure, terminate_process_group_handle,
-};
+use crate::platform::fallback::{FallbackBackend, build_std_command, sample_sysinfo_pressure};
 use crate::platform::{
     ContainedChild, ContainmentSpec, ContainmentStats, PlatformBackend, PlatformError,
     PreparedCommand, StatsReader, StatsTracker,
@@ -81,20 +79,7 @@ impl PlatformBackend for LinuxBackend {
         handle: &ContainmentHandle,
         grace: Duration,
     ) -> Result<(), PlatformError> {
-        match handle {
-            ContainmentHandle::SystemdScope {
-                unit_name,
-                cgroup_path,
-                root_pid,
-                start_time_ticks,
-            } => {
-                terminate_systemd_scope(unit_name, cgroup_path, *root_pid, *start_time_ticks, grace)
-                    .await
-            }
-            ContainmentHandle::ProcessGroup { .. } | ContainmentHandle::Win32Job { .. } => {
-                terminate_process_group_handle(handle, grace).await
-            }
-        }
+        stop_handle(handle, grace, nix::sys::signal::Signal::SIGTERM).await
     }
 
     async fn discover_active_handles(&self) -> Vec<ContainmentHandle> {
@@ -842,12 +827,52 @@ fn ensure_oom_group_enabled(cgroup_path: &Path) {
     }
 }
 
+impl ContainedChild {
+    /// Interrupt the managed Linux scope or process group, then reap its root.
+    pub async fn interrupt_and_wait(
+        &mut self,
+        grace: Duration,
+    ) -> Result<std::process::ExitStatus, PlatformError> {
+        stop_handle(self.handle(), grace, nix::sys::signal::Signal::SIGINT).await?;
+        self.wait_for_exit().await
+    }
+}
+
+async fn stop_handle(
+    handle: &ContainmentHandle,
+    grace: Duration,
+    signal: nix::sys::signal::Signal,
+) -> Result<(), PlatformError> {
+    match handle {
+        ContainmentHandle::SystemdScope {
+            unit_name,
+            cgroup_path,
+            root_pid,
+            start_time_ticks,
+        } => {
+            terminate_systemd_scope(
+                unit_name,
+                cgroup_path,
+                *root_pid,
+                *start_time_ticks,
+                grace,
+                signal,
+            )
+            .await
+        }
+        ContainmentHandle::ProcessGroup { .. } | ContainmentHandle::Win32Job { .. } => {
+            super::fallback::stop_process_group(handle, grace, signal).await
+        }
+    }
+}
+
 async fn terminate_systemd_scope(
     unit_name: &str,
     cgroup_path: &str,
     root_pid: u32,
     expected_start_time: u64,
     grace: Duration,
+    signal: nix::sys::signal::Signal,
 ) -> Result<(), PlatformError> {
     let cg = Path::new(cgroup_path);
     if !unit_name.starts_with("tinycorgi-")
@@ -881,7 +906,7 @@ async fn terminate_systemd_scope(
         let started = tokio::time::Instant::now();
         let _ = tokio::time::timeout(
             grace.min(SCOPE_ATTACH_TIMEOUT),
-            signal_scope(unit_name, libc::SIGTERM),
+            signal_scope(unit_name, signal as i32),
         )
         .await;
         if wait_for_empty_cgroup(cg, grace.saturating_sub(started.elapsed())).await? {

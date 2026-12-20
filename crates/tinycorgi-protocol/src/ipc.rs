@@ -166,6 +166,9 @@ pub enum ClientMsg {
         /// The client failed to establish the contained command after receiving a lease.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         launch_failed: bool,
+        /// A local interrupt or cancellation was observed by the managing client.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        client_cancelled: bool,
         /// CPU evidence sampled by the client near a managed timeout.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         deadline_cpu: Option<DeadlineCpuWindow>,

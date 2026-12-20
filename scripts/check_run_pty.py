@@ -120,7 +120,15 @@ def run_case(binary, work, env, config, sock, db, mode, managed):
         )
     print(json.dumps(result), flush=True)
     expected = signal.SIGTERM if mode == "term" else signal.SIGINT
-    return code == 128 + expected and result["signals"] == [expected] and elapsed < 1
+    return (
+        code == 128 + expected
+        and result["signals"] == [expected]
+        and elapsed < 1
+        and (
+            not managed
+            or (result["classification"] == "Cancelled" and result["reclaim"] is True)
+        )
+    )
 
 
 def main():
