@@ -381,7 +381,6 @@ struct RetryRequest<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StopRequest {
     Interrupt,
-    #[cfg(unix)]
     Terminate,
 }
 
