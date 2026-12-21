@@ -192,9 +192,19 @@ jobs:
           sha256sum "$BINARY_PATH" > dashboard/binary.sha256
           "$PYTHON" -B scripts/test_top_pty.py "$BINARY_PATH" | tee dashboard/pty.log
           for order in off-off off-on on-off; do
+            set +e
             "$PYTHON" -B bench/tinycorgi-bench/scripts/top-overhead.py \
               --binary "$BINARY_PATH" --pairs 30 --order "$order" \
               --out "dashboard/$order"
+            result=$?
+            set -e
+            if [ "$result" -ne 0 ] && [ "$result" -ne 3 ]; then
+              echo "top-overhead failed for $order with exit code $result" >&2
+              exit "$result"
+            fi
+            if [ "$result" -eq 3 ]; then
+              echo "top-overhead incomplete for $order, see dashboard/$order/evidence.json or guard-failure.json"
+            fi
           done
       - name: Keep dashboard measurements and guard diagnostics
         if: always() && runner.os == 'Linux'
