@@ -53,4 +53,4 @@ jobs:
           sudo systemctl start "user@$(id -u).service"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
-          python3 -B scripts/check_run_pty.py "$RUNNER_TEMP/tinycorgi"
+          python3 -B scripts/check_run_pty.py "$RUNNER_TEMP/tinycorgi" --slow-signal

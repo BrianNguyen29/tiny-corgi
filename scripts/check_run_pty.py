@@ -36,15 +36,40 @@ print("ready", os.getpid(), os.getenv("TINYCORGI_LEASE", "direct"), flush=True)
 signal.pause()
 """
 
+SLOW_SIGNAL_WORKLOAD = """
+import os, signal, sys, time
+
+handled = False
+
+def report(signum, frame):
+    global handled
+    if handled:
+        return
+    handled = True
+    print("signal", signum, flush=True)
+    time.sleep(0.25)
+    sys.exit(128 + signum)
+
+signal.signal(signal.SIGINT, report)
+signal.signal(signal.SIGTERM, report)
+signal.alarm(8)
+if not all(os.isatty(i) for i in range(3)) or os.getcwd() != sys.argv[1]:
+    sys.exit(1)
+print("stderr-marker", file=sys.stderr)
+print("ready", os.getpid(), os.getenv("TINYCORGI_LEASE", "direct"), flush=True)
+signal.pause()
+"""
+
 
 def controlling_terminal():
     os.setsid()
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
 
-def run_case(binary, work, env, config, sock, db, mode, managed):
+def run_case(binary, work, env, config, sock, db, mode, managed, slow_signal=False):
     trace = work.parent / mode
-    command = [sys.executable, "-c", WORKLOAD, str(work)]
+    workload = SLOW_SIGNAL_WORKLOAD if slow_signal else WORKLOAD
+    command = [sys.executable, "-c", workload, str(work)]
     if managed:
         command = [
             binary,
@@ -91,7 +116,9 @@ def run_case(binary, work, env, config, sock, db, mode, managed):
             if mode == "ctrl-c":
                 os.write(master, b"\x03")
             else:
-                proc.send_signal(signal.SIGINT if mode == "int" else signal.SIGTERM)
+                proc.send_signal(
+                    signal.SIGINT if mode in ("int", "slow-int") else signal.SIGTERM
+                )
             code = proc.wait(timeout=5)
             elapsed = time.monotonic() - start
             while select.select([master], [], [], 0)[0]:
@@ -134,7 +161,13 @@ def run_case(binary, work, env, config, sock, db, mode, managed):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    binary = parser.parse_args().binary.resolve(strict=True)
+    parser.add_argument(
+        "--slow-signal",
+        action="store_true",
+        help="also exercise a managed workload that delays its SIGINT exit",
+    )
+    args = parser.parse_args()
+    binary = args.binary.resolve(strict=True)
     print(
         json.dumps(dict(kernel=platform.release(), sha256=native.sha256_file(binary))),
         flush=True,
@@ -161,6 +194,20 @@ def main():
             for mode in ("ctrl-c", "int", "term")
             for managed in (False, True)
         ]
+        if args.slow_signal:
+            results.append(
+                run_case(
+                    binary,
+                    work,
+                    env,
+                    config,
+                    sock,
+                    db,
+                    "slow-int",
+                    True,
+                    slow_signal=True,
+                )
+            )
     return 0 if all(results) else 1
 
 

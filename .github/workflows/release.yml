@@ -12,6 +12,7 @@ on:
       - 'scripts/*native_check.py'
       - 'scripts/test_top_pty.py'
       - 'scripts/check_run_pty.py'
+      - 'scripts/check_legacy_history.py'
       - 'bench/tinycorgi-bench/scripts/*top-overhead.py'
   workflow_dispatch:
     inputs:
@@ -177,7 +178,9 @@ jobs:
           retention-days: 7
       - name: Verify foreground workload signals and cleanup on Linux
         if: runner.os == 'Linux'
-        run: python3 -B scripts/check_run_pty.py "$BINARY_PATH"
+        run: |
+          python3 -B scripts/check_run_pty.py "$BINARY_PATH" --slow-signal
+          python3 -B scripts/check_legacy_history.py "$BINARY_PATH"
       - name: Check dashboard and measure release latency on Linux
         if: runner.os == 'Linux'
         timeout-minutes: 6
@@ -189,19 +192,9 @@ jobs:
           sha256sum "$BINARY_PATH" > dashboard/binary.sha256
           "$PYTHON" -B scripts/test_top_pty.py "$BINARY_PATH" | tee dashboard/pty.log
           for order in off-off off-on on-off; do
-            set +e
             "$PYTHON" -B bench/tinycorgi-bench/scripts/top-overhead.py \
               --binary "$BINARY_PATH" --pairs 30 --order "$order" \
               --out "dashboard/$order"
-            result=$?
-            set -e
-            if [ "$result" -ne 0 ] && [ "$result" -ne 3 ]; then
-              echo "top-overhead failed for $order with exit code $result" >&2
-              exit "$result"
-            fi
-            if [ "$result" -eq 3 ]; then
-              echo "top-overhead incomplete for $order, see dashboard/$order/evidence.json or guard-failure.json"
-            fi
           done
       - name: Keep dashboard measurements and guard diagnostics
         if: always() && runner.os == 'Linux'
