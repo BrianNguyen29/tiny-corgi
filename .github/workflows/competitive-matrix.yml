@@ -234,6 +234,10 @@ jobs:
           test ! -e "$host_config"
           umask 077
           cat > "$host_config" <<'TOML'
+          [host]
+          memory_reserve_mb=4096
+          unknown_job_mb=1024
+          default_max_workers=2
           [policy]
           monitor_host_pressure=true
           TOML
