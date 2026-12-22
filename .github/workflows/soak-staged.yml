@@ -1,0 +1,88 @@
+name: Native staged soak
+
+on:
+  workflow_dispatch:
+    inputs:
+      through:
+        description: Final staged duration in seconds
+        required: true
+        type: choice
+        options:
+          - '60'
+          - '300'
+          - '900'
+          - '1800'
+          - '3600'
+          - '7200'
+          - '28800'
+        default: '60'
+      accept_native:
+        description: Confirm that this is an independent native Linux runner
+        required: true
+        type: choice
+        options:
+          - 'no'
+          - 'yes'
+        default: 'no'
+
+permissions:
+  contents: read
+
+jobs:
+  soak:
+    if: inputs.accept_native == 'yes'
+    runs-on: [self-hosted, linux]
+    timeout-minutes: 900
+    env:
+      THROUGH: ${{ inputs.through }}
+      BASELINE_REF: c41735d70fa22c47c1a1cf0f8a5fb90558abef77
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify native Linux preflight
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_OS:-}" = "Linux"
+          test "$(uname -s)" = "Linux"
+          if uname -a | grep -Eiq 'microsoft|wsl'; then
+            echo 'WSL2 is not eligible for H09' >&2
+            exit 3
+          fi
+          test -f /sys/fs/cgroup/cgroup.controllers
+          command -v systemctl
+          systemctl --user show-environment >/dev/null
+          test -n "$(rustc -vV | sed -n 's/^host: //p')"
+          nproc
+          git status --short
+
+      - name: Build candidate binary
+        shell: bash
+        run: cargo build --locked --release -p tinycorgi
+
+      - name: Build compatibility binary and run staged soak
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          git worktree add --detach previous "$BASELINE_REF"
+          trap 'git worktree remove --force previous' EXIT
+          cargo build --locked --release -p tinycorgi \
+            --manifest-path previous/Cargo.toml
+          python3 -B bench/tinycorgi-bench/scripts/soak-stages.py \
+            --binary target/release/tinycorgi \
+            --previous previous/target/release/tinycorgi \
+            --out evidence/soak \
+            --through "$THROUGH" | tee evidence/soak-result.json
+
+      - name: Upload staged soak evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tinycorgi-native-soak-${{ github.sha }}-${{ inputs.through }}
+          path: evidence/soak
+          if-no-files-found: error
+          retention-days: 30
