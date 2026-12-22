@@ -1,0 +1,724 @@
+diff --git a/crates/tinycorgi-core/src/scheduler.rs b/crates/tinycorgi-core/src/scheduler.rs
+index 72f0c3d..f31f17e 100644
+--- a/crates/tinycorgi-core/src/scheduler.rs
++++ b/crates/tinycorgi-core/src/scheduler.rs
+@@ -411,6 +411,37 @@ impl SchedulerState {
+         Some(removed)
+     }
+ 
++    /// Commits an explicitly selected non-head request as an experimental backfill lease.
++    ///
++    /// This transition is intentionally separate from [`decide`]. Callers must first evaluate
++    /// the request with [`shadow_backfill_candidates`] and keep the feature disabled by default.
++    /// The method only removes a request that is still behind its session head, then reuses the
++    /// canonical lease bookkeeping used by ordinary grants.
++    pub fn commit_backfill_candidate(
++        &mut self,
++        request_id: u64,
++        workers: u32,
++        reservation_mb: u64,
++        now: Duration,
++    ) -> Option<ScheduleDecision> {
++        let (session_id, queue_position) =
++            self.session_queues.iter().find_map(|(session_id, queue)| {
++                queue
++                    .iter()
++                    .position(|request| request.request_id == request_id)
++                    .map(|position| (session_id.clone(), position))
++            })?;
++        if queue_position == 0 {
++            return None;
++        }
++        let queue = self.session_queues.get_mut(&session_id)?;
++        let request = queue.remove(queue_position)?;
++        if queue.is_empty() {
++            self.session_queues.remove(&session_id);
++        }
++        Some(self.commit_grant(request, workers, reservation_mb, false, now))
++    }
++
+     /// Computes both OS headroom `H_os` and pool headroom `H_pool`, returning `H(t)` (`INV-03`).
+     #[must_use]
+     pub fn headroom_mb(&self, cfg: &HostConfig) -> u64 {
+diff --git a/crates/tinycorgi-core/src/scheduler/tests.rs b/crates/tinycorgi-core/src/scheduler/tests.rs
+index 2f38593..88789ea 100644
+--- a/crates/tinycorgi-core/src/scheduler/tests.rs
++++ b/crates/tinycorgi-core/src/scheduler/tests.rs
+@@ -946,6 +946,32 @@ mod shadow_backfill {
+         assert_eq!(state.held_locks, before_locks);
+     }
+ 
++    #[test]
++    fn experimental_commit_removes_only_non_head_and_preserves_lock_bookkeeping() {
++        let (_cfg, mut state) = granted_lock_state("host:port:5432");
++        let mut head = make_req(10, "sess-a", "cargo", Priority::Normal, 0);
++        head.locks = vec![lock("host:port:5432")];
++        state.enqueue(head);
++        let follower = make_req(11, "sess-a", "pytest", Priority::Interactive, 0);
++        let reservation = follower.memory_model.estimate_mb(1);
++        state.enqueue(follower);
++
++        assert!(
++            state
++                .commit_backfill_candidate(10, 1, reservation, Duration::ZERO)
++                .is_none()
++        );
++        let decision = state
++            .commit_backfill_candidate(11, 1, reservation, Duration::ZERO)
++            .expect("non-head request is admitted by the experimental seam");
++        assert!(matches!(
++            decision,
++            ScheduleDecision::Grant { request_id: 11, .. }
++        ));
++        assert!(state.running.values().any(|lease| lease.locks.is_empty()));
++        assert_eq!(state.session_queues[&session("sess-a")].len(), 1);
++    }
++
+     #[test]
+     fn respects_lock_gate_explicit_workers_and_pressure_throttle() {
+         let (cfg, mut state) = granted_lock_state("host:port:5432");
+diff --git a/crates/tinycorgi/src/cmd/daemon.rs b/crates/tinycorgi/src/cmd/daemon.rs
+index c73907a..74af621 100644
+--- a/crates/tinycorgi/src/cmd/daemon.rs
++++ b/crates/tinycorgi/src/cmd/daemon.rs
+@@ -16,7 +16,8 @@ use tinycorgi_core::estimator::{
+ };
+ use tinycorgi_core::platform::{PlatformBackend, PlatformError, current_backend};
+ use tinycorgi_core::scheduler::{
+-    HostPressureSample, QueuedRequest, ScheduleDecision, SchedulerState, decide,
++    HostPressureSample, QueuedRequest, ScheduleDecision, SchedulerState, ShadowBackfillOutcome,
++    decide, shadow_backfill_candidates,
+ };
+ use tinycorgi_core::store::{DEFAULT_MAX_SAMPLES_PER_FINGERPRINT, HistoryStore};
+ use tinycorgi_protocol::{
+@@ -36,8 +37,10 @@ mod persistence;
+ use connection::handle_client_connection;
+ mod reservation_shadow;
+ use persistence::{PersistCompletion, PersistTask, init_store_and_worker};
++mod actual_trace;
+ mod scheduler_trace;
+ mod shadow_trace;
++use actual_trace::ActualTrace;
+ use reservation_shadow::{ReservationShadow, ShadowGrant};
+ use scheduler_trace::SchedulerTrace;
+ use shadow_trace::{ShadowTrace, outcome_kind};
+@@ -80,6 +83,19 @@ pub struct DaemonArgs {
+     /// Cache/toolchain label shared by the commands in this shadow campaign.
+     #[arg(long, requires = "reservation_shadow")]
+     pub reservation_shadow_profile: Option<String>,
++    /// Explicitly enable the isolated actual-backfill treatment path. This is never enabled by default.
++    #[arg(
++        long,
++        requires = "actual_backfill_mode",
++        requires = "actual_backfill_trace"
++    )]
++    pub experimental_actual_backfill: bool,
++    /// Write bounded actual-backfill lifecycle events to a private JSONL file.
++    #[arg(long, requires = "actual_backfill_mode")]
++    pub actual_backfill_trace: Option<PathBuf>,
++    /// Label the isolated benchmark arm as `control` or `treatment`.
++    #[arg(long, value_parser = ["control", "treatment"], requires = "actual_backfill_trace")]
++    pub actual_backfill_mode: Option<String>,
+ }
+ 
+ /// Starts the single-owner control plane daemon and runs until `SIGINT`/`SIGTERM`.
+@@ -405,6 +421,7 @@ struct ReportPayload {
+ }
+ 
+ struct PendingMeta {
++    actual_role: Option<String>,
+     enqueued_at: Duration,
+     fingerprint: Fingerprint,
+     client_identity: Option<(u32, u64)>,
+@@ -486,6 +503,8 @@ struct DaemonTelemetry {
+     scheduler_trace: Option<SchedulerTrace>,
+     reservation_shadow: Option<ReservationShadow>,
+     shadow_trace: Option<ShadowTrace>,
++    actual_trace: Option<ActualTrace>,
++    experimental_actual_backfill: bool,
+ }
+ 
+ impl DaemonTelemetry {
+@@ -512,6 +531,13 @@ impl DaemonTelemetry {
+                     None
+                 },
+             ),
++            actual_trace: args
++                .actual_backfill_trace
++                .as_deref()
++                .zip(args.actual_backfill_mode.as_deref())
++                .map(|(path, mode)| ActualTrace::start(path, mode))
++                .transpose()?,
++            experimental_actual_backfill: args.experimental_actual_backfill,
+         })
+     }
+ }
+@@ -560,6 +586,7 @@ impl DaemonActor {
+         self.next_request_id = self.next_request_id.saturating_add(1);
+ 
+         let session_id = sanitize_session_id(&payload.session_id);
++        let actual_worktree = payload.worktree_path.clone();
+         let history_slice: Vec<HistoricalRunSample> = self
+             .history
+             .get(&payload.fingerprint)
+@@ -596,6 +623,7 @@ impl DaemonActor {
+         self.pending.insert(
+             req_id,
+             PendingMeta {
++                actual_role: actual_role_from_worktree(&payload.worktree_path),
+                 enqueued_at: now,
+                 fingerprint: payload.fingerprint.clone(),
+                 client_identity: payload.client_identity,
+@@ -608,6 +636,9 @@ impl DaemonActor {
+                 last_notice: None,
+             },
+         );
++        if let Some(trace) = self.telemetry.actual_trace.as_mut() {
++            trace.record_enqueue(req_id, session_id.as_str(), &actual_worktree, now);
++        }
+ 
+         self.state.enqueue(QueuedRequest {
+             request_id: req_id,
+@@ -651,6 +682,7 @@ impl DaemonActor {
+         }
+     }
+ 
++    #[allow(clippy::too_many_lines)]
+     fn run_scheduler_step(&mut self) {
+         let now = self.now_monotonic();
+         self.prune_disconnected_waiters();
+@@ -669,7 +701,13 @@ impl DaemonActor {
+                     });
+             }
+         }
+-        let decisions = self.decide_with_telemetry(now);
++        if let Some(trace) = self.telemetry.actual_trace.as_mut() {
++            trace.record_observation(&self.state, now);
++        }
++        let mut decisions = self.decide_with_telemetry(now);
++        if let Some(decision) = self.experimental_backfill_decision(now) {
++            decisions.push(decision);
++        }
+ 
+         for decision in decisions {
+             match decision {
+@@ -709,6 +747,9 @@ impl DaemonActor {
+                             })
+                             .is_ok()
+                         {
++                            if let Some(trace) = self.telemetry.actual_trace.as_mut() {
++                                trace.record_grant(request_id, &lease_id, now);
++                            }
+                             let shadow_grant = self.shadow_grant(
+                                 &lease_id,
+                                 meta.git_tree_hash.clone(),
+@@ -751,6 +792,31 @@ impl DaemonActor {
+         }
+     }
+ 
++    fn experimental_backfill_decision(&mut self, now: Duration) -> Option<ScheduleDecision> {
++        if !self.telemetry.experimental_actual_backfill {
++            return None;
++        }
++        let candidate = shadow_backfill_candidates(&self.state, &self.cfg, now)
++            .into_iter()
++            .find(|candidate| {
++                matches!(candidate.outcome, ShadowBackfillOutcome::Grant { .. })
++                    && self.pending.contains_key(&candidate.request_id)
++                    && self
++                        .pending
++                        .get(&candidate.request_id)
++                        .is_some_and(|meta| meta.actual_role.as_deref() == Some("C"))
++            })?;
++        let ShadowBackfillOutcome::Grant {
++            workers,
++            reservation_mb,
++        } = candidate.outcome
++        else {
++            return None;
++        };
++        self.state
++            .commit_backfill_candidate(candidate.request_id, workers, reservation_mb, now)
++    }
++
+     fn decide_with_telemetry(&mut self, now: Duration) -> Vec<ScheduleDecision> {
+         let Self {
+             telemetry,
+@@ -1287,6 +1353,10 @@ impl DaemonActor {
+     }
+ 
+     fn finish_report(&mut self, report: ReportPayload) {
++        let now = self.now_monotonic();
++        if let Some(trace) = self.telemetry.actual_trace.as_mut() {
++            trace.record_report(&report.lease_id, report.exit_code, now);
++        }
+         let leased = self.state.release_lease(&report.lease_id);
+         let mut meta = self.active.remove(&report.lease_id);
+         let diagnosis = self.build_diagnosis(&report, leased.as_ref(), meta.as_ref());
+@@ -1695,6 +1765,23 @@ async fn run_scheduler_actor(
+     if let Some(shadow_trace) = actor.telemetry.shadow_trace.take() {
+         shadow_trace.finish().await;
+     }
++    if let Some(actual_trace) = actor.telemetry.actual_trace.take() {
++        let now = actor.now_monotonic();
++        let pending_requests: Vec<u64> = actor.pending.keys().copied().collect();
++        let mut actual_trace = actual_trace;
++        for request_id in pending_requests {
++            actual_trace.record_cancel(request_id, now);
++        }
++        let cleanup = if actor.active.is_empty()
++            && actor.cleanups.is_empty()
++            && actor.unclaimed_handles.is_empty()
++        {
++            "clean"
++        } else {
++            "incomplete"
++        };
++        actual_trace.finish(cleanup);
++    }
+     if let Some(mut shadow) = actor.telemetry.reservation_shadow.take() {
+         for (lease_id, meta) in actor.active {
+             if let Some(grant) = meta.shadow_grant {
+@@ -1716,6 +1803,9 @@ fn dispatch_actor_command(actor: &mut DaemonActor, cmd: ActorCommand) {
+             {
+                 meta.attach_handle(handle);
+                 actor.state.mark_running(&lease_id, now);
++                if let Some(trace) = actor.telemetry.actual_trace.as_mut() {
++                    trace.record_attach(&lease_id, now);
++                }
+                 actor.start_due_cleanups(now);
+             }
+         }
+@@ -1974,6 +2064,14 @@ fn sanitize_session_id(raw: &str) -> SessionId {
+     .unwrap_or_else(|_| SessionId::try_new("cli_default").unwrap_or_else(|_| unreachable!()))
+ }
+ 
++fn actual_role_from_worktree(worktree: &str) -> Option<String> {
++    let role = worktree
++        .trim_end_matches(['/', '\\'])
++        .rsplit(['/', '\\'])
++        .next()?;
++    matches!(role, "A" | "B" | "C").then(|| role.to_owned())
++}
++
+ fn index_discovered_handles(
+     handles: Vec<ContainmentHandle>,
+ ) -> HashMap<LeaseId, ContainmentHandle> {
+diff --git a/crates/tinycorgi/src/cmd/daemon/actor_failure_tests.rs b/crates/tinycorgi/src/cmd/daemon/actor_failure_tests.rs
+index 8d8b6d7..a2d3e91 100644
+--- a/crates/tinycorgi/src/cmd/daemon/actor_failure_tests.rs
++++ b/crates/tinycorgi/src/cmd/daemon/actor_failure_tests.rs
+@@ -50,6 +50,8 @@ impl InprocDaemon {
+                 scheduler_trace: None,
+                 reservation_shadow: None,
+                 shadow_trace: None,
++                actual_trace: None,
++                experimental_actual_backfill: false,
+             },
+         ));
+         let actor_abort = actor.abort_handle();
+@@ -536,6 +538,8 @@ async fn granted_actor() -> (super::DaemonActor, LeaseId) {
+             scheduler_trace: None,
+             reservation_shadow: None,
+             shadow_trace: None,
++            actual_trace: None,
++            experimental_actual_backfill: false,
+         },
+     );
+     let (tmp, _, fingerprint, lock) = actor_failure_inputs();
+diff --git a/crates/tinycorgi/src/cmd/daemon/actual_trace.rs b/crates/tinycorgi/src/cmd/daemon/actual_trace.rs
+new file mode 100644
+index 0000000..5363339
+--- /dev/null
++++ b/crates/tinycorgi/src/cmd/daemon/actual_trace.rs
+@@ -0,0 +1,349 @@
++//! Bounded, opt-in actual-backfill events for the isolated treatment binary.
++//!
++//! This stream is deliberately separate from the production scheduler trace. It records only
++//! benchmark lifecycle facts and scheduler decisions. It is disabled unless the caller supplies
++//! both `--actual-backfill-mode` and `--actual-backfill-trace`.
++
++use std::collections::BTreeMap;
++use std::fs::{File, OpenOptions};
++use std::io::{BufWriter, Write};
++use std::path::Path;
++use std::time::Duration;
++
++use anyhow::{Context, Result};
++use serde_json::{Value, json};
++use tinycorgi_core::scheduler::SchedulerState;
++use tinycorgi_protocol::LeaseId;
++
++const SCHEMA: &str = "tinycorgi.actual-backfill-events.v1";
++const MAX_BYTES: usize = 4 * 1024 * 1024;
++const MAX_RECORDS: usize = 4096;
++
++pub(super) struct ActualTrace {
++    writer: BufWriter<File>,
++    mode: String,
++    bytes: usize,
++    records: usize,
++    truncated: bool,
++    request_roles: BTreeMap<u64, String>,
++    lease_roles: BTreeMap<LeaseId, String>,
++    last_observation_hash: Option<String>,
++}
++
++impl ActualTrace {
++    pub(super) fn start(path: &Path, mode: &str) -> Result<Self> {
++        anyhow::ensure!(
++            matches!(mode, "control" | "treatment"),
++            "invalid actual-backfill mode"
++        );
++        let mut options = OpenOptions::new();
++        options.write(true).create_new(true);
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::OpenOptionsExt;
++            options.mode(0o600);
++        }
++        let file = options
++            .open(path)
++            .with_context(|| format!("create actual backfill trace {}", path.display()))?;
++        let mut trace = Self {
++            writer: BufWriter::new(file),
++            mode: mode.to_owned(),
++            bytes: 0,
++            records: 0,
++            truncated: false,
++            request_roles: BTreeMap::new(),
++            lease_roles: BTreeMap::new(),
++            last_observation_hash: None,
++        };
++        trace.write(&json!({
++            "record": "header",
++            "schema": SCHEMA,
++            "mode": mode,
++            "source": "daemon",
++        }))?;
++        Ok(trace)
++    }
++
++    fn write(&mut self, value: &Value) -> Result<()> {
++        self.write_inner(value, false)
++    }
++
++    fn write_inner(&mut self, value: &Value, force: bool) -> Result<()> {
++        if self.truncated && !force {
++            return Ok(());
++        }
++        if self.records >= MAX_RECORDS {
++            self.truncated = true;
++            return Ok(());
++        }
++        let line = serde_json::to_vec(&value)?;
++        if self.bytes.saturating_add(line.len() + 1) > MAX_BYTES {
++            self.truncated = true;
++            return Ok(());
++        }
++        self.writer.write_all(&line)?;
++        self.writer.write_all(b"\n")?;
++        self.writer.flush()?;
++        self.bytes = self.bytes.saturating_add(line.len() + 1);
++        self.records = self.records.saturating_add(1);
++        Ok(())
++    }
++
++    pub(super) fn record_enqueue(
++        &mut self,
++        request_id: u64,
++        session: &str,
++        worktree: &str,
++        now: Duration,
++    ) {
++        let Some(role) = role_for_context(session, worktree) else {
++            return;
++        };
++        self.request_roles.insert(request_id, role.clone());
++        let _ = self.write(&json!({
++            "record": "enqueue",
++            "role": role,
++            "request_id": request_id,
++            "worktree": worktree,
++            "at_us": now.as_micros(),
++        }));
++    }
++
++    pub(super) fn record_observation(&mut self, state: &SchedulerState, now: Duration) {
++        let a_running = state.running.values().any(|lease| {
++            self.lease_roles.get(&lease.lease_id).map(String::as_str) == Some("A")
++                && lease
++                    .locks
++                    .iter()
++                    .any(|lock| lock.as_str() == "host:contention")
++        });
++        let mut b_waiting = false;
++        let mut c_candidate = false;
++        let mut b_request = None;
++        let mut c_request = None;
++        for queue in state.session_queues.values() {
++            for request in queue {
++                match self
++                    .request_roles
++                    .get(&request.request_id)
++                    .map(String::as_str)
++                {
++                    Some("B") => {
++                        b_waiting = true;
++                        b_request = Some(request.request_id);
++                    }
++                    Some("C") => {
++                        c_candidate = true;
++                        c_request = Some(request.request_id);
++                    }
++                    _ => {}
++                }
++            }
++        }
++        if !(a_running && b_waiting && c_candidate) {
++            return;
++        }
++        let state_hash = state_hash(state);
++        if self.last_observation_hash.as_deref() == Some(state_hash.as_str()) {
++            return;
++        }
++        self.last_observation_hash = Some(state_hash.clone());
++        let _ = self.write(&json!({
++            "record": "observation",
++            "at_us": now.as_micros(),
++            "a_lifecycle": "Running",
++            "a_lock": "host:contention",
++            "b_waiting": true,
++            "b_request_id": b_request,
++            "c_candidate": true,
++            "c_request_id": c_request,
++            "mode": self.mode.clone(),
++            "state_hash": state_hash,
++        }));
++    }
++
++    pub(super) fn record_grant(&mut self, request_id: u64, lease_id: &LeaseId, now: Duration) {
++        let Some(role) = self.request_roles.get(&request_id).cloned() else {
++            return;
++        };
++        self.lease_roles.insert(lease_id.clone(), role.clone());
++        let _ = self.write(&json!({
++            "record": "actual_grant",
++            "role": role,
++            "request_id": request_id,
++            "lease_id": lease_id,
++            "at_us": now.as_micros(),
++        }));
++    }
++
++    pub(super) fn record_attach(&mut self, lease_id: &LeaseId, now: Duration) {
++        let Some(role) = self.lease_roles.get(lease_id) else {
++            return;
++        };
++        let _ = self.write(&json!({
++            "record": "process_start",
++            "role": role,
++            "lease_id": lease_id,
++            "at_us": now.as_micros(),
++        }));
++    }
++
++    pub(super) fn record_report(
++        &mut self,
++        lease_id: &LeaseId,
++        exit_code: Option<i32>,
++        now: Duration,
++    ) {
++        let Some(role) = self.lease_roles.get(lease_id) else {
++            return;
++        };
++        let _ = self.write(&json!({
++            "record": "finish",
++            "role": role,
++            "lease_id": lease_id,
++            "exit_code": exit_code,
++            "at_us": now.as_micros(),
++            "cleanup": "pending",
++        }));
++    }
++
++    pub(super) fn record_cancel(&mut self, request_id: u64, now: Duration) {
++        let Some(role) = self.request_roles.get(&request_id) else {
++            return;
++        };
++        let _ = self.write(&json!({
++            "record": "cancel",
++            "role": role,
++            "request_id": request_id,
++            "at_us": now.as_micros(),
++        }));
++    }
++
++    pub(super) fn finish(mut self, cleanup: &str) {
++        let _ = self.write_inner(
++            &json!({
++                "record": "end",
++                "truncated": self.truncated,
++                "cleanup": cleanup,
++            }),
++            true,
++        );
++        let _ = self.writer.flush();
++    }
++}
++
++fn role_for_context(session: &str, worktree: &str) -> Option<String> {
++    let path_role = worktree
++        .trim_end_matches(['/', '\\'])
++        .rsplit(['/', '\\'])
++        .next()
++        .filter(|role| matches!(*role, "A" | "B" | "C"));
++    path_role
++        .or_else(|| {
++            session
++                .rsplit('-')
++                .next()
++                .filter(|role| matches!(*role, "A" | "B" | "C"))
++        })
++        .map(str::to_owned)
++}
++
++fn state_hash(state: &SchedulerState) -> String {
++    let bytes = serde_json::to_vec(state).unwrap_or_default();
++    sha256_hex(&bytes)
++}
++
++#[allow(clippy::many_single_char_names, clippy::unreadable_literal)]
++fn sha256_hex(input: &[u8]) -> String {
++    const K: [u32; 64] = [
++        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
++        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
++        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
++        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
++        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
++        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
++        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
++        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
++        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
++        0xc67178f2,
++    ];
++    let mut message = input.to_vec();
++    let bit_len = (message.len() as u64).saturating_mul(8);
++    message.push(0x80);
++    while message.len() % 64 != 56 {
++        message.push(0);
++    }
++    message.extend_from_slice(&bit_len.to_be_bytes());
++    let mut h = [
++        0x6a09e667u32,
++        0xbb67ae85,
++        0x3c6ef372,
++        0xa54ff53a,
++        0x510e527f,
++        0x9b05688c,
++        0x1f83d9ab,
++        0x5be0cd19,
++    ];
++    for chunk in message.chunks_exact(64) {
++        let mut w = [0u32; 64];
++        for (index, bytes) in chunk.chunks_exact(4).take(16).enumerate() {
++            w[index] = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
++        }
++        for index in 16..64 {
++            let s0 = w[index - 15].rotate_right(7)
++                ^ w[index - 15].rotate_right(18)
++                ^ (w[index - 15] >> 3);
++            let s1 = w[index - 2].rotate_right(17)
++                ^ w[index - 2].rotate_right(19)
++                ^ (w[index - 2] >> 10);
++            w[index] = w[index - 16]
++                .wrapping_add(s0)
++                .wrapping_add(w[index - 7])
++                .wrapping_add(s1);
++        }
++        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
++        for index in 0..64 {
++            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
++            let choice = (e & f) ^ ((!e) & g);
++            let temp1 = hh
++                .wrapping_add(s1)
++                .wrapping_add(choice)
++                .wrapping_add(K[index])
++                .wrapping_add(w[index]);
++            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
++            let majority = (a & b) ^ (a & c) ^ (b & c);
++            let temp2 = s0.wrapping_add(majority);
++            hh = g;
++            g = f;
++            f = e;
++            e = d.wrapping_add(temp1);
++            d = c;
++            c = b;
++            b = a;
++            a = temp1.wrapping_add(temp2);
++        }
++        h[0] = h[0].wrapping_add(a);
++        h[1] = h[1].wrapping_add(b);
++        h[2] = h[2].wrapping_add(c);
++        h[3] = h[3].wrapping_add(d);
++        h[4] = h[4].wrapping_add(e);
++        h[5] = h[5].wrapping_add(f);
++        h[6] = h[6].wrapping_add(g);
++        h[7] = h[7].wrapping_add(hh);
++    }
++    h.iter().map(|word| format!("{word:08x}")).collect()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::sha256_hex;
++
++    #[test]
++    fn sha256_matches_standard_vector() {
++        assert_eq!(
++            sha256_hex(b"abc"),
++            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
++        );
++    }
++}
+diff --git a/crates/tinycorgi/src/cmd/daemon/shadow_trace.rs b/crates/tinycorgi/src/cmd/daemon/shadow_trace.rs
+index d384822..c46cad9 100644
+--- a/crates/tinycorgi/src/cmd/daemon/shadow_trace.rs
++++ b/crates/tinycorgi/src/cmd/daemon/shadow_trace.rs
+@@ -476,6 +476,9 @@ mod tests {
+             shadow_trace: None,
+             reservation_shadow: None,
+             reservation_shadow_profile: None,
++            experimental_actual_backfill: false,
++            actual_backfill_trace: None,
++            actual_backfill_mode: None,
+         };
+         let telemetry = DaemonTelemetry::start(&args, &cfg)?;
+         assert!(telemetry.shadow_trace.is_none());
+@@ -773,6 +776,8 @@ mod tests {
+                 scheduler_trace: None,
+                 reservation_shadow: None,
+                 shadow_trace: Some(shadow),
++                actual_trace: None,
++                experimental_actual_backfill: false,
+             },
+         );
+         // This fixture starts after reconciliation, with no prior leases to recover.
+@@ -862,6 +867,8 @@ mod tests {
+                 scheduler_trace: None,
+                 reservation_shadow: None,
+                 shadow_trace: Some(shadow),
++                actual_trace: None,
++                experimental_actual_backfill: false,
+             },
+         );
+         // This fixture starts after reconciliation, with no prior leases to recover.
+@@ -930,6 +937,8 @@ mod tests {
+                 scheduler_trace: None,
+                 reservation_shadow: None,
+                 shadow_trace: Some(shadow),
++                actual_trace: None,
++                experimental_actual_backfill: false,
+             },
+         );
+         let lease_id = LeaseId::try_new("tc_reannounced_1")?;

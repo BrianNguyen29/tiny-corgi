@@ -1,0 +1,295 @@
+name: Actual backfill pilot reference
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      TINYCORGI_SLICE: tinycorgi_actual_backfill_reference.slice
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare the VM and verify the shared cgroup
+        shell: bash
+        run: |
+          systemd-detect-virt --vm
+          test "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs
+          test "$(nproc)" -ge 4
+          awk '/MemTotal:/ {
+              seen = 1
+              if ($2 < 14 * 1024 * 1024) exit 1
+          } END { if (!seen) exit 1 }' /proc/meminfo
+          if ! awk '/SwapTotal:/ { exit !($2 >= 2048 * 1024) }' \
+              /proc/meminfo; then
+              swap_file="$RUNNER_TEMP/actual-backfill.swap"
+              (umask 077; fallocate -l 3G "$swap_file")
+              sudo mkswap "$swap_file"
+              sudo swapon "$swap_file"
+          fi
+          sudo loginctl enable-linger "$(id -un)"
+          sudo systemctl start "user@$(id -u).service"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          unit_dir="$XDG_RUNTIME_DIR/systemd/user"
+          mkdir -p "$unit_dir"
+          {
+              printf '[Slice]\n'
+              printf 'MemoryHigh=infinity\n'
+              printf 'MemoryMax=9600M\n'
+              printf 'MemorySwapMax=2048M\n'
+          } > "$unit_dir/$TINYCORGI_SLICE"
+          systemctl --user daemon-reload
+          systemctl --user start "$TINYCORGI_SLICE"
+          group="$(systemctl --user show \
+              --property=ControlGroup --value "$TINYCORGI_SLICE")"
+          scope="/sys/fs/cgroup$group"
+          test "$(<"$scope/memory.high")" = max
+          test "$(<"$scope/memory.max")" = 10066329600
+          test "$(<"$scope/memory.swap.max")" = 2147483648
+          {
+              echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR"
+              echo "DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS"
+              echo "SHARED_SLICE=$scope"
+          } >> "$GITHUB_ENV"
+      - name: Verify clean pinned source and prepare isolated patched worktrees
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="$GITHUB_SHA"
+          workspace="$GITHUB_WORKSPACE"
+          temp="$RUNNER_TEMP"
+          patch="$workspace/bench/tinycorgi-bench/patches"
+          patch="$patch/actual-backfill-rust.patch"
+          test "$(git -C "$workspace" rev-parse HEAD)" = "$base"
+          test -z "$(git -C "$workspace" status \
+            --porcelain --untracked-files=no)"
+          test -f "$patch"
+          rm -rf "$temp/actual-source" "$temp/actual-bin"
+          rm -rf "$temp/actual-target"
+          mkdir -p "$temp/actual-source"
+          for arm in control treatment; do
+            src_dir="$temp/actual-source/$arm"
+            git -C "$workspace" worktree add --detach "$src_dir" "$base"
+            git -C "$src_dir" apply --check "$patch"
+            git -C "$src_dir" apply "$patch"
+          done
+          test -z "$(git -C "$workspace" status \
+            --porcelain --untracked-files=no)"
+          sha256sum "$patch" > "$temp/actual-patch.sha256"
+      - name: Build control and treatment binaries separately
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp="$RUNNER_TEMP"
+          mkdir -p "$temp/actual-bin/control"
+          mkdir -p "$temp/actual-bin/treatment"
+          for arm in control treatment; do
+            CARGO_TARGET_DIR="$temp/actual-target/$arm" \
+              cargo build --release --locked \
+              --manifest-path "$temp/actual-source/$arm/Cargo.toml" \
+              -p tinycorgi --bin tinycorgi
+            cp "$temp/actual-target/$arm/release/tinycorgi" \
+              "$temp/actual-bin/$arm/tinycorgi"
+          done
+          sha256sum "$temp/actual-bin/control/tinycorgi" \
+            "$temp/actual-bin/treatment/tinycorgi" \
+            > "$temp/actual-binaries.sha256"
+      - name: Run one actual-backfill pilot
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp="$RUNNER_TEMP"
+          workspace="$GITHUB_WORKSPACE"
+          script=bench/tinycorgi-bench/scripts/actual-backfill.py
+          results="$temp/actual-results"
+          rm -rf "$results"
+          set +e
+          python3 -B "$script" run-pilot \
+            --out "$results" \
+            --control-binary "$temp/actual-bin/control/tinycorgi" \
+            --treatment-binary "$temp/actual-bin/treatment/tinycorgi" \
+            --source "$workspace" \
+            --experimental-actual-backfill \
+            > "$temp/pilot.json" 2> "$temp/pilot.stderr"
+          rc=$?
+          set -e
+          printf '%s\n' "$rc" > "$temp/pilot.exit"
+      - name: Assemble sanitized evidence
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import os
+          import shutil
+          from pathlib import Path
+
+          temp = Path(os.environ["RUNNER_TEMP"])
+          workspace = Path(os.environ["GITHUB_WORKSPACE"])
+          source = temp / "actual-results"
+          dest = temp / "actual-evidence"
+          if dest.exists():
+              shutil.rmtree(dest)
+          dest.mkdir(parents=True, mode=0o700)
+          replacements = [
+              (str(temp), "<RUNNER_TEMP>"),
+              (str(workspace), "<GITHUB_WORKSPACE>"),
+              (str(Path.home()), "<HOME>"),
+          ]
+
+          def sanitize(text):
+              for old, new in replacements:
+                  text = text.replace(old, new)
+              return text
+
+          def read_bounded(src, limit):
+              try:
+                  with src.open("rb") as stream:
+                      return stream.read(limit + 1)
+              except OSError:
+                  return None
+
+          def copy_text(src, dst, limit=8 * 1024 * 1024):
+              data = read_bounded(src, limit)
+              if data is None or len(data) > limit:
+                  return
+              try:
+                  text = data.decode("utf-8")
+              except UnicodeDecodeError:
+                  return
+              dst.parent.mkdir(parents=True, exist_ok=True)
+              dst.write_text(sanitize(text), encoding="utf-8")
+
+          def copy_tail(src, dst, limit=8192):
+              try:
+                  with src.open("rb") as stream:
+                      stream.seek(0, os.SEEK_END)
+                      size = stream.tell()
+                      stream.seek(max(0, size - limit))
+                      data = stream.read(limit + 1)
+              except OSError:
+                  return
+              if not data:
+                  return
+              text = data[-limit:].decode("utf-8", errors="replace")
+              dst.parent.mkdir(parents=True, exist_ok=True)
+              dst.write_text(sanitize(text), encoding="utf-8")
+
+          copy_text(temp / "pilot.json", dest / "pilot.json")
+          copy_text(temp / "pilot.stderr", dest / "pilot.stderr.log")
+          copy_text(source / "manifest.json", dest / "manifest.json")
+          exit_data = read_bounded(temp / "pilot.exit", 64)
+          failed = exit_data is None
+          if not failed:
+              failed = (
+                  exit_data.decode("ascii", "replace").strip() != "0"
+              )
+          arm_names = (
+              "config.toml",
+              "actual-events.jsonl",
+              "actual-trace.jsonl",
+              "shadow.jsonl",
+              "result.json",
+              "A.json",
+              "B.json",
+              "C.json",
+          )
+          for arm in ("control", "treatment"):
+              base = source / arm
+              if not base.is_dir():
+                  continue
+              for name in arm_names:
+                  copy_text(base / name, dest / arm / name)
+              if not failed:
+                  continue
+              for name in ("daemon.log", "A.log", "B.log", "C.log"):
+                  dst = dest / arm / "logs" / (name + ".tail")
+                  copy_tail(base / name, dst)
+          PY
+          temp="$RUNNER_TEMP"
+          workspace="$GITHUB_WORKSPACE"
+          source_ref="$(git -C "$workspace" rev-parse HEAD \
+            2>/dev/null || printf unavailable)"
+          source_tree="$(git -C "$workspace" rev-parse 'HEAD^{tree}' \
+            2>/dev/null || printf unavailable)"
+          pilot_exit="$(cat "$temp/pilot.exit" 2>/dev/null ||
+            printf not-run)"
+          score_exit="$(cat "$temp/score.exit" 2>/dev/null ||
+            printf not-run)"
+          {
+            printf 'source_ref=%s\n' "$source_ref"
+            printf 'source_tree=%s\n' "$source_tree"
+            printf 'pilot_exit=%s\n' "$pilot_exit"
+            printf 'score_exit=%s\n' "$score_exit"
+            uname -sr
+            printf 'nproc=%s\n' "$(nproc)"
+            awk '/^(MemTotal|SwapTotal):/' /proc/meminfo || true
+            rustc -Vv 2>/dev/null || true
+            if [ -f "$temp/actual-patch.sha256" ]; then
+              cat "$temp/actual-patch.sha256"
+            fi
+            if [ -f "$temp/actual-binaries.sha256" ]; then
+              cat "$temp/actual-binaries.sha256"
+            fi
+          } | sed \
+            -e "s|$temp|<RUNNER_TEMP>|g" \
+            -e "s|$workspace|<GITHUB_WORKSPACE>|g" \
+            > "$temp/actual-evidence/provenance.txt"
+      - name: Score sanitized pilot evidence
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp="$RUNNER_TEMP"
+          script=bench/tinycorgi-bench/scripts/actual-backfill.py
+          evidence="$temp/actual-evidence"
+          set +e
+          python3 -B "$script" score "$evidence" \
+            --json-out "$evidence/score.json" \
+            > "$temp/score.stdout" 2> "$temp/score.stderr"
+          rc=$?
+          set -e
+          printf '%s\n' "$rc" > "$temp/score.exit"
+          printf 'score_exit=%s\n' "$rc" >> "$evidence/provenance.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: actual-backfill-pilot
+          path: ${{ runner.temp }}/actual-evidence/**
+          retention-days: 7
+          if-no-files-found: error
+      - name: Stop the reference slice
+        if: always() && env.SHARED_SLICE != ''
+        shell: bash
+        run: systemctl --user stop "$TINYCORGI_SLICE"
+      - name: Verify pilot and score verdict
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp="$RUNNER_TEMP"
+          pilot_exit="$(cat "$temp/pilot.exit" 2>/dev/null ||
+            printf missing)"
+          score_exit="$(cat "$temp/score.exit" 2>/dev/null ||
+            printf missing)"
+          test "$pilot_exit" = "0"
+          test "$score_exit" = "0"
+          test -s "$temp/actual-evidence/score.json"
+          python3 -B - "$temp/actual-evidence/score.json" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as stream:
+              value = json.load(stream)
+          assert value["status"] == "COMPLETE", value.get("status")
+          assert value["backfill_canary"] == "no-go"
+          assert value["production_admission_changed"] is False
+          print("actual-backfill pilot COMPLETE with backfill_canary=no-go")
+          PY
