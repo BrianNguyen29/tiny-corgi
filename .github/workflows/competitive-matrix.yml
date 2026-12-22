@@ -229,12 +229,21 @@ jobs:
           test "$ROUNDS" -ge 6
           test "$ROUNDS" -le 20
           matrix="$RUNNER_TEMP/competitive-matrix"
+          mkdir -p "$matrix"
+          host_config="$matrix/host.toml"
+          test ! -e "$host_config"
+          umask 077
+          cat > "$host_config" <<'TOML'
+          [policy]
+          monitor_host_pressure=true
+          TOML
           for history in cold warm; do
             out="$matrix/$history"
             test ! -e "$out"
             set +e
             python3 -B bench/tinycorgi-bench/scripts/competitive.py \
               --binary "$TINYCORGI_BINARY" \
+              --config "$host_config" \
               --coreslot "$CORESLOT_BINARY" \
               --scenario "$BENCH_SCENARIO" \
               --history "$history" \
