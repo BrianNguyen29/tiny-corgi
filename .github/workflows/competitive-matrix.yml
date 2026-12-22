@@ -235,8 +235,8 @@ jobs:
           umask 077
           cat > "$host_config" <<'TOML'
           [host]
-          memory_reserve_mb=4096
-          unknown_job_mb=1024
+          memory_reserve_mb=128
+          unknown_job_mb=128
           default_max_workers=2
           [policy]
           monitor_host_pressure=true

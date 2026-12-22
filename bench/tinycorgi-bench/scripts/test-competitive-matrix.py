@@ -498,12 +498,12 @@ class CompetitiveMatrixTest(unittest.TestCase):
         self.assertIn("for history in cold warm", text)
         self.assertIn('host_config="$matrix/host.toml"', text)
         self.assertIn("[host]", text)
-        self.assertIn("memory_reserve_mb=4096", text)
-        self.assertIn("unknown_job_mb=1024", text)
+        self.assertIn("memory_reserve_mb=128", text)
+        self.assertIn("unknown_job_mb=128", text)
         self.assertIn("default_max_workers=2", text)
         self.assertRegex(
             text,
-            r"\[host\]\s*\n\s*memory_reserve_mb=4096\s*\n\s*unknown_job_mb=1024"
+            r"\[host\]\s*\n\s*memory_reserve_mb=128\s*\n\s*unknown_job_mb=128"
             r"\s*\n\s*default_max_workers=2",
         )
         self.assertRegex(text, r"\[policy\]\s*\n\s*monitor_host_pressure=true")
