@@ -67,12 +67,14 @@ pub(super) fn locate_real_runner(name: &str, executable: &Path) -> anyhow::Resul
     let identity = file_identity(executable)
         .with_context(|| format!("inspect current executable {}", executable.display()))?;
     let suffixes = pathext_suffixes(std::env::var_os("PATHEXT").as_deref());
+    let candidates = pathext_candidates(name, &suffixes);
     for directory in path_directories() {
-        for candidate_name in pathext_candidates(name, &suffixes) {
+        for candidate_name in &candidates {
             let candidate = directory.join(candidate_name);
-            if candidate != executable
-                && file_identity(&candidate).is_ok_and(|file| file != identity)
-            {
+            if candidate == executable || matches!(candidate.try_exists(), Ok(false)) {
+                continue;
+            }
+            if file_identity(&candidate).is_ok_and(|file| file != identity) {
                 return Ok(with_runner_filename_case(candidate));
             }
         }
