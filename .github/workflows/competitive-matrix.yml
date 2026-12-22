@@ -252,8 +252,8 @@ jobs:
               --scenario "$BENCH_SCENARIO" \
               --history "$history" \
               --rounds "$ROUNDS" \
-              --iterations 200000000 \
-              --interval-ms 25 \
+              --iterations 10000000 \
+              --interval-ms 100 \
               --settle-secs 10 \
               --out "$out"
             rc=$?
