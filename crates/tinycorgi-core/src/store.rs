@@ -1008,12 +1008,7 @@ mod tests {
         assert_eq!(got_diag.execution.duration_ms, 450);
     }
 
-    #[test]
-    fn efficiency_uses_filtered_observations_and_preserves_unknowns() {
-        let tmp = TempDir::new().expect("tempdir");
-        let store = HistoryStore::open_or_recover(&tmp.path().join("history.db"))
-            .expect("open history")
-            .store;
+    fn seed_efficiency_history(store: &HistoryStore) {
         for i in 0..=102i64 {
             let id = format!("tc_stats_{i}");
             let session = if i == 102 { "other" } else { "s_store" };
@@ -1098,6 +1093,15 @@ mod tests {
                 [r#"{"execution":{"queue_ms":true,"reservation_mb":"1024","measurements":{"reclaim_confirmed":1,"cpu_usage_usec":-1}}}"#],
             )
             .expect("invalid telemetry");
+    }
+
+    #[test]
+    fn efficiency_uses_filtered_observations_and_preserves_unknowns() {
+        let tmp = TempDir::new().expect("tempdir");
+        let store = HistoryStore::open_or_recover(&tmp.path().join("history.db"))
+            .expect("open history")
+            .store;
+        seed_efficiency_history(&store);
         let query = |since| {
             store
                 .detailed_stats(since, Some("s_store"), Some("cargo"), false, true)
