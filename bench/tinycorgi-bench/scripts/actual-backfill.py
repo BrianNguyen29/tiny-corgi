@@ -746,6 +746,13 @@ def wait_until(check, timeout):
         time.sleep(0.02)
 
 
+def _cpuset_text(group, affinity):
+    try:
+        return (group / "cpuset.cpus.effective").read_text().strip()
+    except FileNotFoundError:
+        return ",".join(str(cpu) for cpu in sorted(affinity))
+
+
 def native_slice():
     if (
         platform.system() != "Linux"
@@ -769,11 +776,12 @@ def native_slice():
         quota, period = (parent / "cpu.max").read_text().split()
         if quota != "max" and int(quota) < 4 * int(period):
             raise IncompleteError("CPU quota below four")
+    affinity = os.sched_getaffinity(0)
     cpus = set()
-    for part in (group / "cpuset.cpus.effective").read_text().strip().split(","):
+    for part in _cpuset_text(group, affinity).split(","):
         bounds = part.split("-")
         cpus.update(range(int(bounds[0]), int(bounds[-1]) + 1))
-    if len(cpus.intersection(os.sched_getaffinity(0))) < 4:
+    if len(cpus.intersection(affinity)) < 4:
         raise IncompleteError("slice cpuset below four")
     return group
 
@@ -942,14 +950,15 @@ def record_host(root, manifest, group, source):
         raise IncompleteError("instrumented checkout has tracked changes")
     host = manifest["host"]
     host["kind"] = "native"
+    affinity = sorted(os.sched_getaffinity(0))
     host.update(
         source_ref=ref,
         source_tree=tree,
         rustc=output("rustc", "-Vv"),
         image=os.environ.get("ImageVersion", platform.platform()),
-        affinity=sorted(os.sched_getaffinity(0)),
+        affinity=affinity,
         cpu_max=(group / "cpu.max").read_text().strip(),
-        cpuset=(group / "cpuset.cpus.effective").read_text().strip(),
+        cpuset=_cpuset_text(group, affinity),
         memory_max=(group / "memory.max").read_text().strip(),
         swap_max=(group / "memory.swap.max").read_text().strip(),
         meminfo=[

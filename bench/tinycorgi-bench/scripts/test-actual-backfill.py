@@ -6,9 +6,11 @@ import unittest
 import subprocess
 import sys
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).with_name("actual-backfill.py")
 MODULE = runpy.run_path(str(SCRIPT))
+GLOBALS = MODULE["native_slice"].__globals__
 
 
 def write_evidence(root):
@@ -385,6 +387,195 @@ class ActualBackfillTest(unittest.TestCase):
             "control", lambda jobs, step, end: jobs["A"].update(orphan_processes=1)
         )
         self.assertEqual(invoke("score", self.root), (1, "FAIL"))
+
+
+def fake_path_type(files):
+    class FakePath:
+        def __init__(self, value):
+            self.path = value.path if isinstance(value, FakePath) else str(value)
+
+        @property
+        def name(self):
+            return self.path.rstrip("/").rsplit("/", 1)[-1]
+
+        def resolve(self, strict=False):
+            return self
+
+        def is_relative_to(self, other):
+            other_path = other.path if isinstance(other, FakePath) else str(other)
+            return self.path == other_path or self.path.startswith(
+                other_path.rstrip("/") + "/"
+            )
+
+        def __truediv__(self, child):
+            return FakePath(self.path.rstrip("/") + "/" + str(child))
+
+        def read_text(self):
+            if self.path not in files:
+                raise FileNotFoundError(self.path)
+            return files[self.path]
+
+        @property
+        def parents(self):
+            parts = [part for part in self.path.strip("/").split("/") if part]
+            return tuple(
+                FakePath("/" + "/".join(parts[:index]))
+                for index in range(len(parts) - 1, 0, -1)
+            )
+
+        def __eq__(self, other):
+            return isinstance(other, FakePath) and self.path == other.path
+
+        def __str__(self):
+            return self.path
+
+    return FakePath
+
+
+class NativeHostTest(unittest.TestCase):
+    GROUP = "/sys/fs/cgroup/user.slice/tinycorgi_test.slice"
+
+    def slice_files(self):
+        return {
+            f"{self.GROUP}/memory.max": "10066329600",
+            f"{self.GROUP}/memory.swap.max": "2147483648",
+            f"{self.GROUP}/cpu.max": "max 100000",
+            "/sys/fs/cgroup/user.slice/cpu.max": "max 100000",
+        }
+
+    def native_globals(self, files, affinity, env, release="6.8.0"):
+        fake_os = mock.Mock()
+        fake_os.environ = env
+        fake_os.sched_getaffinity.return_value = set(affinity)
+        fake_platform = mock.Mock()
+        fake_platform.system.return_value = "Linux"
+        fake_platform.release.return_value = release
+        return mock.patch.dict(
+            GLOBALS,
+            {"Path": fake_path_type(files), "os": fake_os, "platform": fake_platform},
+        )
+
+    def native_env(self):
+        return {
+            "TINYCORGI_SLICE": "tinycorgi_test.slice",
+            "SHARED_SLICE": self.GROUP,
+        }
+
+    def test_native_slice_missing_cpuset_uses_host_affinity(self):
+        with self.native_globals(
+            self.slice_files(), {0, 1, 2, 3}, self.native_env()
+        ):
+            group = MODULE["native_slice"]()
+            self.assertEqual(str(group), self.GROUP)
+
+    def test_native_slice_missing_cpuset_rejects_low_affinity(self):
+        with self.native_globals(self.slice_files(), {0, 1, 2}, self.native_env()):
+            with self.assertRaisesRegex(
+                MODULE["IncompleteError"], "slice cpuset below four"
+            ):
+                MODULE["native_slice"]()
+
+    def test_native_slice_present_cpuset_still_limits_effective_cpus(self):
+        files = self.slice_files()
+        files[f"{self.GROUP}/cpuset.cpus.effective"] = "0-1"
+        with self.native_globals(files, {0, 1, 2, 3}, self.native_env()):
+            with self.assertRaisesRegex(
+                MODULE["IncompleteError"], "slice cpuset below four"
+            ):
+                MODULE["native_slice"]()
+
+    def test_native_slice_missing_cpuset_keeps_limits_and_wsl_rejection(self):
+        env = self.native_env()
+        memory_files = self.slice_files()
+        memory_files[f"{self.GROUP}/memory.max"] = "100"
+        with self.native_globals(memory_files, {0, 1, 2, 3}, env):
+            with self.assertRaisesRegex(MODULE["IncompleteError"], "RAM and 2048"):
+                MODULE["native_slice"]()
+
+        cpu_files = self.slice_files()
+        cpu_files["/sys/fs/cgroup/user.slice/cpu.max"] = "100000 100000"
+        with self.native_globals(cpu_files, {0, 1, 2, 3}, env):
+            with self.assertRaisesRegex(MODULE["IncompleteError"], "CPU quota below four"):
+                MODULE["native_slice"]()
+
+        with self.native_globals(
+            self.slice_files(),
+            {0, 1, 2, 3},
+            env,
+            release="6.8.0-microsoft-standard-WSL2",
+        ):
+            with self.assertRaisesRegex(MODULE["IncompleteError"], "outside WSL"):
+                MODULE["native_slice"]()
+
+    def record_host_with(self, cpuset=None):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        base = Path(temp.name)
+        root = base / "evidence"
+        root.mkdir()
+        group = base / "group"
+        group.mkdir()
+        (group / "cpu.max").write_text("max 100000\n")
+        (group / "memory.max").write_text("10066329600\n")
+        (group / "memory.swap.max").write_text("2147483648\n")
+        if cpuset is not None:
+            (group / "cpuset.cpus.effective").write_text(cpuset)
+        source = base / "source"
+        source.mkdir()
+        manifest = {
+            "host": {},
+            "arms": {
+                "control": {"binary": "/fake/control"},
+                "treatment": {"binary": "/fake/treatment"},
+            },
+        }
+
+        def check_output(command, text=True, timeout=10, cwd=None):
+            if command == ("git", "rev-parse", "HEAD"):
+                return "a" * 40
+            if command == ("git", "rev-parse", "HEAD^{tree}"):
+                return "b" * 40
+            if command[:3] == ("git", "status", "--porcelain"):
+                return ""
+            if command == ("rustc", "-Vv"):
+                return "rustc 1.0\nhost: test"
+            if command[1:] == ("--version",):
+                return "tinycorgi 1.0"
+            if command[1:] == ("daemon", "--help"):
+                return "--actual-backfill-trace"
+            if command[1:] == ("doctor", "--smoke", "--json"):
+                return json.dumps(
+                    {
+                        "capability_level": "L3 Contain",
+                        "status": "passed",
+                        "lease_verified": True,
+                        "cleanup_verified": True,
+                    }
+                )
+            raise AssertionError(f"unexpected command: {command}")
+
+        fake_os = mock.Mock()
+        fake_os.environ = {"ImageVersion": "test-image"}
+        fake_os.sched_getaffinity.return_value = {0, 1, 2, 3}
+        fake_subprocess = mock.Mock()
+        fake_subprocess.check_output.side_effect = check_output
+        with mock.patch.dict(
+            GLOBALS, {"os": fake_os, "subprocess": fake_subprocess}
+        ):
+            MODULE["record_host"](root, manifest, group, source)
+        return json.loads((root / "manifest.json").read_text())
+
+    def test_record_host_missing_cpuset_records_host_affinity(self):
+        saved = self.record_host_with()
+        self.assertEqual(saved["host"]["affinity"], [0, 1, 2, 3])
+        self.assertEqual(saved["host"]["cpuset"], "0,1,2,3")
+        self.assertEqual(saved["host"]["cpu_max"], "max 100000")
+        self.assertEqual(saved["host"]["memory_max"], "10066329600")
+        self.assertEqual(saved["host"]["swap_max"], "2147483648")
+
+    def test_record_host_present_cpuset_records_file_content(self):
+        saved = self.record_host_with("2-5\n")
+        self.assertEqual(saved["host"]["cpuset"], "2-5")
 
 
 if __name__ == "__main__":

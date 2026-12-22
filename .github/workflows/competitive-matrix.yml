@@ -1,0 +1,310 @@
+name: Competitive benchmark matrix
+
+on:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: Paired rounds per cold and warm history (minimum 6)
+        required: true
+        type: choice
+        default: '6'
+        options:
+          - '6'
+          - '8'
+          - '10'
+          - '12'
+
+permissions:
+  contents: read
+
+env:
+  TC_BENCH_GUARD: '1'
+  BENCH_SCENARIO: W1
+  CORESLOT_REPOSITORY: core-slot/coreslot
+  CORESLOT_SHORT_SHA: 08c2a37
+  CORESLOT_FULL_SHA: 08c2a37f7d29f07d1d8421c3b3d0919261db4b09
+  TINYCORGI_BINARY: ${{ github.workspace }}/target/release/tinycorgi
+
+jobs:
+  matrix:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Verify hosted Ubuntu runner and prepare the guarded user manager
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_OS:-}" = "Linux"
+          test "${RUNNER_ENVIRONMENT:-}" = "github-hosted"
+          test "${ImageOS:-}" = "ubuntu24"
+          grep -qx 'ID=ubuntu' /etc/os-release
+          grep -qx 'VERSION_ID="24.04"' /etc/os-release
+          if uname -a | grep -Eiq 'microsoft|wsl'; then
+            echo 'WSL2 is not eligible for the hosted matrix' >&2
+            exit 3
+          fi
+          test "$(stat -fc %T /sys/fs/cgroup)" = "cgroup2fs"
+          test "$(nproc)" -ge 4
+          awk '/MemTotal:/ { exit !($2 >= 12 * 1024 * 1024) }' /proc/meminfo
+          if ! awk '/SwapTotal:/ { exit !($2 >= 2097152) }' /proc/meminfo; then
+            swap_file="$RUNNER_TEMP/competitive.swap"
+            test ! -e "$swap_file"
+            (umask 077; fallocate -l 3G "$swap_file")
+            sudo mkswap "$swap_file"
+            sudo swapon "$swap_file"
+          fi
+          runtime_dir="/run/user/$(id -u)"
+          export XDG_RUNTIME_DIR="$runtime_dir"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime_dir/bus"
+          if ! systemctl --user show-environment >/dev/null 2>&1; then
+            sudo loginctl enable-linger "$(id -un)"
+            sudo systemctl start "user@$(id -u).service"
+          fi
+          systemctl --user show-environment >/dev/null
+          {
+            printf 'XDG_RUNTIME_DIR=%s\n' "$runtime_dir"
+            printf 'DBUS_SESSION_BUS_ADDRESS=%s\n' "$DBUS_SESSION_BUS_ADDRESS"
+          } >> "$GITHUB_ENV"
+          nproc
+          awk '/^(MemTotal|SwapTotal):/' /proc/meminfo
+
+      - name: Build the guarded tinycorgi release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --no-self-update
+          cargo +stable build --locked --release -p tinycorgi
+          test -x "$TINYCORGI_BINARY"
+          binary_sha="$(sha256sum "$TINYCORGI_BINARY" | cut -d' ' -f1)"
+          [[ "$binary_sha" =~ ^[0-9a-f]{64}$ ]]
+          printf 'TINYCORGI_BINARY_SHA256=%s\n' "$binary_sha" >> "$GITHUB_ENV"
+
+      - name: Verify pinned Coreslot revision and release build steps read-only
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$CORESLOT_REPOSITORY" = "core-slot/coreslot" ]]
+          [[ "$CORESLOT_SHORT_SHA" =~ ^[0-9a-f]{7}$ ]]
+          [[ "$CORESLOT_FULL_SHA" =~ ^[0-9a-f]{40}$ ]]
+          case "$CORESLOT_FULL_SHA" in
+            "$CORESLOT_SHORT_SHA"*) ;;
+            *) echo 'short and full Coreslot SHAs disagree' >&2; exit 1 ;;
+          esac
+          resolved="$(gh api \
+            "repos/${CORESLOT_REPOSITORY}/commits/${CORESLOT_SHORT_SHA}" \
+            --jq '.sha')"
+          test "$resolved" = "$CORESLOT_FULL_SHA"
+          tree="$(gh api \
+            "repos/${CORESLOT_REPOSITORY}/commits/${CORESLOT_FULL_SHA}" \
+            --jq '.commit.tree.sha')"
+          [[ "$tree" =~ ^[0-9a-f]{40}$ ]]
+          contents="repos/${CORESLOT_REPOSITORY}/contents"
+          release_ref=".github/workflows/release.yml?ref=${CORESLOT_FULL_SHA}"
+          release_workflow="$(gh api \
+            "${contents}/${release_ref}" --jq '.content' | base64 -d)"
+          grep -q 'goreleaser release' <<<"$release_workflow"
+          grep -q 'actions/setup-go' <<<"$release_workflow"
+          goreleaser="$(gh api \
+            "${contents}/.goreleaser.yaml?ref=${CORESLOT_FULL_SHA}" \
+            --jq '.content' | base64 -d)"
+          grep -Eq 'main:[[:space:]]+\./cmd/coreslot' <<<"$goreleaser"
+          grep -Eq '^[[:space:]]*-[[:space:]]*CGO_ENABLED=0' <<<"$goreleaser"
+          printf 'CORESLOT_TREE_SHA=%s\n' "$tree" >> "$GITHUB_ENV"
+
+      - name: Check out the pinned Coreslot source
+        shell: bash
+        run: |
+          set -euo pipefail
+          checkout="$RUNNER_TEMP/coreslot-src"
+          test ! -e "$checkout"
+          mkdir -p "$checkout"
+          git -C "$checkout" init -q
+          git -C "$checkout" fetch -q --depth=1 \
+            "https://github.com/${CORESLOT_REPOSITORY}.git" "$CORESLOT_FULL_SHA"
+          git -C "$checkout" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$checkout" rev-parse HEAD)" = "$CORESLOT_FULL_SHA"
+          actual_tree="$(git -C "$checkout" rev-parse 'HEAD^{tree}')"
+          test "$actual_tree" = "$CORESLOT_TREE_SHA"
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: ${{ runner.temp }}/coreslot-src/go.mod
+          cache: false
+
+      - name: Build the pinned Coreslot release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          checkout="$RUNNER_TEMP/coreslot-src"
+          test "$(git -C "$checkout" rev-parse HEAD)" = "$CORESLOT_FULL_SHA"
+          actual_tree="$(git -C "$checkout" rev-parse 'HEAD^{tree}')"
+          test "$actual_tree" = "$CORESLOT_TREE_SHA"
+          cd "$checkout"
+          GOFLAGS=-mod=readonly GOTOOLCHAIN=local go mod download
+          GOFLAGS=-mod=readonly GOTOOLCHAIN=local go mod verify
+          GOFLAGS=-mod=readonly GOTOOLCHAIN=local CGO_ENABLED=0 \
+            go build -trimpath -ldflags '-s -w' \
+            -o "$RUNNER_TEMP/coreslot" ./cmd/coreslot
+          test -x "$RUNNER_TEMP/coreslot"
+          "$RUNNER_TEMP/coreslot" version
+          coreslot_sha="$(sha256sum "$RUNNER_TEMP/coreslot" | cut -d' ' -f1)"
+          [[ "$coreslot_sha" =~ ^[0-9a-f]{64}$ ]]
+          {
+            printf 'CORESLOT_BINARY=%s\n' "$RUNNER_TEMP/coreslot"
+            printf 'CORESLOT_BINARY_SHA256=%s\n' "$coreslot_sha"
+          } >> "$GITHUB_ENV"
+
+      - name: Record benchmark provenance
+        shell: bash
+        env:
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/competitive-matrix"
+          python3 -B - <<'PY'
+          import json
+          import os
+          import platform
+          import subprocess
+          from pathlib import Path
+
+          env = os.environ
+          meminfo = {}
+          proc_meminfo = Path('/proc/meminfo').read_text(encoding='utf-8')
+          for line in proc_meminfo.splitlines():
+              key, _, rest = line.partition(':')
+              if key in ('MemTotal', 'MemAvailable', 'SwapTotal'):
+                  meminfo[key] = rest.strip()
+          record = {
+              'scenario': env['BENCH_SCENARIO'],
+              'rounds': env['ROUNDS'],
+              'tinycorgi_binary_sha256': env['TINYCORGI_BINARY_SHA256'],
+              'coreslot': {
+                  'repository': env['CORESLOT_REPOSITORY'],
+                  'short_sha': env['CORESLOT_SHORT_SHA'],
+                  'full_sha': env['CORESLOT_FULL_SHA'],
+                  'tree_sha': env['CORESLOT_TREE_SHA'],
+                  'binary_sha256': env['CORESLOT_BINARY_SHA256'],
+              },
+              'head_sha': env.get('GITHUB_SHA'),
+              'run_id': env.get('GITHUB_RUN_ID'),
+              'run_attempt': env.get('GITHUB_RUN_ATTEMPT'),
+              'host': {
+                  'system': platform.system(),
+                  'release': platform.release(),
+                  'machine': platform.machine(),
+                  'python': platform.python_version(),
+              },
+              'nproc': subprocess.check_output(['nproc'], text=True).strip(),
+              'meminfo': meminfo,
+              'rustc': subprocess.check_output(
+                  ['rustc', '+stable', '-Vv'], text=True, timeout=30
+              ),
+              'go': subprocess.check_output(
+                  ['go', 'version'], text=True, timeout=30
+              ).strip(),
+          }
+          target_dir = Path(env['RUNNER_TEMP']) / 'competitive-matrix'
+          target = target_dir / 'provenance.json'
+          target.write_text(
+              json.dumps(record, indent=2, sort_keys=True) + '\n',
+              encoding='utf-8',
+          )
+          PY
+
+      - name: Run cold and warm guarded competitive matrices
+        shell: bash
+        env:
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          set -euo pipefail
+          [[ "$ROUNDS" =~ ^[0-9]+$ ]]
+          test "$ROUNDS" -ge 6
+          test "$ROUNDS" -le 20
+          matrix="$RUNNER_TEMP/competitive-matrix"
+          for history in cold warm; do
+            out="$matrix/$history"
+            test ! -e "$out"
+            set +e
+            python3 -B bench/tinycorgi-bench/scripts/competitive.py \
+              --binary "$TINYCORGI_BINARY" \
+              --coreslot "$CORESLOT_BINARY" \
+              --scenario "$BENCH_SCENARIO" \
+              --history "$history" \
+              --rounds "$ROUNDS" \
+              --iterations 200000000 \
+              --interval-ms 25 \
+              --settle-secs 10 \
+              --out "$out"
+            rc=$?
+            set -e
+            test -d "$out"
+            test -f "$out/report.json"
+            case "$rc" in
+              0|3) ;;
+              *) exit "$rc" ;;
+            esac
+            printf '%s\n' "$rc" > "$out/competitive.exit"
+            set +e
+            python3 -B bench/tinycorgi-bench/scripts/competitive.py \
+              --replay "$out" > "$out/replay.json"
+            replay_rc=$?
+            set -e
+            printf '%s\n' "$replay_rc" > "$out/replay.exit"
+            case "$replay_rc" in
+              0|3) ;;
+              *) exit "$replay_rc" ;;
+            esac
+            echo "history=$history competitive_exit=$rc replay_exit=$replay_rc"
+          done
+
+      - name: Produce bounded fail-closed paired summary
+        shell: bash
+        env:
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          set -euo pipefail
+          matrix="$RUNNER_TEMP/competitive-matrix"
+          summary_script=bench/tinycorgi-bench/scripts/competitive-matrix.py
+          python3 -B "$summary_script" summarize \
+            --cold "$matrix/cold" \
+            --warm "$matrix/warm" \
+            --out "$matrix/summary.json" \
+            --expected-rounds "$ROUNDS" \
+            --binary-sha256 "$TINYCORGI_BINARY_SHA256" \
+            --coreslot-sha256 "$CORESLOT_BINARY_SHA256" \
+            --coreslot-commit "$CORESLOT_FULL_SHA" \
+            --coreslot-repository "$CORESLOT_REPOSITORY"
+
+      - name: Upload competitive matrix evidence
+        if: always()
+        # actions/upload-artifact v4.6.2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tinycorgi-cmatrix-${{ github.sha }}-${{ inputs.rounds }}
+          path: |
+            ${{ runner.temp }}/competitive-matrix/summary.json
+            ${{ runner.temp }}/competitive-matrix/provenance.json
+            ${{ runner.temp }}/competitive-matrix/cold/competitive.exit
+            ${{ runner.temp }}/competitive-matrix/cold/replay.json
+            ${{ runner.temp }}/competitive-matrix/cold/replay.exit
+            ${{ runner.temp }}/competitive-matrix/cold/report.json
+            ${{ runner.temp }}/competitive-matrix/cold/host.toml
+            ${{ runner.temp }}/competitive-matrix/cold/round-*.jsonl
+            ${{ runner.temp }}/competitive-matrix/cold/guard-failure.json
+            ${{ runner.temp }}/competitive-matrix/warm/competitive.exit
+            ${{ runner.temp }}/competitive-matrix/warm/replay.json
+            ${{ runner.temp }}/competitive-matrix/warm/replay.exit
+            ${{ runner.temp }}/competitive-matrix/warm/report.json
+            ${{ runner.temp }}/competitive-matrix/warm/host.toml
+            ${{ runner.temp }}/competitive-matrix/warm/round-*.jsonl
+            ${{ runner.temp }}/competitive-matrix/warm/guard-failure.json
+          if-no-files-found: warn
+          retention-days: 7
