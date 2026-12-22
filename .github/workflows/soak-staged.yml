@@ -47,11 +47,22 @@ jobs:
     if: inputs.accept_native == 'yes'
     runs-on: >-
       ${{
-        inputs.through != '60'
-        && fromJSON('["self-hosted","linux"]')
-        || 'ubuntu-24.04'
+        contains(
+          fromJSON('["60","300","900","1800","3600","7200"]'),
+          inputs.through
+        )
+        && 'ubuntu-24.04'
+        || fromJSON('["self-hosted","linux"]')
       }}
-    timeout-minutes: 900
+    timeout-minutes: >-
+      ${{
+        contains(
+          fromJSON('["60","300","900","1800","3600","7200"]'),
+          inputs.through
+        )
+        && 330
+        || 900
+      }}
     env:
       THROUGH: ${{ inputs.through }}
       BASELINE_REF: c41735d70fa22c47c1a1cf0f8a5fb90558abef77
@@ -64,7 +75,11 @@ jobs:
           persist-credentials: false
 
       - name: Install stable Rust toolchain
-        if: inputs.through == '60'
+        if: >-
+          contains(
+            fromJSON('["60","300","900","1800","3600","7200"]'),
+            inputs.through
+          )
         shell: bash
         run: |
           rustup toolchain install stable --profile minimal \
@@ -91,6 +106,16 @@ jobs:
           set -euo pipefail
           test "${RUNNER_OS:-}" = "Linux"
           test "$(uname -s)" = "Linux"
+          expected_environment='github-hosted'
+          if [ "$THROUGH" = '28800' ]; then
+            expected_environment='self-hosted'
+          fi
+          test "${RUNNER_ENVIRONMENT:-}" = "$expected_environment"
+          if [ "$expected_environment" = 'github-hosted' ]; then
+            test "${ImageOS:-}" = 'ubuntu24'
+            grep -qx 'ID=ubuntu' /etc/os-release
+            grep -qx 'VERSION_ID="24.04"' /etc/os-release
+          fi
           if uname -a | grep -Eiq 'microsoft|wsl'; then
             echo 'WSL2 is not eligible for H09' >&2
             exit 3
