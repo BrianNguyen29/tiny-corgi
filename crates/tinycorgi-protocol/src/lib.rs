@@ -17,7 +17,8 @@ pub use diagnosis::{
 };
 pub use ipc::{
     ActiveJobView, ClientMsg, ContainmentHandle, DaemonMsg, HeldLockView, HostStatusSnapshot,
-    MAX_IPC_FRAME_BYTES, PROTOCOL_VERSION, QueuedJobView, ReannouncedLease, WireEnvelope,
+    MAX_IPC_FRAME_BYTES, PROTOCOL_VERSION, QueueReasonGroup, QueuedJobView, ReannouncedLease,
+    WireEnvelope,
 };
 pub use model::{
     CapabilityLevel, Fingerprint, IngressOrigin, LeaseId, LockKey, LockScope, ModelError,

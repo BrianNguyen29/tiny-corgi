@@ -294,6 +294,82 @@ pub struct HostStatusSnapshot {
     pub queued: Vec<QueuedJobView>,
     /// Currently held exclusive locks.
     pub locks: Vec<HeldLockView>,
+    /// Logical CPU cores reported by the host pressure sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_total_cores: Option<u32>,
+    /// Whole CPU cores still available to new grants at snapshot time.
+    ///
+    /// Derived from [`Self::cpu_total_cores`] minus the measured or allocated
+    /// demand of running leases. It is a scheduler budget, not a cgroup quota.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_available_cores: Option<u32>,
+    /// Linux PSI `memory.some.avg10` percentage, absent when the host or
+    /// platform does not expose pressure stall information.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_memory_some_avg10: Option<f64>,
+}
+
+/// Bounded queue wait reason groups shared by the daemon, CLI and dashboard.
+///
+/// The classification is a pure string mapping over the wait reasons the
+/// scheduler records. It never derives memory shortfalls or other numeric
+/// evidence from free-form text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QueueReasonGroup {
+    /// Memory reservation or headroom wait.
+    Memory,
+    /// Worker or CPU budget wait.
+    Cpu,
+    /// Exclusive lock held by another lease.
+    Lock,
+    /// Cold-start warm-up probe slot wait.
+    Warmup,
+    /// Host pressure gate or throttle wait.
+    Pressure,
+    /// Any other or unrecognized reason.
+    Other,
+}
+
+impl QueueReasonGroup {
+    /// Classifies one recorded wait reason into a bounded group.
+    #[must_use]
+    pub fn classify(reason: &str) -> Self {
+        let reason = reason.to_ascii_lowercase();
+        if reason.contains("lock") {
+            Self::Lock
+        } else if reason.contains("pressure") || reason.contains("thrott") {
+            Self::Pressure
+        } else if reason.contains("warm") || reason.contains("probe") {
+            Self::Warmup
+        } else if reason.contains("cpu") || reason.contains("worker") {
+            Self::Cpu
+        } else if reason.contains("headroom") || reason.contains("memory") || reason.contains("ram")
+        {
+            Self::Memory
+        } else {
+            Self::Other
+        }
+    }
+
+    /// Returns the canonical lowercase group label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::Cpu => "cpu",
+            Self::Lock => "lock",
+            Self::Warmup => "warmup",
+            Self::Pressure => "pressure",
+            Self::Other => "other",
+        }
+    }
+}
+
+impl std::fmt::Display for QueueReasonGroup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Summary view of a running lease.
@@ -357,6 +433,9 @@ pub struct QueuedJobView {
     pub waited_sec: u64,
     /// Reason currently waiting.
     pub reason: String,
+    /// Bounded group of [`Self::reason`] for grouping and filtering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_group: Option<QueueReasonGroup>,
 }
 
 /// Summary view of an active exclusive lock.

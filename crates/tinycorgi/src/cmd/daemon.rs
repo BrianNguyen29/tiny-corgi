@@ -1561,6 +1561,7 @@ impl DaemonActor {
             for req in q {
                 if session_filter.is_none_or(|f| req.session_id.as_str() == f) {
                     queued.push(QueuedJobView {
+                        reason_group: None,
                         cpu_shadow_workers: Some([2, 1, 0].map(|reserve| {
                             let budget = free.saturating_sub(reserve);
                             match req.explicit_workers {
@@ -1610,6 +1611,9 @@ impl DaemonActor {
             running,
             queued,
             locks,
+            cpu_total_cores: None,
+            cpu_available_cores: None,
+            pressure_memory_some_avg10: None,
         }
     }
 }

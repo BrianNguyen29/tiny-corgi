@@ -3,8 +3,9 @@
 use tinycorgi_protocol::{
     ClientMsg, ConfigError, ContainmentHandle, DaemonMsg, DiagnosisPayload, Evidence,
     ExecutionSummary, Fingerprint, HostConfig, HostStatusSnapshot, IngressOrigin, LeaseId, LockKey,
-    LockScope, OutcomeClass, Priority, ReannouncedLease, RecommendedAction, RecommendedActionType,
-    RepoHintsConfig, SessionId, UnavailablePolicy, WireEnvelope,
+    LockScope, OutcomeClass, Priority, QueueReasonGroup, QueuedJobView, ReannouncedLease,
+    RecommendedAction, RecommendedActionType, RepoHintsConfig, SessionId, UnavailablePolicy,
+    WireEnvelope,
 };
 
 #[test]
@@ -118,6 +119,108 @@ fn retry_provenance_defaults_to_absent_for_older_clients() {
                 && !active_leases[0].retried
                 && active_leases[0].deadline_sec.is_none()
     ));
+}
+
+#[test]
+fn legacy_status_snapshot_defaults_telemetry_without_reencoding_new_fields() {
+    let legacy = serde_json::json!({
+        "mem_total_mb": 8192,
+        "mem_available_mb": 4096,
+        "headroom_mb": 2048,
+        "pressure_throttled": false,
+        "running": [],
+        "queued": [{
+            "position": 1,
+            "session_id": "sess-a",
+            "runner": "cargo",
+            "waited_sec": 2,
+            "reason": "waiting for headroom 900 MiB"
+        }],
+        "locks": []
+    });
+    let snapshot: HostStatusSnapshot =
+        serde_json::from_value(legacy.clone()).expect("legacy status snapshot decodes");
+    assert_eq!(snapshot.cpu_total_cores, None);
+    assert_eq!(snapshot.cpu_available_cores, None);
+    assert_eq!(snapshot.pressure_memory_some_avg10, None);
+    assert_eq!(snapshot.queued[0].reason_group, None);
+    assert_eq!(
+        serde_json::to_value(snapshot).expect("encode snapshot"),
+        legacy,
+        "absent telemetry must not be re-emitted on the wire"
+    );
+}
+
+#[test]
+fn queue_reason_group_maps_known_reasons_to_bounded_labels() {
+    let cases = [
+        ("waiting for headroom 900 MiB", QueueReasonGroup::Memory),
+        (
+            "memory reservation exceeds headroom",
+            QueueReasonGroup::Memory,
+        ),
+        ("no CPU budget for requested workers", QueueReasonGroup::Cpu),
+        (
+            "lock 'repo:build' held by another lease",
+            QueueReasonGroup::Lock,
+        ),
+        (
+            "cold-start warm-up probe slot busy",
+            QueueReasonGroup::Warmup,
+        ),
+        (
+            "host pressure gate is throttled",
+            QueueReasonGroup::Pressure,
+        ),
+        ("queued", QueueReasonGroup::Other),
+    ];
+    for (reason, expected) in cases {
+        let group = QueueReasonGroup::classify(reason);
+        assert_eq!(group, expected, "unexpected group for {reason}");
+        assert_eq!(
+            group.as_str(),
+            serde_json::to_value(group).expect("queue reason group serializes")
+        );
+    }
+
+    let snapshot = HostStatusSnapshot {
+        mem_total_mb: 8192,
+        mem_available_mb: 4096,
+        headroom_mb: 2048,
+        pressure_throttled: false,
+        running: Vec::new(),
+        queued: vec![QueuedJobView {
+            cpu_shadow_workers: None,
+            memory_samples: None,
+            position: 1,
+            session_id: SessionId::try_new("sess-a").expect("session id"),
+            runner: "cargo".to_string(),
+            waited_sec: 2,
+            reason: "lock 'repo:build' held by another lease".to_string(),
+            reason_group: Some(QueueReasonGroup::Lock),
+        }],
+        locks: Vec::new(),
+        cpu_total_cores: Some(8),
+        cpu_available_cores: Some(5),
+        pressure_memory_some_avg10: Some(0.75),
+    };
+    let encoded = serde_json::to_value(&snapshot).expect("encode snapshot");
+    assert_eq!(encoded["cpu_total_cores"], 8);
+    assert_eq!(encoded["cpu_available_cores"], 5);
+    assert_eq!(encoded["pressure_memory_some_avg10"], 0.75);
+    assert_eq!(encoded["queued"][0]["reason_group"], "lock");
+    let decoded: HostStatusSnapshot = serde_json::from_value(encoded).expect("snapshot round trip");
+    assert_eq!(decoded, snapshot);
+    let minimal = serde_json::to_value(HostStatusSnapshot {
+        cpu_total_cores: None,
+        cpu_available_cores: None,
+        pressure_memory_some_avg10: None,
+        ..snapshot
+    })
+    .expect("encode minimal snapshot");
+    assert!(minimal.get("cpu_total_cores").is_none());
+    assert!(minimal.get("cpu_available_cores").is_none());
+    assert!(minimal.get("pressure_memory_some_avg10").is_none());
 }
 
 fn sample_fingerprint() -> Fingerprint {
@@ -308,6 +411,9 @@ fn sample_daemon_messages(
             running: Vec::new(),
             queued: Vec::new(),
             locks: Vec::new(),
+            cpu_total_cores: None,
+            cpu_available_cores: None,
+            pressure_memory_some_avg10: None,
         }),
     ]
 }

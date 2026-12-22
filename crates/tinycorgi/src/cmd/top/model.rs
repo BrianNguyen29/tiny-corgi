@@ -287,6 +287,7 @@ impl Model {
             reason: "Exclusive lock · cargo:ui".into(),
             memory_samples: None,
             cpu_shadow_workers: None,
+            reason_group: None,
         }];
         model.update(HostStatusSnapshot {
             running,
@@ -296,6 +297,9 @@ impl Model {
             mem_available_mb: 6532,
             headroom_mb: 3420,
             pressure_throttled: false,
+            cpu_total_cores: None,
+            cpu_available_cores: None,
+            pressure_memory_some_avg10: None,
         });
         model
     }

@@ -272,12 +272,16 @@ mod tests {
                 runner: "pytest".to_string(),
                 waited_sec: 9,
                 reason: "headroom".to_string(),
+                reason_group: None,
             }],
             locks: vec![HeldLockView {
                 lock,
                 lease_id: lease,
                 session_id: session,
             }],
+            cpu_total_cores: None,
+            cpu_available_cores: None,
+            pressure_memory_some_avg10: None,
         };
         let mut out = Vec::new();
         write_snapshot(&mut out, &status).expect("write snapshot");
