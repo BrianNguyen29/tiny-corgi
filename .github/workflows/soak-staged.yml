@@ -1,8 +1,21 @@
+---
 name: Native staged soak
 
 on:
   workflow_dispatch:
     inputs:
+      run_id:
+        description: Release packaging run ID
+        required: true
+        type: string
+      archive_sha256:
+        description: Expected Linux x86_64 archive SHA-256
+        required: true
+        type: string
+      binary_sha256:
+        description: Expected executable SHA-256
+        required: true
+        type: string
       through:
         description: Final staged duration in seconds
         required: true
@@ -27,20 +40,50 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   soak:
     if: inputs.accept_native == 'yes'
-    runs-on: [self-hosted, linux]
+    runs-on: >-
+      ${{
+        inputs.through != '60'
+        && fromJSON('["self-hosted","linux"]')
+        || 'ubuntu-24.04'
+      }}
     timeout-minutes: 900
     env:
       THROUGH: ${{ inputs.through }}
       BASELINE_REF: c41735d70fa22c47c1a1cf0f8a5fb90558abef77
+      TC_BENCH_GUARD: '1'
+      RUSTUP_TOOLCHAIN: stable
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Install stable Rust toolchain
+        if: inputs.through == '60'
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal \
+            --no-self-update
+
+      - name: Prepare Linux user systemd manager
+        shell: bash
+        run: |
+          set -euo pipefail
+          runtime_dir="/run/user/$(id -u)"
+          bus="unix:path=$runtime_dir/bus"
+          export XDG_RUNTIME_DIR="$runtime_dir"
+          export DBUS_SESSION_BUS_ADDRESS="$bus"
+          if ! systemctl --user show-environment >/dev/null 2>&1; then
+            sudo loginctl enable-linger "$(id -un)"
+            sudo systemctl start "user@$(id -u).service"
+          fi
+          echo "XDG_RUNTIME_DIR=$runtime_dir" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=$bus" >> "$GITHUB_ENV"
 
       - name: Verify native Linux preflight
         shell: bash
@@ -59,30 +102,95 @@ jobs:
           nproc
           git status --short
 
-      - name: Build candidate binary
+      - name: Verify release provenance and download artifact
         shell: bash
-        run: cargo build --locked --release -p tinycorgi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          ARCHIVE_SHA: ${{ inputs.archive_sha256 }}
+          BINARY_SHA: ${{ inputs.binary_sha256 }}
+        run: |
+          set -euo pipefail
+          test "${GITHUB_REF:-}" = "refs/heads/main"
+          test "${GITHUB_REF_TYPE:-}" = "branch"
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          [[ "$ARCHIVE_SHA" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$BINARY_SHA" =~ ^[a-f0-9]{64}$ ]]
+          sha="${GITHUB_SHA:?}"
+          test "$(git rev-parse --verify HEAD)" = "$sha"
+          origin_main="$(git rev-parse --verify refs/remotes/origin/main)"
+          test "$origin_main" = "$sha"
+          run_path='.github/workflows/release.yml'
+          jq_filter="select(.path == \"$run_path\""
+          jq_filter+=' and .conclusion == "success") | .head_sha'
+          release_sha="$(gh api \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" \
+            --jq "$jq_filter")"
+          test "$release_sha" = "$sha"
+          package_dir="$(mktemp -d "${RUNNER_TEMP}/pkg-XXXXXX")"
+          candidate_dir="$(mktemp -d "${RUNNER_TEMP}/bin-XXXXXX")"
+          candidate="$candidate_dir/tinycorgi"
+          metadata="$candidate_dir/release-metadata.json"
+          echo "CANDIDATE_BINARY=$candidate" >> "$GITHUB_ENV"
+          gh run download "$RUN_ID" \
+            -n tinycorgi-package-x86_64-unknown-linux-gnu \
+            -D "$package_dir"
+          archive=("$package_dir"/*.tar.gz)
+          [[ ${#archive[@]} == 1 ]]
+          bundle="${archive[0]}"
+          printf '%s  %s\n' "$ARCHIVE_SHA" "$bundle" \
+            | sha256sum -c -
+          tar -xOzf "$bundle" --wildcards '*/tinycorgi' > "$candidate"
+          printf '%s  %s\n' "$BINARY_SHA" "$candidate" \
+            | sha256sum -c -
+          chmod 700 "$candidate"
+          tar -xOzf "$bundle" --wildcards '*/release-metadata.json' \
+            > "$metadata"
+          python3 -B - "$metadata" "$sha" "$BINARY_SHA" <<'PY'
+          import json
+          import sys
 
-      - name: Build compatibility binary and run staged soak
+          with open(sys.argv[1], encoding="utf-8") as stream:
+              metadata = json.load(stream)
+          if metadata.get("ref") != sys.argv[2]:
+              raise SystemExit("metadata ref does not match main SHA")
+          if metadata.get("binary_sha256") != sys.argv[3]:
+              raise SystemExit("metadata binary sha256 mismatch")
+          if metadata.get("target") != "x86_64-unknown-linux-gnu":
+              raise SystemExit("metadata target mismatch")
+          PY
+
+      - name: Build isolated baseline binary and run staged soak
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p evidence
-          git worktree add --detach previous "$BASELINE_REF"
-          trap 'git worktree remove --force previous' EXIT
+          tmp="$(mktemp -d "${RUNNER_TEMP}/baseline-XXXXXX")"
+          baseline="$tmp/worktree"
+          git worktree add --detach "$baseline" "$BASELINE_REF"
+          cleanup() {
+            git worktree remove --force "$baseline" >/dev/null 2>&1 || true
+            rmdir "$tmp" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          export CARGO_TARGET_DIR="$baseline/target"
           cargo build --locked --release -p tinycorgi \
-            --manifest-path previous/Cargo.toml
+            --manifest-path "$baseline/Cargo.toml"
           python3 -B bench/tinycorgi-bench/scripts/soak-stages.py \
-            --binary target/release/tinycorgi \
-            --previous previous/target/release/tinycorgi \
+            --binary "$CANDIDATE_BINARY" \
+            --previous "$baseline/target/release/tinycorgi" \
             --out evidence/soak \
             --through "$THROUGH" | tee evidence/soak-result.json
 
       - name: Upload staged soak evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: tinycorgi-native-soak-${{ github.sha }}-${{ inputs.through }}
-          path: evidence/soak
+          path: |
+            evidence/soak-result.json
+            evidence/soak/*.json
+            evidence/soak/*/*.json
+            evidence/soak/*/cycles.jsonl
           if-no-files-found: error
           retention-days: 30
