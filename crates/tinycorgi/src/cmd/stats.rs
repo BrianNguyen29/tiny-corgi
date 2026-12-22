@@ -150,6 +150,46 @@ fn render_efficiency_lines(out: &mut String, data: &tinycorgi_core::store::Effic
             let _ = writeln!(out, "Queue timing unavailable (no recorded queue waits)");
         }
     }
+    if let (Some(p50), Some(p99)) = (data.queue_p50_ms, data.queue_p99_ms) {
+        let _ = writeln!(out, "Queue p50 {p50} ms, p99 {p99} ms");
+    }
+    for (label, value, samples) in [
+        (
+            "Mean absolute grant error (MiB)",
+            data.mean_absolute_grant_error_mb,
+            data.forecast_samples,
+        ),
+        (
+            "Mean scope CPU (µs)",
+            data.mean_cpu_usage_usec,
+            data.cpu_samples,
+        ),
+        ("Mean workers", data.mean_workers, data.worker_samples),
+    ] {
+        if let Some(mean) = value {
+            let _ = writeln!(out, "{label} {mean:.1} ({samples} samples)");
+        } else {
+            let _ = writeln!(out, "{label} unavailable");
+        }
+    }
+    if let Some(locks) = data.lock_waits {
+        let _ = writeln!(
+            out,
+            "Lock waits {locks}/{} final queue notices",
+            data.queue_reason_samples
+        );
+    }
+    if let Some(success) = data.reclaim_confirmed {
+        let _ = writeln!(
+            out,
+            "Client reclaim confirmed {success}/{}",
+            data.reclaim_samples
+        );
+    }
+    let _ = writeln!(
+        out,
+        "Fail-open count unavailable (unmanaged runs bypass history)"
+    );
     if let Some(ratio) = data.mean_peak_to_reserved {
         let _ = writeln!(out, "Mean peak / reserved {:.1}%", 100.0 * ratio);
     } else if data.reservation_samples == 0 {
@@ -197,6 +237,7 @@ mod tests {
                 reservation_samples: 0,
                 mean_peak_to_reserved: None,
                 over_reservation: 0,
+                ..Efficiency::default()
             }),
             outcomes: outcomes(&[("Passed", 1), ("TestFailure", 1)]),
         };
@@ -237,6 +278,7 @@ mod tests {
                 reservation_samples: 3,
                 mean_peak_to_reserved: Some(0.5),
                 over_reservation: 1,
+                ..Efficiency::default()
             }),
             outcomes: outcomes(&[("Passed", 3)]),
         };
