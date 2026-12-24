@@ -258,11 +258,17 @@ pub enum DaemonMsg {
         lease_id: LeaseId,
         /// Shaped worker count `W*`.
         allocated_workers: u32,
-        /// Reserved memory budget in megabytes.
+        /// Admission memory reservation in megabytes.
+        ///
+        /// Charged to scheduler headroom; it is not itself a kernel limit.
         reservation_mb: u64,
-        /// Soft memory throttle ceiling (`MemoryHigh`) in megabytes, if applicable.
+        /// Configured soft memory throttle ceiling (`MemoryHigh`) in megabytes, if applicable.
+        #[serde(default)]
         memory_high_mb: Option<u64>,
-        /// Hard memory ceiling (`MemoryMax`) in megabytes, if applicable.
+        /// Configured hard memory ceiling (`MemoryMax` / Job Object limit) in megabytes.
+        ///
+        /// Absent when no explicit kernel hard limit applies to the lease.
+        #[serde(default)]
         memory_max_mb: Option<u64>,
         /// Scheduling CPU weight.
         cpu_weight: u32,

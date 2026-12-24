@@ -26,7 +26,7 @@ pub(super) struct ShadowGrant {
     context: ContextKey,
     grant_ms: u64,
     reservation_mb: u64,
-    memory_high_mb: u64,
+    memory_high_mb: Option<u64>,
     calibration_count: usize,
     candidate_mb: Option<u64>,
 }
@@ -106,7 +106,7 @@ impl ReservationShadow {
         workers: u32,
         grant_ms: u64,
         reservation_mb: u64,
-        memory_high_mb: u64,
+        memory_high_mb: Option<u64>,
     ) -> Option<ShadowGrant> {
         if self.truncated {
             return None;
@@ -149,7 +149,9 @@ impl ReservationShadow {
         } else if kernel_peak_mb.is_none_or(|peak| peak == 0) {
             Some("missing_kernel_peak")
         } else if locally_throttled
-            || kernel_peak_mb.is_some_and(|peak| peak >= grant.memory_high_mb)
+            || grant
+                .memory_high_mb
+                .is_some_and(|high| kernel_peak_mb.is_some_and(|peak| peak >= high))
         {
             Some("local_soft_limit")
         } else {
@@ -240,7 +242,7 @@ mod tests {
         let build = Some("a".repeat(40));
         for index in 0..CALIBRATION_COUNT {
             let snapshot = shadow
-                .grant(&fp, build.clone(), 4, index as u64, 2944, 3500)
+                .grant(&fp, build.clone(), 4, index as u64, 2944, Some(3500))
                 .context("shadow grant")?;
             assert_eq!(snapshot.candidate_mb, None);
             let lease = LeaseId::try_new(format!("tc_shadow_{index}"))?;
@@ -253,11 +255,11 @@ mod tests {
             );
         }
         let evaluated = shadow
-            .grant(&fp, build.clone(), 4, 100, 1380, 1656)
+            .grant(&fp, build.clone(), 4, 100, 1380, Some(1656))
             .context("shadow grant")?;
         assert_eq!(evaluated.candidate_mb, Some(1047));
         let other_worker = shadow
-            .grant(&fp, build, 3, 101, 1150, 1380)
+            .grant(&fp, build, 3, 101, 1150, Some(1380))
             .context("shadow grant")?;
         assert_eq!(other_worker.candidate_mb, None);
         shadow.complete(

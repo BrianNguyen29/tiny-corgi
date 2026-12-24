@@ -18,6 +18,8 @@ struct LeaseContext {
     reservation_mb: u64,
     session_id: SessionId,
     fingerprint: Fingerprint,
+    forecast_mb: Option<u64>,
+    memory_high_mb: Option<u64>,
     memory_max_mb: Option<u64>,
 }
 
@@ -85,6 +87,8 @@ impl DiagnosisInput<'_> {
                 },
                 |l| l.fingerprint.clone(),
             ),
+            forecast_mb: self.meta.and_then(|m| m.forecast_mb),
+            memory_high_mb: self.meta.and_then(|m| m.memory_high_mb),
             memory_max_mb: self.meta.and_then(|m| m.memory_max_mb),
         }
     }
@@ -186,7 +190,7 @@ impl DiagnosisInput<'_> {
                     .triggers_high_watermark(&self.cfg.pressure, self.cfg.host.memory_reserve_mb)
             });
         let peak_ratio = report.peak_mb.and_then(|observed_peak_mb| {
-            let history: Vec<_> = self.history.get(fingerprint)?.iter().copied().collect();
+            let history: Vec<_> = self.history.get(fingerprint)?.iter().cloned().collect();
             let (historical_p90_mb, sample_count) = historical_p90_at(&history, workers)?;
             if sample_count < 3 || historical_p90_mb == 0 {
                 return None;
@@ -214,7 +218,10 @@ impl DiagnosisInput<'_> {
             cwd: meta.map_or_else(String::new, |m| m.worktree_path.clone()),
             allocated_workers: context.allocated_workers,
             explicit_workers: meta.and_then(|m| m.explicit_workers),
+            forecast_mb: context.forecast_mb,
             reservation_mb: context.reservation_mb,
+            memory_high_mb: context.memory_high_mb,
+            memory_max_mb: context.memory_max_mb,
             measurements: execution_measurements(
                 meta.and_then(|m| m.granted_mb),
                 report.cpu_usage_usec,

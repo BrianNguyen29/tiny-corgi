@@ -86,6 +86,7 @@ impl HostConfig {
                 reason: "must be >= 1".to_string(),
             });
         }
+        self.host.validate_kernel_limits()?;
         if self.pressure.linux_psi_memory_some_low >= self.pressure.linux_psi_memory_some_high {
             return Err(ConfigError::Validation {
                 field: "pressure.linux_psi_memory_some_low",
@@ -194,6 +195,22 @@ pub struct HostBudgetConfig {
     pub unknown_job_mb: u64,
     /// Upper cap on shaped workers when not lowered by profile/caller.
     pub default_max_workers: u32,
+    /// Optional per-lease kernel `MemoryHigh` soft limit in megabytes.
+    ///
+    /// This is enforcement policy, not an admission reservation: omitting it leaves
+    /// `MemoryHigh` unset even when a lease reserves memory. Host-only; repository
+    /// hints cannot set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_memory_high_mb: Option<u64>,
+    /// Optional per-lease kernel hard limit in megabytes (`MemoryMax` on Linux,
+    /// Job Object commit limit on Windows).
+    ///
+    /// This is enforcement policy, not an admission reservation: omitting it leaves
+    /// the kernel hard limit unset (except the legacy Windows
+    /// `pressure.windows_hard_commit_cap` fallback). Host-only; repository hints
+    /// cannot set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_memory_max_mb: Option<u64>,
 }
 
 impl Default for HostBudgetConfig {
@@ -203,6 +220,8 @@ impl Default for HostBudgetConfig {
             max_managed_memory_pct: 75,
             unknown_job_mb: 2048,
             default_max_workers: 8,
+            kernel_memory_high_mb: None,
+            kernel_memory_max_mb: None,
         }
     }
 }

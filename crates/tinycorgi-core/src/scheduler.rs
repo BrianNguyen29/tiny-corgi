@@ -256,12 +256,17 @@ pub enum ScheduleDecision {
         session_id: SessionId,
         /// Shaped worker count `W*`.
         workers: u32,
-        /// Memory reservation `R_k` in megabytes.
+        /// Model forecast in megabytes at the granted worker count, before degraded adjustment.
+        #[serde(default)]
+        forecast_mb: u64,
+        /// Admission memory reservation `R_k` in megabytes.
         reservation_mb: u64,
-        /// Soft cgroup `MemoryHigh` limit (`1.2 * R_k`).
-        memory_high_mb: u64,
-        /// Hard cgroup `MemoryMax` limit (`1.5 * R_k`).
-        memory_max_mb: u64,
+        /// Configured soft kernel `MemoryHigh` limit in megabytes, when policy sets one.
+        #[serde(default)]
+        memory_high_mb: Option<u64>,
+        /// Configured hard kernel limit (`MemoryMax` / Job Object limit) in megabytes, when set.
+        #[serde(default)]
+        memory_max_mb: Option<u64>,
         /// CPU weight matching priority.
         cpu_weight: u32,
         /// Hard deadline in seconds.
@@ -542,6 +547,7 @@ impl SchedulerState {
 
     fn commit_grant(
         &mut self,
+        cfg: &HostConfig,
         req: QueuedRequest,
         workers: u32,
         reservation_mb: u64,
@@ -549,6 +555,7 @@ impl SchedulerState {
         now: Duration,
     ) -> ScheduleDecision {
         let lease_id = self.allocate_lease_id();
+        let forecast_mb = req.memory_model.estimate_mb(workers);
         let is_heavy = req.memory_model.estimate_mb(1) > (self.pressure.mem_total_mb / 4);
         if is_heavy {
             self.last_heavy_grant_at = Some(now);
@@ -557,8 +564,8 @@ impl SchedulerState {
             self.held_locks.insert(lock.clone(), lease_id.clone());
         }
 
-        let memory_high_mb = (reservation_mb.saturating_mul(120) / 100).max(reservation_mb);
-        let memory_max_mb = (reservation_mb.saturating_mul(150) / 100).max(memory_high_mb);
+        let memory_high_mb = cfg.host.kernel_memory_high_mb;
+        let memory_max_mb = cfg.host.kernel_memory_max_mb;
         let cpu_weight = req.priority.linux_cpu_weight();
         let deadline_sec = req.deadline_sec;
         let request_id = req.request_id;
@@ -588,6 +595,7 @@ impl SchedulerState {
             lease_id,
             session_id,
             workers,
+            forecast_mb,
             reservation_mb,
             memory_high_mb,
             memory_max_mb,
@@ -614,12 +622,14 @@ pub const fn ratchet_reservation_mb(reservation_mb: u64, usage_mb: u64) -> u64 {
 /// remaining heads via aging priority, checks drain-for-heavy, enforces atomic locks, probe-slot /
 /// stagger / hysteresis gates, selects maximal worker count `W*`, and handles bounded agent
 /// queue timeouts.
+#[allow(clippy::too_many_lines)]
 pub fn decide(
     state: &mut SchedulerState,
     cfg: &HostConfig,
     now: Duration,
 ) -> Vec<ScheduleDecision> {
     let mut decisions = Vec::new();
+    let mut head_earmarks: BTreeMap<u64, u64> = BTreeMap::new();
     clear_stale_drain_target(state);
 
     loop {
@@ -659,6 +669,7 @@ pub fn decide(
                         .remove_session_head(&sid)
                         .unwrap_or_else(|| unreachable!("head checked immediately above"));
                     decisions.push(state.commit_grant(
+                        cfg,
                         popped,
                         workers,
                         reservation_mb,
@@ -780,7 +791,7 @@ fn handle_waiting_candidate(
             let popped = state
                 .remove_session_head(sid)
                 .unwrap_or_else(|| unreachable!("head checked by caller"));
-            return Some(state.commit_grant(popped, 1, degraded_mb, true, now));
+            return Some(state.commit_grant(cfg, popped, 1, degraded_mb, true, now));
         }
 
         let popped = state

@@ -694,6 +694,7 @@ fn calibration_pools(
             .push(HistoricalRunSample {
                 allocated_workers: observation.workers,
                 peak_mb,
+                ..Default::default()
             });
     }
     for scores in calibration_scores.values_mut() {

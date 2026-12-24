@@ -1453,8 +1453,8 @@ pub(super) fn read_scheduler_trace(path: &Path) -> SchedulerAudit {
                             session_id: session_id.to_string(),
                             workers,
                             reservation_mb,
-                            memory_high_mb,
-                            memory_max_mb,
+                            memory_high_mb: memory_high_mb.unwrap_or(0),
+                            memory_max_mb: memory_max_mb.unwrap_or(0),
                             cpu_weight,
                             degraded_mode,
                         });

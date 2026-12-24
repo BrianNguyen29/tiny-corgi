@@ -34,7 +34,7 @@ Test commands use Cargo substring filters. Run the narrowest matching test for a
     - `cargo test --locked -p tinycorgi-core --lib cgroup_capacity_bounds_pressure_but_preserves_other_signals`
     - `cargo test --locked -p tinycorgi --bin tinycorgi physical_baseline_stays_unclamped_when_pressure_is_cgroup_bounded`
     - All pass.
-- [ ] Separate scheduler reservation from `memory.high` and `memory.max`.
+- [x] Separate scheduler reservation from `memory.high` and `memory.max`.
   - Acceptance: admission charges only the reservation. Kernel enforcement follows explicit platform policy and is exposed in diagnostics separately from forecast and reservation. A lower forecast cannot silently become a smaller hard limit.
   - Check: `cargo test --locked -p tinycorgi-core --lib scheduler` and `cargo test --locked -p tinycorgi --bin tinycorgi explain` pass and include a test where grants with different reservations carry unchanged configured policy `memory_high`/`memory_max` while admission headroom tracks the reservation; diagnostics expose forecast, reservation, `memory.high`, and `memory.max` as distinct fields.
 
@@ -49,16 +49,16 @@ Test commands use Cargo substring filters. Run the narrowest matching test for a
 - [x] Replace the fixed cold-start time window with budgeted probe tokens.
   - Acceptance: a cold probe holds its token until verified completion or lease reclamation, not a fixed timeout. Late linker peaks remain inside the probe lifecycle; interactive bypass requires explicit slack and healthy PSI. Peak milestones remain a follow-up enhancement.
   - Check: `cargo test --locked -p tinycorgi-core --lib scheduler` passes and includes a test where elapsed time exceeds the old window while the probe remains active, a second cold start waits, and the token releases on completion or lease reclamation. Existing probe and micro-stagger tests must stay green.
-- [ ] Add surplus-only conservative backfill.
+- [x] Add surplus-only conservative backfill.
   - Acceptance: a later request may run only from surplus that does not consume the protected head request's earmarked reservation and does not conflict on locks; otherwise it waits. The protected head remains eligible and retains its reservation.
   - Check: `cargo test --locked -p tinycorgi-core --lib scheduler` passes and includes admission tests (not shadow-only diagnostics) for surplus grant, insufficient-surplus wait, lock-conflict wait, and protected-head grant. `shadow_backfill_candidates` is diagnostic and cannot satisfy this check.
 
 ## P2 — estimator
 
-- [ ] Add estimator context and censoring metadata.
+- [x] Add estimator context and censoring metadata.
   - Acceptance: observations and diagnostics represent toolchain, profile, cache mode, worker count, worker cap, and OOM/censoring status. Censored observations are marked and do not enter uncensored calibration.
   - Check: `cargo test --locked -p tinycorgi-core --lib estimator` and `cargo test --locked -p tinycorgi-core --test estimator_history` pass and include round-trip and censoring assertions for those fields.
-- [ ] Add exact-worker calibration and hierarchical fallback.
+- [x] Add exact-worker calibration and hierarchical fallback.
   - Acceptance: an in-range exact worker count with enough recent uncensored samples uses its calibrated one-sided bound; a nominal 95% finite-sample bound requires at least 19 calibration residuals. Sparse or out-of-range worker counts use the documented hierarchy (exact fingerprint and context, runner class and toolchain family, runner class, global prior) or a probe. No linear extrapolation beyond observed worker counts without a probe or conservative prior.
   - Check: `cargo test --locked -p tinycorgi-core --lib estimator` and `cargo test --locked -p tinycorgi-core --test estimator_history` pass and include tests for exact in-range calibration, each fallback level, and out-of-range probe/prior selection.
 - [x] Add small-sample and out-of-range tests.

@@ -20,8 +20,8 @@ use tinycorgi_core::store::{DEFAULT_MAX_SAMPLES_PER_FINGERPRINT, HistoryStore};
 use tinycorgi_protocol::{
     ActiveJobView, ContainmentHandle, DaemonMsg, DiagnosisPayload, Evidence, ExecutionSummary,
     Fingerprint, HeldLockView, HostConfig, HostStatusSnapshot, IngressOrigin, LeaseId, LockKey,
-    OutcomeClass, Priority, QueueReasonGroup, QueuedJobView, ReannouncedLease, RecommendedAction,
-    RecommendedActionType, SessionId,
+    ObservationContext, ObservationStatus, OutcomeClass, Priority, QueueReasonGroup, QueuedJobView,
+    ReannouncedLease, RecommendedAction, RecommendedActionType, SessionId,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
@@ -431,6 +431,7 @@ struct PendingMeta {
     git_tree_hash: Option<String>,
     raw_command: Vec<String>,
     explicit_workers: Option<u32>,
+    worker_cap: u32,
     retried: bool,
     wait_tx: mpsc::Sender<DaemonMsg>,
     queue_deadline_sec: Option<u64>,
@@ -446,8 +447,11 @@ struct ActiveMeta {
     git_tree_hash: Option<String>,
     raw_command: Vec<String>,
     explicit_workers: Option<u32>,
+    worker_cap: Option<u32>,
     retried: bool,
     granted_mb: Option<u64>,
+    forecast_mb: Option<u64>,
+    memory_high_mb: Option<u64>,
     memory_max_mb: Option<u64>,
     handle: Option<ContainmentHandle>,
     #[cfg(target_os = "macos")]
@@ -462,6 +466,8 @@ impl ActiveMeta {
         meta: PendingMeta,
         now: Duration,
         granted_mb: u64,
+        forecast_mb: u64,
+        memory_high_mb: Option<u64>,
         memory_max_mb: Option<u64>,
         shadow_grant: Option<ShadowGrant>,
         request_id: Option<u64>,
@@ -477,8 +483,11 @@ impl ActiveMeta {
             git_tree_hash: meta.git_tree_hash,
             raw_command: meta.raw_command,
             explicit_workers: meta.explicit_workers,
+            worker_cap: Some(meta.worker_cap),
             retried: meta.retried,
             granted_mb: Some(granted_mb),
+            forecast_mb: Some(forecast_mb),
+            memory_high_mb,
             memory_max_mb,
             handle: None,
             #[cfg(target_os = "macos")]
@@ -502,6 +511,34 @@ impl ActiveMeta {
             self.darwin_tree = tinycorgi_core::platform::DarwinProcessTree::track(&handle);
         }
         self.handle = Some(handle);
+    }
+}
+
+/// Resolves per-lease kernel limits from explicit host policy.
+///
+/// Admission reservation never becomes a kernel limit. Linux uses the configured values as-is.
+/// Windows has no `MemoryHigh`; its legacy `windows_hard_commit_cap` fallback applies only when
+/// no explicit hard limit is configured.
+fn effective_kernel_limits(
+    cfg: &HostConfig,
+    is_windows: bool,
+    reservation_mb: u64,
+    memory_high_mb: Option<u64>,
+    memory_max_mb: Option<u64>,
+) -> (Option<u64>, Option<u64>) {
+    if is_windows {
+        (
+            None,
+            memory_max_mb.or_else(|| {
+                cfg.pressure.windows_hard_commit_cap.then(|| {
+                    reservation_mb
+                        .saturating_mul(2)
+                        .saturating_add(reservation_mb.div_ceil(2))
+                })
+            }),
+        )
+    } else {
+        (memory_high_mb, memory_max_mb)
     }
 }
 
@@ -627,6 +664,7 @@ impl DaemonActor {
                 git_tree_hash: payload.git_tree_hash,
                 raw_command: payload.raw_command,
                 explicit_workers: payload.explicit_workers,
+                worker_cap: capped_workers,
                 retried: payload.retried,
                 wait_tx: payload.wait_tx,
                 queue_deadline_sec: payload
@@ -699,6 +737,7 @@ impl DaemonActor {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn run_scheduler_step(&mut self) {
         let now = self.now_monotonic();
         self.apply_pressure_safety(now);
@@ -727,6 +766,7 @@ impl DaemonActor {
                     lease_id,
                     session_id: _,
                     workers,
+                    forecast_mb,
                     reservation_mb,
                     memory_high_mb,
                     memory_max_mb,
@@ -735,22 +775,20 @@ impl DaemonActor {
                     degraded_mode,
                 } => {
                     if let Some(meta) = self.pending.remove(&request_id) {
-                        let memory_max_mb = if cfg!(windows) {
-                            self.cfg.pressure.windows_hard_commit_cap.then(|| {
-                                reservation_mb
-                                    .saturating_mul(2)
-                                    .saturating_add(reservation_mb.div_ceil(2))
-                            })
-                        } else {
-                            Some(memory_max_mb)
-                        };
+                        let (memory_high_mb, memory_max_mb) = effective_kernel_limits(
+                            &self.cfg,
+                            cfg!(windows),
+                            reservation_mb,
+                            memory_high_mb,
+                            memory_max_mb,
+                        );
                         if meta
                             .wait_tx
                             .try_send(DaemonMsg::Granted {
                                 lease_id: lease_id.clone(),
                                 allocated_workers: workers,
                                 reservation_mb,
-                                memory_high_mb: (!cfg!(windows)).then_some(memory_high_mb),
+                                memory_high_mb,
                                 memory_max_mb,
                                 cpu_weight,
                                 deadline_sec,
@@ -769,6 +807,8 @@ impl DaemonActor {
                                     meta,
                                     now,
                                     reservation_mb,
+                                    forecast_mb,
+                                    memory_high_mb,
                                     memory_max_mb,
                                     shadow_grant,
                                     Some(request_id),
@@ -832,7 +872,7 @@ impl DaemonActor {
         &self,
         lease_id: &LeaseId,
         git_tree_hash: Option<String>,
-        memory_high_mb: u64,
+        memory_high_mb: Option<u64>,
     ) -> Option<ShadowGrant> {
         let shadow = self.telemetry.reservation_shadow.as_ref()?;
         let lease = self.state.running.get(lease_id)?;
@@ -1216,8 +1256,11 @@ impl DaemonActor {
                             git_tree_hash: None,
                             raw_command: Vec::new(),
                             explicit_workers: None,
+                            worker_cap: None,
                             retried: announced.retried,
                             granted_mb: None,
+                            forecast_mb: None,
+                            memory_high_mb: None,
                             memory_max_mb: None,
                             handle: None,
                             #[cfg(target_os = "macos")]
@@ -1310,7 +1353,10 @@ impl DaemonActor {
                 cwd: redact_secrets(&meta.worktree_path),
                 allocated_workers: 0,
                 explicit_workers: meta.explicit_workers,
+                forecast_mb: None,
                 reservation_mb: 0,
+                memory_high_mb: None,
+                memory_max_mb: None,
                 measurements: None,
                 duration_ms: 0,
                 exit_code: None,
@@ -1404,7 +1450,21 @@ impl DaemonActor {
             );
         }
 
+        let memory_capped = report.cgroup_memory_high_events > 0
+            || report.win32_job_memory_limit_hit
+            || report
+                .peak_mb
+                .zip(meta.as_ref().and_then(|active| active.memory_max_mb))
+                .is_some_and(|(peak, cap)| peak >= cap);
+        let observation_status = ObservationStatus::from_outcome(
+            diagnosis.classification,
+            report.peak_mb.unwrap_or(0),
+            memory_capped,
+        );
+        let worker_cap = meta.as_ref().and_then(|active| active.worker_cap);
+
         if diagnosis.classification == OutcomeClass::Passed
+            && observation_status.is_uncensored()
             && let Some(ref lease) = leased
             && let Some(peak) = report.peak_mb.filter(|p| *p > 0)
         {
@@ -1415,6 +1475,13 @@ impl DaemonActor {
             ring.push_back(HistoricalRunSample {
                 allocated_workers: lease.allocated_workers,
                 peak_mb: peak,
+                context: ObservationContext::bounded(
+                    Some(lease.fingerprint.runner.as_str()),
+                    None,
+                    None,
+                    worker_cap,
+                ),
+                status: observation_status,
             });
         }
 
@@ -1440,6 +1507,8 @@ impl DaemonActor {
             completion: PersistCompletion::Run {
                 retry_candidate,
                 peak_mb: report.peak_mb.unwrap_or(0),
+                worker_cap,
+                memory_capped,
                 verified_tree,
                 reply: report.reply,
             },
@@ -1870,7 +1939,53 @@ fn unix_timestamp_secs() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ActorCommand, Duration, mpsc, oneshot, supervise_actor};
+    use super::{
+        ActorCommand, Duration, HostConfig, effective_kernel_limits, mpsc, oneshot, supervise_actor,
+    };
+
+    #[test]
+    fn kernel_limits_stay_explicit_and_preserve_windows_legacy_fallback() {
+        let cfg = HostConfig::default();
+        assert_eq!(
+            effective_kernel_limits(&cfg, false, 2_000, None, None),
+            (None, None)
+        );
+
+        let mut configured = HostConfig::default();
+        configured.host.kernel_memory_high_mb = Some(900);
+        configured.host.kernel_memory_max_mb = Some(1_500);
+        for reservation_mb in [512, 2_048] {
+            assert_eq!(
+                effective_kernel_limits(
+                    &configured,
+                    false,
+                    reservation_mb,
+                    configured.host.kernel_memory_high_mb,
+                    configured.host.kernel_memory_max_mb,
+                ),
+                (Some(900), Some(1_500))
+            );
+        }
+        assert_eq!(
+            effective_kernel_limits(&configured, true, 1_000, Some(900), Some(1_500)),
+            (None, Some(1_500))
+        );
+
+        let mut legacy = HostConfig::default();
+        legacy.pressure.windows_hard_commit_cap = true;
+        assert_eq!(
+            effective_kernel_limits(&legacy, true, 1_000, None, None),
+            (None, Some(2_500))
+        );
+        assert_eq!(
+            effective_kernel_limits(&legacy, true, 1_000, None, Some(4_096)),
+            (None, Some(4_096))
+        );
+        assert_eq!(
+            effective_kernel_limits(&legacy, false, 1_000, None, None),
+            (None, None)
+        );
+    }
 
     #[tokio::test]
     async fn actor_failure_interrupts_accept() -> anyhow::Result<()> {

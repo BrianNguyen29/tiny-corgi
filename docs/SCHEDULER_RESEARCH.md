@@ -53,16 +53,11 @@ The Linux probe reads `MemTotal` and `MemAvailable` from `/proc/meminfo`. It als
 
 The drain bypass decides whether a request is tiny using a one-worker estimate. The later grant path can select more workers. This can let a request pass a bypass check with a one-worker estimate and receive a larger reservation. The bypass check should use the reservation at the worker count that will actually be granted, or cap the bypass to one worker.
 
-### 7. The kernel limit is conflated with the admission reservation
+### 7. Reservation and kernel enforcement are separate policies
 
-The current grant path derives `memory_high` and `memory_max` directly from reservation. A forecast is an admission request. It is not automatically a safe kernel hard limit. An underestimated forecast can cause cgroup throttling or OOM behavior that would otherwise have been handled as queueing and diagnosis.
+The grant path now keeps the forecast, admission reservation, and kernel enforcement limits distinct. `forecast` is the model output. `reservation` is the amount charged to scheduler admission. `memory_high` is an optional pressure threshold. `memory_max` is an optional hard enforcement limit selected by host policy. Repository hints cannot set either kernel limit, and the legacy Windows fallback remains available when no explicit limit is configured.
 
-Separate these values.
-
-- `forecast` is the model output.
-- `reservation` is the amount charged to scheduler admission.
-- `memory_high` is an optional pressure threshold.
-- `memory_max` is a hard enforcement limit and should default to the platform policy unless measured evidence justifies setting it.
+Admission success does not imply that the forecast is a security boundary. Kernel limits remain platform policy and are exposed separately in diagnostics.
 
 ## Proposed scheduler design
 
@@ -155,9 +150,10 @@ The defensible TinyCorgi contribution is their integration for local coding-agen
 
 1. Rename the current fairness implementation or replace it with weighted service-share accounting.
 2. Replace the one-worker drain bypass check with the actual grant reservation.
-3. Implement exact-worker calibration with censoring metadata and hierarchical pooling.
-4. Replace the fixed cold-start window with budgeted probe tokens.
-5. Add surplus-only conservative backfill.
+3. Run the preregistered held-out benchmark matrix.
+4. Add an opt-in PSI AIMD outer loop.
+
+The implemented estimator now records bounded workload context, censoring status, exact-worker calibration metadata, and deterministic hierarchical fallback. The implemented scheduler now performs surplus-only conservative backfill with session FIFO, protected-head reservations, lock checks, and a bounded grant count. These are adapted operational guarantees for local workloads, not classical WFQ or EASY-backfill theorem guarantees.
 
 ### P3
 

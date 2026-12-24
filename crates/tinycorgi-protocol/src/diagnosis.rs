@@ -55,6 +55,24 @@ impl OutcomeClass {
             Self::Cancelled => "Cancelled",
         }
     }
+
+    /// Parses a canonical label stored by older history rows.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "Passed" => Some(Self::Passed),
+            "TestFailure" => Some(Self::TestFailure),
+            "OomKilled.SuspectedMemoryRegression" => Some(Self::OomKilledSuspectedMemoryRegression),
+            "OomKilled.EnvironmentalPressure" => Some(Self::OomKilledEnvironmentalPressure),
+            "OomKilled.Unknown" => Some(Self::OomKilledUnknown),
+            "RunnerWorkerCrashHang" => Some(Self::RunnerWorkerCrashHang),
+            "Timeout" => Some(Self::Timeout),
+            "PortOrLockConflict" => Some(Self::PortOrLockConflict),
+            "InfraError" => Some(Self::InfraError),
+            "Cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
 }
 
 /// Kernel CPU counters observed over a window ending near a managed deadline.
@@ -230,8 +248,19 @@ pub struct ExecutionSummary {
     pub allocated_workers: u32,
     /// Explicit worker flag supplied by caller, if any.
     pub explicit_workers: Option<u32>,
+    /// Model forecast in megabytes at the granted worker count, before any degraded grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forecast_mb: Option<u64>,
     /// Final memory reservation held by the lease in megabytes.
+    ///
+    /// Admission charges this value; it is distinct from the optional kernel limits below.
     pub reservation_mb: u64,
+    /// Configured kernel `MemoryHigh` soft limit in megabytes, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_high_mb: Option<u64>,
+    /// Configured kernel `MemoryMax` / Job Object commit limit in megabytes, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_max_mb: Option<u64>,
     /// Optional observed telemetry; older payloads omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measurements: Option<ExecutionMeasurements>,

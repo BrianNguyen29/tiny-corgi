@@ -4,8 +4,10 @@ use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 
 use tinycorgi_core::estimator::HistoricalRunSample;
-use tinycorgi_core::store::{DEFAULT_MAX_SAMPLES_PER_FINGERPRINT, HistoryStore, RecordedRun};
-use tinycorgi_protocol::{DaemonMsg, DiagnosisPayload, Fingerprint};
+use tinycorgi_core::store::{
+    DEFAULT_MAX_SAMPLES_PER_FINGERPRINT, HistoryStore, RecordedObservation, RecordedRun,
+};
+use tinycorgi_protocol::{DaemonMsg, DiagnosisPayload, Fingerprint, ObservationContext};
 use tokio::sync::oneshot;
 
 use super::unix_timestamp_secs;
@@ -29,6 +31,8 @@ pub(super) enum PersistCompletion {
     Run {
         retry_candidate: bool,
         peak_mb: u64,
+        worker_cap: Option<u32>,
+        memory_capped: bool,
         verified_tree: Option<String>,
         reply: oneshot::Sender<DaemonMsg>,
     },
@@ -123,22 +127,37 @@ fn run_store_worker(
         let persisted = match &task.completion {
             PersistCompletion::Run {
                 peak_mb,
+                worker_cap,
+                memory_capped,
                 verified_tree,
                 ..
-            } => store.record_run_with_tree(
-                &RecordedRun {
-                    lease_id: diagnosis.job_id.as_str(),
-                    fingerprint: &diagnosis.fingerprint,
-                    session_id: diagnosis.session_id.as_str(),
-                    allocated_workers: diagnosis.execution.allocated_workers,
-                    peak_mb: *peak_mb,
-                    duration_ms: diagnosis.execution.duration_ms,
-                    outcome_class: diagnosis.classification,
-                    diagnosis: Some(diagnosis),
-                    recorded_at_unix_s: task.recorded_at_unix_s,
-                },
-                verified_tree.as_deref(),
-            ),
+            } => {
+                let context = ObservationContext::bounded(
+                    Some(diagnosis.fingerprint.runner.as_str()),
+                    None,
+                    None,
+                    *worker_cap,
+                );
+                let observation = RecordedObservation {
+                    context: &context,
+                    memory_capped: *memory_capped,
+                };
+                store.record_run_with_tree_and_observation(
+                    &RecordedRun {
+                        lease_id: diagnosis.job_id.as_str(),
+                        fingerprint: &diagnosis.fingerprint,
+                        session_id: diagnosis.session_id.as_str(),
+                        allocated_workers: diagnosis.execution.allocated_workers,
+                        peak_mb: *peak_mb,
+                        duration_ms: diagnosis.execution.duration_ms,
+                        outcome_class: diagnosis.classification,
+                        diagnosis: Some(diagnosis),
+                        recorded_at_unix_s: task.recorded_at_unix_s,
+                    },
+                    &observation,
+                    verified_tree.as_deref(),
+                )
+            }
             PersistCompletion::Admission => store
                 .record_admission_diagnosis(diagnosis, task.recorded_at_unix_s)
                 .map(|()| false),

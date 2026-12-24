@@ -575,3 +575,292 @@ proptest! {
         );
     }
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: ProptestConfig::default().cases.max(256),
+        ..ProptestConfig::default()
+    })]
+
+    /// Conservative backfill never bypasses session FIFO, never grants a lock conflicting with
+    /// the protected head, is bounded per decide call, leaves the protected head's explicit
+    /// reservation intact, and still grants that head once its blocker releases.
+    #[test]
+    fn prop_conservative_backfill_preserves_fifo_locks_reservation_and_progress(
+        head_base_mb in 500u64..=4000,
+        head_per_worker_mb in 0u64..=800,
+        candidate_base_mb in 64u64..=1500,
+        candidate_per_worker_mb in 0u64..=300,
+        candidate_masks in prop::collection::vec(0u8..8, 1..=10),
+        ticks in 1u64..=3,
+    ) {
+        let cfg = HostConfig::default();
+        let head_model = MemoryModel {
+            base_mb: head_base_mb as f64,
+            per_worker_mb: head_per_worker_mb as f64,
+            is_cold_start: false,
+            is_generic_cold_start: false,
+            sample_count: 10,
+        };
+        let head_reservation = head_model.estimate_mb(1);
+        let mut state = SchedulerState::new(HostPressureSample {
+            mem_total_mb: 16_384,
+            mem_available_mb: 14_000,
+            logical_cores: 8,
+            psi_memory_some_avg10: Some(0.5),
+            psi_memory_full_avg10: Some(0.0),
+            windows_commit_pct: None,
+            mac_pressure_level: None,
+        });
+        let mut now = Duration::ZERO;
+        let mut holder = QueuedRequest {
+            request_id: 1,
+            session_id: SessionId::try_new("holder").expect("sid"),
+            fingerprint: Fingerprint {
+                repo_id: "repo".into(),
+                runner: "cargo".into(),
+                subcommand: "test".into(),
+                normalized_target: "all".into(),
+            },
+            priority: Priority::Normal,
+            explicit_workers: Some(1),
+            max_workers_cap: 1,
+            memory_model: MemoryModel {
+                base_mb: 100.0,
+                per_worker_mb: 0.0,
+                is_cold_start: false,
+                is_generic_cold_start: false,
+                sample_count: 10,
+            },
+            locks: lock_set_from_mask(0b001),
+            origin: IngressOrigin::CliRun,
+            deadline_sec: 900,
+            enqueued_at: now,
+            generic_probe_match: false,
+            last_wait_reason: None,
+        };
+        holder.locks = lock_set_from_mask(0b001);
+        state.enqueue(holder);
+        let holder_lease = match decide(&mut state, &cfg, now).as_slice() {
+            [ScheduleDecision::Grant { request_id: 1, lease_id, .. }] => lease_id.clone(),
+            decisions => panic!("expected holder grant, got {decisions:?}"),
+        };
+
+        let make = |id: u64, session: &str, model: MemoryModel, locks: Vec<LockKey>| QueuedRequest {
+            request_id: id,
+            session_id: SessionId::try_new(session).expect("sid"),
+            fingerprint: Fingerprint {
+                repo_id: "repo".into(),
+                runner: "cargo".into(),
+                subcommand: "test".into(),
+                normalized_target: "all".into(),
+            },
+            priority: Priority::Normal,
+            explicit_workers: Some(1),
+            max_workers_cap: 1,
+            memory_model: model,
+            locks,
+            origin: IngressOrigin::CliRun,
+            deadline_sec: 900,
+            enqueued_at: now,
+            generic_probe_match: false,
+            last_wait_reason: None,
+        };
+
+        // Head requests both lock 0 (held) and lock 1 (free), so lock 1 is reserved for it.
+        state.enqueue(make(2, "head", head_model, lock_set_from_mask(0b011)));
+        // Same-session follower must stay behind the head while the head is blocked.
+        state.enqueue(make(3, "head", head_model, Vec::new()));
+        for (index, mask) in candidate_masks.iter().enumerate() {
+            let id = 10 + index as u64;
+            let model = MemoryModel {
+                base_mb: candidate_base_mb as f64,
+                per_worker_mb: candidate_per_worker_mb as f64,
+                is_cold_start: false,
+                is_generic_cold_start: false,
+                sample_count: 10,
+            };
+            state.enqueue(make(
+                id,
+                &format!("candidate-{index}"),
+                model,
+                lock_set_from_mask(*mask),
+            ));
+        }
+
+        for _ in 0..ticks {
+            now += Duration::from_secs(1);
+            let decisions = decide(&mut state, &cfg, now);
+            let mut grants_this_tick = 0u32;
+            for decision in &decisions {
+                if let ScheduleDecision::Grant {
+                    request_id,
+                    workers,
+                    ..
+                } = decision
+                {
+                    prop_assert!(*request_id >= 10, "only non-head session heads may backfill: {decision:?}");
+                    let index = (*request_id - 10) as usize;
+                    let mask = candidate_masks[index];
+                    prop_assert_eq!(
+                        mask & 0b010,
+                        0,
+                        "granted candidate {} took a lock reserved for the protected head",
+                        request_id
+                    );
+                    prop_assert_eq!(
+                        mask & 0b001,
+                        0,
+                        "granted candidate {} took a lock held by a running lease",
+                        request_id
+                    );
+                    prop_assert_eq!(*workers, 1);
+                    grants_this_tick += 1;
+                }
+            }
+            prop_assert!(
+                grants_this_tick <= 4,
+                "backfill grants per decide call must stay bounded, saw {grants_this_tick}"
+            );
+            let head_queue = state
+                .session_queues
+                .get(&SessionId::try_new("head").expect("sid"))
+                .expect("head session remains queued");
+            prop_assert_eq!(head_queue[0].request_id, 2, "session head must stay at FIFO front");
+            prop_assert!(
+                head_queue.iter().any(|req| req.request_id == 3),
+                "same-session follower must not be granted or removed early"
+            );
+            prop_assert!(
+                state.headroom_mb(&cfg) >= head_reservation,
+                "backfill consumed the protected head's earmarked reservation"
+            );
+        }
+
+        state.release_lease(&holder_lease);
+        now += Duration::from_secs(1);
+        let protected = decide(&mut state, &cfg, now);
+        prop_assert!(
+            protected.iter().any(|decision| matches!(
+                decision,
+                ScheduleDecision::Grant {
+                    request_id: 2,
+                    workers: 1,
+                    reservation_mb,
+                    ..
+                } if *reservation_mb == head_reservation
+            )),
+            "protected head must grant with its reservation after release: {protected:?}"
+        );
+    }
+
+    /// A head blocked by current headroom reserves all of it from lower-ranked session heads;
+    /// once the blocker releases, the head must be admitted first.
+    #[test]
+    fn prop_headroom_blocked_head_blocks_later_heads_until_capacity_frees(
+        blocker_base_mb in 500u64..=5000,
+        head_base_mb in 1000u64..=9000,
+        candidate_base_mb in 64u64..=500,
+    ) {
+        let cfg = HostConfig::default();
+        let mut state = SchedulerState::new(HostPressureSample {
+            mem_total_mb: 16_384,
+            mem_available_mb: 14_000,
+            logical_cores: 8,
+            psi_memory_some_avg10: Some(0.5),
+            psi_memory_full_avg10: Some(0.0),
+            windows_commit_pct: None,
+            mac_pressure_level: None,
+        });
+        let model = |base_mb: u64| MemoryModel {
+            base_mb: base_mb as f64,
+            per_worker_mb: 0.0,
+            is_cold_start: false,
+            is_generic_cold_start: false,
+            sample_count: 10,
+        };
+        let make = |id: u64, session: &str, base_mb: u64, enqueued_at| QueuedRequest {
+            request_id: id,
+            session_id: SessionId::try_new(session).expect("sid"),
+            fingerprint: Fingerprint {
+                repo_id: "repo".into(),
+                runner: "cargo".into(),
+                subcommand: "test".into(),
+                normalized_target: "all".into(),
+            },
+            priority: Priority::Normal,
+            explicit_workers: Some(1),
+            max_workers_cap: 1,
+            memory_model: model(base_mb),
+            locks: Vec::new(),
+            origin: IngressOrigin::CliRun,
+            deadline_sec: 900,
+            enqueued_at,
+            generic_probe_match: false,
+            last_wait_reason: None,
+        };
+
+        state.enqueue(make(1, "blocker", blocker_base_mb, Duration::ZERO));
+        let blocker_lease = match decide(&mut state, &cfg, Duration::ZERO).as_slice() {
+            [ScheduleDecision::Grant { request_id: 1, lease_id, .. }] => lease_id.clone(),
+            decisions => panic!("expected blocker grant, got {decisions:?}"),
+        };
+
+        state.enqueue(make(2, "head", head_base_mb, Duration::ZERO));
+        state.enqueue(make(3, "later", candidate_base_mb, Duration::ZERO));
+        let headroom_before_tick = state.headroom_mb(&cfg);
+        let decisions = decide(&mut state, &cfg, Duration::from_secs(1));
+        let head_wait_reason = state
+            .session_queues
+            .get(&SessionId::try_new("head").expect("sid"))
+            .and_then(|queue| queue.front())
+            .filter(|req| req.request_id == 2)
+            .and_then(|req| req.last_wait_reason.clone());
+        let head_queued = head_wait_reason.is_some();
+        let head_blocked_by_headroom = head_wait_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("insufficient headroom"));
+        if head_blocked_by_headroom {
+            prop_assert!(
+                decisions.iter().all(|decision| !matches!(
+                    decision,
+                    ScheduleDecision::Grant { request_id: 3, .. }
+                        | ScheduleDecision::Reject { request_id: 2, .. }
+                )),
+                "a waiting headroom-blocked head must block later heads: {decisions:?}"
+            );
+            prop_assert!(
+                state
+                    .session_queues
+                    .get(&SessionId::try_new("later").expect("sid"))
+                    .is_some_and(|queue| queue.front().is_some_and(|req| req.request_id == 3)),
+                "later head must remain queued while the head's reservation is protected"
+            );
+        }
+        if head_queued {
+            let head_reservation = model(head_base_mb).estimate_mb(1);
+            let surplus_before = headroom_before_tick.saturating_sub(head_reservation);
+            prop_assert!(
+                state.headroom_mb(&cfg)
+                    >= headroom_before_tick.saturating_sub(surplus_before),
+                "later heads consumed memory reserved for the protected head"
+            );
+        }
+
+        state.release_lease(&blocker_lease);
+        let after_release = decide(&mut state, &cfg, Duration::from_secs(10));
+        if head_queued {
+            prop_assert!(
+                after_release.iter().any(|decision| matches!(
+                    decision,
+                    ScheduleDecision::Grant {
+                        request_id: 2,
+                        workers: 1,
+                        ..
+                    }
+                )),
+                "headroom-blocked head must grant after the blocker releases: {after_release:?}"
+            );
+        }
+    }
+}

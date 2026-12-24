@@ -7,14 +7,16 @@
 //! - Bounded retention compaction: enforces at most [`DEFAULT_MAX_SAMPLES_PER_FINGERPRINT`] (`100`)
 //!   samples per fingerprint plus `log_retention_days` expiry.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use thiserror::Error;
-use tinycorgi_protocol::{DiagnosisPayload, Fingerprint, OutcomeClass};
+use tinycorgi_protocol::{
+    DiagnosisPayload, Fingerprint, ObservationContext, ObservationStatus, OutcomeClass,
+};
 
 use crate::estimator::HistoricalRunSample;
 
@@ -43,6 +45,11 @@ CREATE TABLE IF NOT EXISTS run_history (
     peak_mb INTEGER NOT NULL,
     duration_ms INTEGER NOT NULL,
     outcome_class TEXT NOT NULL,
+    toolchain TEXT,
+    profile TEXT,
+    cache_mode TEXT,
+    worker_cap INTEGER,
+    observation_status TEXT,
     recorded_at_unix_s INTEGER NOT NULL
 );
 
@@ -84,6 +91,9 @@ pub enum StoreError {
     /// JSON serialization/deserialization failed for [`DiagnosisPayload`].
     #[error("diagnostics JSON codec error: {0}")]
     Json(#[from] serde_json::Error),
+    /// Additive schema migration failed without evidence of database corruption.
+    #[error("schema migration error: {0}")]
+    Migration(String),
 }
 
 /// Summary of opening or recovering the SQLite history store.
@@ -118,6 +128,15 @@ pub struct RecordedRun<'a> {
     pub diagnosis: Option<&'a DiagnosisPayload>,
     /// Unix timestamp in seconds when recorded.
     pub recorded_at_unix_s: i64,
+}
+
+/// Optional bounded estimator context and cap exposure for one recorded run.
+#[derive(Debug, Clone)]
+pub struct RecordedObservation<'a> {
+    /// Bounded labels; invalid tokens are dropped before persistence.
+    pub context: &'a ObservationContext,
+    /// `true` when a memory cap or throttle may have censored the observed peak.
+    pub memory_capped: bool,
 }
 
 /// Summary returned after running retention and sample-cap compaction.
@@ -227,7 +246,17 @@ impl HistoryStore {
 
     /// Records a finished run (and optional diagnosis) in one WAL transaction.
     pub fn record_run(&mut self, run: &RecordedRun<'_>) -> Result<(), StoreError> {
-        self.record_run_with_tree(run, None).map(|_| ())
+        self.record_run_inner(run, None, None).map(|_| ())
+    }
+
+    /// Records a finished run together with bounded estimator context and cap exposure.
+    pub fn record_run_with_observation(
+        &mut self,
+        run: &RecordedRun<'_>,
+        observation: &RecordedObservation<'_>,
+    ) -> Result<(), StoreError> {
+        self.record_run_inner(run, None, Some(observation))
+            .map(|_| ())
     }
 
     /// Records a run with a client-verified clean Git tree and returns whether it
@@ -237,11 +266,38 @@ impl HistoryStore {
         run: &RecordedRun<'_>,
         verified_tree: Option<&str>,
     ) -> Result<bool, StoreError> {
+        self.record_run_inner(run, verified_tree, None)
+    }
+
+    /// Records a run with a verified tree and bounded estimator context metadata.
+    pub fn record_run_with_tree_and_observation(
+        &mut self,
+        run: &RecordedRun<'_>,
+        observation: &RecordedObservation<'_>,
+        verified_tree: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        self.record_run_inner(run, verified_tree, Some(observation))
+    }
+
+    fn record_run_inner(
+        &mut self,
+        run: &RecordedRun<'_>,
+        verified_tree: Option<&str>,
+        observation: Option<&RecordedObservation<'_>>,
+    ) -> Result<bool, StoreError> {
         let fp_key = fingerprint_storage_key(run.fingerprint);
         let workers = i64::from(run.allocated_workers.max(1));
         let peak_mb = i64::try_from(run.peak_mb).unwrap_or(i64::MAX);
         let duration_ms = i64::try_from(run.duration_ms).unwrap_or(i64::MAX);
         let outcome = run.outcome_class.as_str();
+        let mut context = observation
+            .map(|item| item.context.clone())
+            .unwrap_or_default();
+        context.sanitize();
+        let memory_capped = observation.is_some_and(|item| item.memory_capped);
+        let observation_status =
+            ObservationStatus::from_outcome(run.outcome_class, run.peak_mb, memory_capped);
+        let worker_cap = context.worker_cap.map(i64::from);
 
         let tx = self
             .conn
@@ -258,8 +314,9 @@ impl HistoryStore {
             "INSERT INTO run_history (
                 lease_id, fingerprint_key, repo_id, runner, subcommand, normalized_target,
                 session_id, allocated_workers, peak_mb, duration_ms, outcome_class,
+                toolchain, profile, cache_mode, worker_cap, observation_status,
                 recorded_at_unix_s
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 run.lease_id,
                 &fp_key,
@@ -272,6 +329,11 @@ impl HistoryStore {
                 peak_mb,
                 duration_ms,
                 outcome,
+                context.toolchain.as_deref(),
+                context.profile.as_deref(),
+                context.cache_mode.as_deref(),
+                worker_cap,
+                observation_status.as_str(),
                 run.recorded_at_unix_s,
             ],
         )?;
@@ -313,7 +375,10 @@ impl HistoryStore {
         )
     }
 
-    /// Loads the most recent successful positive-peak samples in oldest-to-newest order.
+    /// Loads the most recent uncensored positive-peak samples in oldest-to-newest order.
+    ///
+    /// Older rows without observation metadata remain eligible when they are `Passed` with a
+    /// positive peak, preserving the historic loader contract. Censored rows are excluded.
     pub fn load_samples_for_fingerprint(
         &self,
         fingerprint: &Fingerprint,
@@ -321,43 +386,98 @@ impl HistoryStore {
     ) -> Result<Vec<HistoricalRunSample>, StoreError> {
         let fp_key = fingerprint_storage_key(fingerprint);
         let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
-        let mut stmt = self.conn.prepare(
-            "SELECT allocated_workers, peak_mb FROM run_history
-             WHERE fingerprint_key = ?1 AND peak_mb > 0 AND outcome_class = ?3
-             ORDER BY id DESC LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(
-            params![fp_key, limit_i64, OutcomeClass::Passed.as_str()],
-            |row| {
-                let workers = u32::try_from(row.get::<_, i64>(0)?.max(1)).unwrap_or(1);
-                let peak_mb = u64::try_from(row.get::<_, i64>(1)?.max(0)).unwrap_or(0);
-                Ok(HistoricalRunSample {
-                    allocated_workers: workers,
-                    peak_mb,
-                })
-            },
-        )?;
-
+        let extended = self.has_extended_history_columns()?;
         let mut rev = Vec::new();
-        for item in rows {
-            rev.push(item?);
+        if extended {
+            let mut stmt = self.conn.prepare(
+                "SELECT allocated_workers, peak_mb, outcome_class, toolchain, profile, cache_mode,
+                        worker_cap, observation_status
+                 FROM run_history
+                 WHERE fingerprint_key = ?1 AND peak_mb > 0 AND outcome_class = ?3
+                   AND (observation_status IS NULL OR observation_status = ?4)
+                 ORDER BY id DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(
+                params![
+                    fp_key,
+                    limit_i64,
+                    OutcomeClass::Passed.as_str(),
+                    ObservationStatus::Success.as_str()
+                ],
+                |row| extended_sample_from_row(row, 0),
+            )?;
+            for item in rows {
+                rev.push(item?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT allocated_workers, peak_mb, outcome_class FROM run_history
+                 WHERE fingerprint_key = ?1 AND peak_mb > 0 AND outcome_class = ?3
+                 ORDER BY id DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(
+                params![fp_key, limit_i64, OutcomeClass::Passed.as_str()],
+                |row| legacy_sample_from_row(row, 0),
+            )?;
+            for item in rows {
+                rev.push(item?);
+            }
         }
         rev.reverse();
         Ok(rev)
     }
 
-    /// Preloads recent successful positive-peak samples grouped by [`Fingerprint`].
+    /// Loads every recent observation for a fingerprint, including censored and missing peaks.
+    ///
+    /// Callers that train calibration must filter with
+    /// [`HistoricalRunSample::is_calibratable`].
+    pub fn load_observations_for_fingerprint(
+        &self,
+        fingerprint: &Fingerprint,
+        limit: usize,
+    ) -> Result<Vec<HistoricalRunSample>, StoreError> {
+        let fp_key = fingerprint_storage_key(fingerprint);
+        let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+        let extended = self.has_extended_history_columns()?;
+        let mut rev = Vec::new();
+        if extended {
+            let mut stmt = self.conn.prepare(
+                "SELECT allocated_workers, peak_mb, outcome_class, toolchain, profile, cache_mode,
+                        worker_cap, observation_status
+                 FROM run_history
+                 WHERE fingerprint_key = ?1
+                 ORDER BY id DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![fp_key, limit_i64], |row| {
+                extended_sample_from_row(row, 0)
+            })?;
+            for item in rows {
+                rev.push(item?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT allocated_workers, peak_mb, outcome_class FROM run_history
+                 WHERE fingerprint_key = ?1
+                 ORDER BY id DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![fp_key, limit_i64], |row| {
+                legacy_sample_from_row(row, 0)
+            })?;
+            for item in rows {
+                rev.push(item?);
+            }
+        }
+        rev.reverse();
+        Ok(rev)
+    }
+
+    /// Preloads recent uncensored positive-peak samples grouped by [`Fingerprint`].
     pub fn load_all_recent_samples(
         &self,
         per_fp_cap: usize,
     ) -> Result<HashMap<Fingerprint, VecDeque<HistoricalRunSample>>, StoreError> {
         let cap = per_fp_cap.max(1);
-        let mut stmt = self.conn.prepare(
-            "SELECT repo_id, runner, subcommand, normalized_target, allocated_workers, peak_mb
-             FROM run_history
-             WHERE peak_mb > 0 AND outcome_class = ?1
-             ORDER BY id ASC",
-        )?;
+        let extended = self.has_extended_history_columns()?;
         let mut grouped: HashMap<Fingerprint, VecDeque<HistoricalRunSample>> = HashMap::new();
         let rows = stmt.query_map([OutcomeClass::Passed.as_str()], |row| {
             let fp = Fingerprint {
@@ -374,18 +494,55 @@ impl HistoryStore {
                     allocated_workers: workers,
                     peak_mb,
                 },
-            ))
-        })?;
-
-        for row in rows {
-            let (fp, sample) = row?;
-            let ring = grouped.entry(fp).or_default();
-            if ring.len() >= cap {
-                ring.pop_front();
+            )?;
+            for row in rows {
+                let (fp, sample) = row?;
+                if !sample.is_calibratable() {
+                    continue;
+                }
+                let ring = grouped.entry(fp).or_default();
+                if ring.len() >= cap {
+                    ring.pop_front();
+                }
+                ring.push_back(sample);
             }
-            ring.push_back(sample);
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT repo_id, runner, subcommand, normalized_target, allocated_workers, peak_mb,
+                        outcome_class
+                 FROM run_history
+                 WHERE peak_mb > 0 AND outcome_class = ?1
+                 ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map([OutcomeClass::Passed.as_str()], |row| {
+                let fp = Fingerprint {
+                    repo_id: row.get(0)?,
+                    runner: row.get(1)?,
+                    subcommand: row.get(2)?,
+                    normalized_target: row.get(3)?,
+                };
+                Ok((fp, legacy_sample_from_row(row, 4)?))
+            })?;
+            for row in rows {
+                let (fp, sample) = row?;
+                let ring = grouped.entry(fp).or_default();
+                if ring.len() >= cap {
+                    ring.pop_front();
+                }
+                ring.push_back(sample);
+            }
         }
         Ok(grouped)
+    }
+
+    fn has_extended_history_columns(&self) -> Result<bool, StoreError> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(run_history)")?;
+        let columns: HashSet<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<_, _>>()?;
+        Ok(EXTENDED_HISTORY_COLUMNS
+            .iter()
+            .all(|name| columns.contains(*name)))
     }
 
     /// Retrieves a stored diagnosis payload by job/lease identifier.
@@ -455,10 +612,17 @@ impl HistoryStore {
                    AND id NOT IN (
                        SELECT id FROM run_history
                        WHERE fingerprint_key = ?1
-                       ORDER BY (outcome_class = ?3 AND peak_mb > 0) DESC, id DESC
+                       ORDER BY (outcome_class = ?3 AND peak_mb > 0
+                           AND (observation_status IS NULL OR observation_status = ?4)) DESC,
+                           id DESC
                        LIMIT ?2
                    )",
-                params![fp_key, keep_cap, OutcomeClass::Passed.as_str()],
+                params![
+                    fp_key,
+                    keep_cap,
+                    OutcomeClass::Passed.as_str(),
+                    ObservationStatus::Success.as_str()
+                ],
             )?;
             pruned_excess_samples = pruned_excess_samples.saturating_add(removed);
         }
@@ -520,6 +684,69 @@ fn write_diagnosis(
     Ok(())
 }
 
+/// Columns added by the backward-compatible observation-metadata migration.
+const EXTENDED_HISTORY_COLUMNS: [&str; 5] = [
+    "toolchain",
+    "profile",
+    "cache_mode",
+    "worker_cap",
+    "observation_status",
+];
+
+fn legacy_observation_status(outcome: &str, peak_mb: u64) -> ObservationStatus {
+    match OutcomeClass::parse(outcome) {
+        Some(class) => ObservationStatus::from_outcome(class, peak_mb, false),
+        None if peak_mb == 0 => ObservationStatus::MissingPeak,
+        None => ObservationStatus::Failed,
+    }
+}
+
+fn legacy_sample_from_row(
+    row: &rusqlite::Row<'_>,
+    offset: usize,
+) -> rusqlite::Result<HistoricalRunSample> {
+    let workers = u32::try_from(row.get::<_, i64>(offset)?.max(1)).unwrap_or(1);
+    let peak_mb = u64::try_from(row.get::<_, i64>(offset + 1)?.max(0)).unwrap_or(0);
+    let outcome: String = row.get(offset + 2)?;
+    Ok(HistoricalRunSample {
+        allocated_workers: workers,
+        peak_mb,
+        context: ObservationContext::default(),
+        status: legacy_observation_status(&outcome, peak_mb),
+    })
+}
+
+fn extended_sample_from_row(
+    row: &rusqlite::Row<'_>,
+    offset: usize,
+) -> rusqlite::Result<HistoricalRunSample> {
+    let workers = u32::try_from(row.get::<_, i64>(offset)?.max(1)).unwrap_or(1);
+    let peak_mb = u64::try_from(row.get::<_, i64>(offset + 1)?.max(0)).unwrap_or(0);
+    let outcome: String = row.get(offset + 2)?;
+    let toolchain: Option<String> = row.get(offset + 3)?;
+    let profile: Option<String> = row.get(offset + 4)?;
+    let cache_mode: Option<String> = row.get(offset + 5)?;
+    let worker_cap = row
+        .get::<_, Option<i64>>(offset + 6)?
+        .and_then(|cap| u32::try_from(cap).ok());
+    let raw_status: Option<String> = row.get(offset + 7)?;
+    let status = raw_status
+        .as_deref()
+        .and_then(ObservationStatus::parse)
+        .unwrap_or_else(|| legacy_observation_status(&outcome, peak_mb));
+    Ok(HistoricalRunSample {
+        allocated_workers: workers,
+        peak_mb,
+        context: ObservationContext::bounded(
+            toolchain.as_deref(),
+            profile.as_deref(),
+            cache_mode.as_deref(),
+            worker_cap,
+        ),
+        status,
+    })
+}
+
 /// Builds the canonical storage key for a command [`Fingerprint`].
 #[must_use]
 pub fn fingerprint_storage_key(fp: &Fingerprint) -> String {
@@ -536,7 +763,7 @@ fn is_corruption_error(err: &StoreError) -> bool {
             sql_err.sqlite_error_code(),
             Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
         ),
-        StoreError::Io(_) | StoreError::Json(_) => false,
+        StoreError::Io(_) | StoreError::Json(_) | StoreError::Migration(_) => false,
     }
 }
 
@@ -559,6 +786,7 @@ fn open_verified_connection(path: &Path) -> Result<Connection, StoreError> {
     }
 
     conn.execute_batch(SCHEMA_SQL)?;
+    migrate_run_history(&conn)?;
     conn.execute(
         "INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('schema_version', ?1)",
         params![STORE_SCHEMA_VERSION],
@@ -640,7 +868,8 @@ fn quarantine_corrupt_db(path: &Path) -> Result<PathBuf, StoreError> {
 mod tests {
     use tempfile::TempDir;
     use tinycorgi_protocol::{
-        ExecutionSummary, LeaseId, RecommendedAction, RecommendedActionType, SessionId,
+        ExecutionSummary, LeaseId, ObservationContext, ObservationStatus, RecommendedAction,
+        RecommendedActionType, SessionId,
     };
 
     use super::*;
@@ -669,7 +898,10 @@ mod tests {
                 cwd: "/tmp/repo".to_string(),
                 allocated_workers: 4,
                 explicit_workers: None,
+                forecast_mb: None,
                 reservation_mb: 1024,
+                memory_high_mb: None,
+                memory_max_mb: None,
                 duration_ms: 450,
                 exit_code: Some(0),
                 signal: None,

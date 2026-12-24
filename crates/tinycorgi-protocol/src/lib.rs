@@ -13,7 +13,8 @@ pub use config::{
 };
 pub use diagnosis::{
     DeadlineCpuWindow, DiagnosisPayload, Evidence, ExecutionMeasurements, ExecutionSummary,
-    OutcomeClass, RecommendedAction, RecommendedActionType,
+    MAX_CONTEXT_TOKEN_BYTES, ObservationContext, ObservationStatus, OutcomeClass,
+    RecommendedAction, RecommendedActionType, bounded_context_token,
 };
 pub use ipc::{
     ActiveJobView, AdmissionBudget, ClientMsg, ContainmentHandle, DaemonMsg, HeldLockView,

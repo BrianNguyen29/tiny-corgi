@@ -321,6 +321,7 @@ fn sample_client_messages(
     ]
 }
 
+#[allow(clippy::too_many_lines)]
 fn sample_daemon_messages(
     lease_id: &LeaseId,
     session_id: &SessionId,
@@ -339,7 +340,10 @@ fn sample_daemon_messages(
             cwd: "/home/dev/repo".to_string(),
             allocated_workers: 4,
             explicit_workers: None,
+            forecast_mb: Some(2400),
             reservation_mb: 2580,
+            memory_high_mb: Some(2880),
+            memory_max_mb: Some(3600),
             measurements: None,
             duration_ms: 19340,
             exit_code: Some(137),

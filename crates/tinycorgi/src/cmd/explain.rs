@@ -50,6 +50,17 @@ fn render_text(diagnosis: &DiagnosisPayload) -> String {
         "{} · {} ms · {} workers · {} MiB reserved",
         diagnosis.fingerprint.runner, run.duration_ms, run.allocated_workers, run.reservation_mb
     );
+    if let Some(forecast) = run.forecast_mb {
+        let _ = writeln!(out, "Forecast · {forecast} MiB");
+    }
+    if run.memory_high_mb.is_some() || run.memory_max_mb.is_some() {
+        let _ = writeln!(
+            out,
+            "Kernel limits · memory.high {} · memory.max {}",
+            measured(run.memory_high_mb),
+            measured(run.memory_max_mb)
+        );
+    }
     if !run.command.is_empty() {
         let _ = writeln!(out, "Command · {}", run.command.join(" "));
     }
@@ -220,7 +231,10 @@ mod tests {
                 cwd: "/tmp/repo".to_string(),
                 allocated_workers: 2,
                 explicit_workers: Some(2),
+                forecast_mb: Some(980),
                 reservation_mb: 1_024,
+                memory_high_mb: Some(1_200),
+                memory_max_mb: Some(1_500),
                 measurements: None,
                 duration_ms: 5_000,
                 exit_code: Some(101),
@@ -254,6 +268,8 @@ mod tests {
             "Queue 1200 ms",
             "Last wait reason · headroom",
             "Measured peak 900 MiB",
+            "Forecast · 980 MiB",
+            "Kernel limits · memory.high 1200 · memory.max 1500",
             "Reservation use · 88% (within reservation)",
             "Exit code 101",
             "Suggested workers · 1",

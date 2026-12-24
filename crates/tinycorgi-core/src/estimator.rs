@@ -3,14 +3,64 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+pub use tinycorgi_protocol::{ObservationContext, ObservationStatus};
 
 /// Historical run measurement used to train [`MemoryModel`] for a single fingerprint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// The context fields and censoring status are optional on older serialized observations: absent
+/// values default to an empty context and [`ObservationStatus::Success`], matching the historic
+/// loader semantics where only clean positive-peak completions were persisted into the estimator.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct HistoricalRunSample {
     /// Worker count allocated during that historical run.
     pub allocated_workers: u32,
-    /// Observed peak memory in megabytes.
+    /// Observed peak memory in megabytes; `0` denotes a missing positive peak.
     pub peak_mb: u64,
+}
+
+impl HistoricalRunSample {
+    /// Builds an uncensored clean-success sample with no context metadata.
+    #[must_use]
+    pub const fn uncensored(allocated_workers: u32, peak_mb: u64) -> Self {
+        Self {
+            allocated_workers,
+            peak_mb,
+            context: ObservationContext {
+                toolchain: None,
+                profile: None,
+                cache_mode: None,
+                worker_cap: None,
+            },
+            status: ObservationStatus::Success,
+        }
+    }
+
+    /// Reports whether this sample may enter uncensored calibration.
+    ///
+    /// A positive peak is required, and every censored or failed observation is excluded.
+    #[must_use]
+    pub const fn is_calibratable(&self) -> bool {
+        self.peak_mb > 0 && self.status.is_uncensored()
+    }
+
+    /// Calibration weight: `1` for uncensored clean successes, `0` for censored or missing peaks.
+    #[must_use]
+    pub const fn calibration_weight(&self) -> u32 {
+        if self.is_calibratable() {
+            self.status.calibration_weight()
+        } else {
+            0
+        }
+    }
+}
+
+fn historical_context_is_empty(context: &ObservationContext) -> bool {
+    context.is_empty()
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn historical_status_is_success(status: &ObservationStatus) -> bool {
+    status.is_uncensored()
 }
 
 /// Linear memory footprint model parameterized by fixed base memory `b` and per-worker cost `w`.
@@ -61,6 +111,45 @@ pub struct HistoricalBound {
     pub sample_count: u32,
     /// Whether the bucket is sparse or has enough observations to be empirical evidence.
     pub kind: BoundKind,
+}
+
+/// Provenance of the worker-count calibration selected for a reservation.
+///
+/// The variants identify which arithmetic source was chosen. They are not statistical coverage
+/// levels; only an exact adequately sampled bucket is described as exact-worker calibration, and
+/// nearby or global fallbacks remain conservative engineering heuristics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CalibrationScope {
+    /// At least [`MIN_CALIBRATED_SAMPLES`] positive observations exist at the requested workers.
+    ExactWorker,
+    /// No adequately sampled exact bucket existed; the nearest adequately sampled worker bucket
+    /// produced a bound at least as conservative as the global model.
+    NearbyWorker {
+        /// Observed worker count whose bucket supplied the fallback bound.
+        observed_workers: u32,
+    },
+    /// No adequately sampled exact or nearby bucket governed; the global fitted model or runner
+    /// prior supplied a conservative fallback reservation.
+    GlobalConservative,
+}
+
+/// Memory reservation for one worker count together with explicit calibration provenance.
+///
+/// `kind` shares [`BoundKind`]'s honest labels: [`BoundKind::EmpiricalHistory`] does not imply
+/// finite-sample conformal coverage, and [`BoundKind::SparseHistory`] or
+/// [`BoundKind::ColdStartPrior`] never claim calibrated coverage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalibratedReservation {
+    /// Requested worker count, normalized to at least one.
+    pub workers: u32,
+    /// Reserved memory in megabytes, including [`MEMORY_SAFETY_FACTOR`].
+    pub reservation_mb: u64,
+    /// Number of positive observations backing the selected calibration source.
+    pub sample_count: u32,
+    /// Honest strength label for the selected source.
+    pub kind: BoundKind,
+    /// Which hierarchy level produced `reservation_mb`.
+    pub scope: CalibrationScope,
 }
 
 impl MemoryModel {
@@ -131,7 +220,7 @@ pub fn historical_bound_at(
     let mut matching: Vec<u64> = samples
         .iter()
         .rev()
-        .filter(|s| s.allocated_workers == workers && s.peak_mb > 0)
+        .filter(|s| s.allocated_workers == workers && s.is_calibratable())
         .take(MODEL_SAMPLE_WINDOW)
         .map(|s| s.peak_mb)
         .collect();
@@ -163,7 +252,7 @@ fn fit_from_samples(
     for sample in samples
         .iter()
         .rev()
-        .filter(|s| s.peak_mb > 0)
+        .filter(|s| s.is_calibratable())
         .take(MODEL_SAMPLE_WINDOW)
     {
         by_workers
@@ -313,6 +402,12 @@ fn runner_prior_model(runner: &str, unknown_job_mb: u64) -> MemoryModel {
     }
 }
 
+fn reservation_for_p90(p90_mb: u64) -> u64 {
+    ((p90_mb as f64) * MEMORY_SAFETY_FACTOR)
+        .round()
+        .max(MIN_BASE_MB) as u64
+}
+
 fn nearest_rank_p90(sorted_ascending: &[u64]) -> u64 {
     debug_assert_ne!(sorted_ascending.len(), 0);
     let len = sorted_ascending.len();
@@ -352,10 +447,12 @@ mod tests {
             HistoricalRunSample {
                 allocated_workers: 4,
                 peak_mb: 2000,
+                ..Default::default()
             },
             HistoricalRunSample {
                 allocated_workers: 4,
                 peak_mb: 2000,
+                ..Default::default()
             },
         ];
         let model_single = MemoryModel::from_history_or_prior("pytest", &single_w, None, 8, 2048);
@@ -370,10 +467,12 @@ mod tests {
             HistoricalRunSample {
                 allocated_workers: 2,
                 peak_mb: 1200,
+                ..Default::default()
             },
             HistoricalRunSample {
                 allocated_workers: 6,
                 peak_mb: 2800,
+                ..Default::default()
             },
         ];
         let model_multi = MemoryModel::from_history_or_prior("pytest", &multi_w, None, 8, 2048);
@@ -429,6 +528,7 @@ mod tests {
             HistoricalRunSample {
                 allocated_workers: 4,
                 peak_mb: 4_000,
+                ..Default::default()
             };
             30
         ];
@@ -551,6 +651,7 @@ mod tests {
             HistoricalRunSample {
                 allocated_workers: 8,
                 peak_mb: 2_000,
+                ..Default::default()
             };
             10
         ];
@@ -627,6 +728,7 @@ mod tests {
                 HistoricalRunSample {
                     allocated_workers: 4,
                     peak_mb: 800,
+                    ..Default::default()
                 };
                 count
             ];
@@ -651,6 +753,7 @@ mod tests {
             HistoricalRunSample {
                 allocated_workers: 4,
                 peak_mb: 800,
+                ..Default::default()
             };
             MIN_CALIBRATED_SAMPLES
         ];

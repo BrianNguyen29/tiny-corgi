@@ -1935,4 +1935,72 @@ mod infeasible_admission {
         assert!(hint.contains("Admission deferred after 5s"), "{hint}");
         assert_eq!(state.queued_len(), 0);
     }
+
+    #[test]
+    fn configured_kernel_limits_stay_fixed_across_reservations() {
+        let mut cfg = HostConfig::default();
+        cfg.host.kernel_memory_high_mb = Some(900);
+        cfg.host.kernel_memory_max_mb = Some(1_200);
+        let mut state = SchedulerState::new(pressure(16_384, 14_000));
+        let headroom_before = state.headroom_mb(&cfg);
+
+        let mut first = make_req(1, "sess-a", "cargo", Priority::Normal, 0);
+        first.explicit_workers = Some(1);
+        first.memory_model = exact_model(1_150);
+        let mut second = make_req(2, "sess-b", "cargo", Priority::Normal, 0);
+        second.explicit_workers = Some(1);
+        second.memory_model = exact_model(2_400);
+        state.enqueue(first);
+        state.enqueue(second);
+
+        let decisions = decide(&mut state, &cfg, Duration::ZERO);
+        let grants = decisions
+            .iter()
+            .filter_map(|decision| match decision {
+                ScheduleDecision::Grant {
+                    request_id,
+                    forecast_mb,
+                    reservation_mb,
+                    memory_high_mb,
+                    memory_max_mb,
+                    ..
+                } => Some((
+                    *request_id,
+                    *forecast_mb,
+                    *reservation_mb,
+                    *memory_high_mb,
+                    *memory_max_mb,
+                )),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(grants.len(), 2, "both requests fit: {decisions:?}");
+        for (_, forecast, reservation, high, max) in &grants {
+            assert_eq!(forecast, reservation);
+            assert_eq!(*high, Some(900));
+            assert_eq!(*max, Some(1_200));
+        }
+        let reservations: Vec<u64> = grants.iter().map(|grant| grant.2).collect();
+        assert_ne!(reservations[0], reservations[1]);
+        assert_eq!(
+            state.headroom_mb(&cfg),
+            headroom_before.saturating_sub(reservations.iter().sum::<u64>())
+        );
+
+        let mut default_state = SchedulerState::new(pressure(16_384, 14_000));
+        let mut request = make_req(1, "sess-a", "cargo", Priority::Normal, 0);
+        request.explicit_workers = Some(1);
+        request.memory_model = exact_model(1_150);
+        default_state.enqueue(request);
+        let default_decisions = decide(&mut default_state, &HostConfig::default(), Duration::ZERO);
+        assert!(matches!(
+            default_decisions.as_slice(),
+            [ScheduleDecision::Grant {
+                reservation_mb: 1_150,
+                memory_high_mb: None,
+                memory_max_mb: None,
+                ..
+            }]
+        ));
+    }
 }
