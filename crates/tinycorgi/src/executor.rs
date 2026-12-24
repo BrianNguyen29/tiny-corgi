@@ -18,6 +18,8 @@ use tinycorgi_core::config_loader::{RepoHintsLoad, load_repo_hints, select_clamp
 use tinycorgi_core::fingerprint::{
     build_fingerprint, git_worktree_is_clean, resolve_git_tree_hash, resolve_repo_id,
 };
+#[cfg(target_os = "macos")]
+use tinycorgi_core::ipc::send_and_recv;
 use tinycorgi_core::ipc::{IpcError, LocalIpcStream, connect_local_verified, write_frame};
 use tinycorgi_core::locks::normalize_lock_keys;
 #[cfg(target_os = "macos")]
@@ -29,9 +31,10 @@ use tinycorgi_core::platform::{
 use tinycorgi_core::session::resolve_session;
 use tinycorgi_protocol::{
     ClampedProfileHints, ClientMsg, ContainmentHandle, DeadlineCpuWindow, DiagnosisPayload,
-    Fingerprint, HostConfig, IngressOrigin, LeaseId, LockKey, Priority, SessionId,
-    UnavailablePolicy,
+    Fingerprint, HostConfig, IngressOrigin, LeaseId, LockKey, Priority, SessionId, UnavailablePolicy,
 };
+#[cfg(target_os = "macos")]
+use tinycorgi_protocol::DaemonMsg;
 use tokio::process::Command;
 use tokio::time::timeout;
 
