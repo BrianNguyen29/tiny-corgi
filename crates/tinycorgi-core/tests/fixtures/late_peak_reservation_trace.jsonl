@@ -1,0 +1,10 @@
+{"t_ms":0,"kind":"trace_header","source":"simulated","description":"late peak reservation replay fixture"}
+{"t_ms":0,"kind":"pressure","mem_total_mb":16384,"mem_available_mb":12000,"logical_cores":8,"psi_some_avg10":1.0,"psi_full_avg10":0.0}
+{"t_ms":0,"kind":"enqueue","request_id":1,"session":"builder","runner":"cargo","priority":"normal","explicit_workers":2,"max_workers_cap":8,"base_mb":500.0,"per_worker_mb":500.0,"locks":[],"origin":"cli_run"}
+{"t_ms":0,"kind":"tick"}
+{"t_ms":10000,"kind":"heartbeat","request_id":1,"usage_mb":900}
+{"t_ms":20000,"kind":"pressure","mem_total_mb":16384,"mem_available_mb":7100,"logical_cores":8,"psi_some_avg10":1.0,"psi_full_avg10":0.0}
+{"t_ms":30000,"kind":"heartbeat","request_id":1,"usage_mb":2600}
+{"t_ms":40000,"kind":"pressure","mem_total_mb":16384,"mem_available_mb":5400,"logical_cores":8,"psi_some_avg10":1.0,"psi_full_avg10":0.0}
+{"t_ms":40000,"kind":"enqueue","request_id":2,"session":"follow-up","runner":"cargo","priority":"normal","explicit_workers":1,"max_workers_cap":8,"base_mb":1500.0,"per_worker_mb":500.0,"locks":[],"origin":"cli_run"}
+{"t_ms":40000,"kind":"tick"}

@@ -55,6 +55,7 @@ const AUTOSTART_DEADLINE: Duration = Duration::from_secs(2);
 const AUTOSTART_POLL_INTERVAL: Duration = Duration::from_millis(25);
 pub(crate) const DAEMON_RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
 const QUEUE_NOTICE_TIMEOUT: Duration = Duration::from_secs(4);
+const QUEUE_TERMINAL_REPLY_GRACE: Duration = Duration::from_millis(250);
 /// How the managed client launches the workload after the daemon grants a lease.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchMode {
@@ -935,6 +936,7 @@ fn print_rejection(
     exit_code
 }
 
+#[allow(clippy::too_many_lines)]
 async fn wait_for_lease_grant(
     stream: &mut LocalIpcStream,
     request: &ClientMsg,
@@ -942,7 +944,7 @@ async fn wait_for_lease_grant(
     queue_limit: Option<Duration>,
 ) -> Result<LeaseNegotiation, NegotiationError> {
     let requested_at = Instant::now();
-    let queue_deadline = queue_limit.map(|limit| requested_at + limit);
+    let mut queue_deadline = queue_limit.map(|limit| requested_at + limit);
     let first_reply = timeout(DAEMON_RESPONSE_TIMEOUT, send_and_recv(stream, request))
         .await
         .context("timed out waiting for the first lease reply")
@@ -956,8 +958,11 @@ async fn wait_for_lease_grant(
                 position,
                 reason,
                 headroom_mb,
+                queue_remaining_ms,
                 ..
             } => {
+                queue_deadline =
+                    merge_queue_deadline(queue_deadline, Instant::now(), queue_remaining_ms);
                 if !printed_wait {
                     eprintln!(
                         "[tinycorgi] queued at position {position} ({reason}, headroom {headroom_mb} MiB) · tinycorgi status --session"
@@ -1020,6 +1025,9 @@ async fn wait_for_lease_grant(
             Some(deadline) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
+                    if let Some(rejection) = read_terminal_rejection(stream).await {
+                        return Ok(rejection);
+                    }
                     return Err(NegotiationError::QueueDisconnected(anyhow::anyhow!(
                         "retry queue window closed before a grant"
                     )));
@@ -1028,11 +1036,56 @@ async fn wait_for_lease_grant(
             }
             None => QUEUE_NOTICE_TIMEOUT,
         };
-        reply = timeout(notice_wait, read_frame(stream))
-            .await
-            .context("timed out waiting for a queue update")
-            .and_then(|result| result.context("reading a queue update"))
-            .map_err(NegotiationError::QueueDisconnected)?;
+        reply = match timeout(notice_wait, read_frame(stream)).await {
+            Ok(result) => result
+                .context("reading a queue update")
+                .map_err(NegotiationError::QueueDisconnected)?,
+            Err(_) if queue_deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
+                if let Some(rejection) = read_terminal_rejection(stream).await {
+                    return Ok(rejection);
+                }
+                return Err(NegotiationError::QueueDisconnected(anyhow::anyhow!(
+                    "retry queue window closed before a grant"
+                )));
+            }
+            Err(_) => {
+                return Err(NegotiationError::QueueDisconnected(anyhow::anyhow!(
+                    "timed out waiting for a queue update"
+                )));
+            }
+        };
+    }
+}
+
+async fn read_terminal_rejection(stream: &mut LocalIpcStream) -> Option<LeaseNegotiation> {
+    match timeout(QUEUE_TERMINAL_REPLY_GRACE, read_frame(stream)).await {
+        Ok(Ok(DaemonMsg::Rejected {
+            reason,
+            exit_code_suggestion,
+            agent_hint,
+            diagnosis_id,
+        })) => Some(LeaseNegotiation::Rejected {
+            reason,
+            exit_code_suggestion,
+            agent_hint,
+            diagnosis_id,
+        }),
+        _ => None,
+    }
+}
+
+fn merge_queue_deadline(
+    current: Option<Instant>,
+    received_at: Instant,
+    remaining_ms: Option<u64>,
+) -> Option<Instant> {
+    let server_deadline = remaining_ms
+        .and_then(|remaining| received_at.checked_add(Duration::from_millis(remaining)));
+    match (current, server_deadline) {
+        (Some(current), Some(server)) => Some(current.min(server)),
+        (Some(current), None) => Some(current),
+        (None, Some(server)) => Some(server),
+        (None, None) => None,
     }
 }
 
@@ -1382,5 +1435,31 @@ mod tests {
         let merged = merge_locks(explicit, Some(&hints));
         assert_eq!(merged.len(), 2, "duplicate resource requests collapse");
         assert_eq!(merged[1].as_str(), "host:port:5432");
+    }
+
+    #[test]
+    fn daemon_queue_deadline_is_used_without_extending_a_local_deadline() {
+        let received_at = Instant::now();
+        for seconds in [59, 60, 61] {
+            let local = received_at + Duration::from_secs(seconds);
+            let server = merge_queue_deadline(Some(local), received_at, Some(30_000))
+                .expect("server queue deadline");
+            assert_eq!(server, received_at + Duration::from_secs(30));
+
+            let later_server = merge_queue_deadline(Some(local), received_at, Some(90_000))
+                .expect("local deadline remains available");
+            assert_eq!(later_server, local);
+        }
+    }
+
+    #[test]
+    fn legacy_queued_notice_keeps_the_local_deadline_fallback() {
+        let received_at = Instant::now();
+        let local = received_at + Duration::from_secs(60);
+        assert_eq!(
+            merge_queue_deadline(Some(local), received_at, None),
+            Some(local)
+        );
+        assert_eq!(merge_queue_deadline(None, received_at, None), None);
     }
 }

@@ -22,7 +22,7 @@ use tinycorgi_core::store::{DEFAULT_MAX_SAMPLES_PER_FINGERPRINT, HistoryStore};
 use tinycorgi_protocol::{
     ActiveJobView, ContainmentHandle, DaemonMsg, DiagnosisPayload, Evidence, ExecutionSummary,
     Fingerprint, HeldLockView, HostConfig, HostStatusSnapshot, IngressOrigin, LeaseId, LockKey,
-    OutcomeClass, Priority, QueuedJobView, ReannouncedLease, RecommendedAction,
+    OutcomeClass, Priority, QueueReasonGroup, QueuedJobView, ReannouncedLease, RecommendedAction,
     RecommendedActionType, SessionId,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -414,6 +414,7 @@ struct PendingMeta {
     explicit_workers: Option<u32>,
     retried: bool,
     wait_tx: mpsc::Sender<DaemonMsg>,
+    queue_deadline_sec: Option<u64>,
     last_notice: Option<(Duration, u32, String)>,
 }
 
@@ -605,6 +606,10 @@ impl DaemonActor {
                 explicit_workers: payload.explicit_workers,
                 retried: payload.retried,
                 wait_tx: payload.wait_tx,
+                queue_deadline_sec: payload
+                    .origin
+                    .is_agent_bounded_wait()
+                    .then_some(self.cfg.policy.agent_max_queue_wait_sec),
                 last_notice: None,
             },
         );
@@ -643,6 +648,7 @@ impl DaemonActor {
                         now,
                         pos,
                         "reconciling active leases".into(),
+                        QueueReasonGroup::Other,
                         headroom_mb,
                     );
                 }
@@ -741,10 +747,11 @@ impl DaemonActor {
                     request_id,
                     position,
                     reason,
+                    reason_group,
                     headroom_mb,
                 } => {
                     if let Some(meta) = self.pending.get_mut(&request_id) {
-                        Self::notify_waiter(meta, now, position, reason, headroom_mb);
+                        Self::notify_waiter(meta, now, position, reason, reason_group, headroom_mb);
                     }
                 }
             }
@@ -799,6 +806,7 @@ impl DaemonActor {
         now: Duration,
         position: u32,
         reason: String,
+        reason_group: QueueReasonGroup,
         headroom_mb: u64,
     ) {
         let should_notify = meta
@@ -815,8 +823,17 @@ impl DaemonActor {
                 .try_send(DaemonMsg::Queued {
                     position,
                     reason: reason.clone(),
+                    reason_group: Some(reason_group),
                     estimated_wait_sec: None,
                     headroom_mb,
+                    queue_remaining_ms: meta.queue_deadline_sec.map(|limit| {
+                        let elapsed = now.saturating_sub(meta.enqueued_at);
+                        Duration::from_secs(limit)
+                            .saturating_sub(elapsed)
+                            .as_millis()
+                            .try_into()
+                            .unwrap_or(u64::MAX)
+                    }),
                 })
                 .is_ok()
         {
@@ -1561,7 +1578,10 @@ impl DaemonActor {
             for req in q {
                 if session_filter.is_none_or(|f| req.session_id.as_str() == f) {
                     queued.push(QueuedJobView {
-                        reason_group: None,
+                        reason_group: Some(self.state.wait_reason_group(
+                            req.request_id,
+                            req.last_wait_reason.as_deref().unwrap_or("queued"),
+                        )),
                         cpu_shadow_workers: Some([2, 1, 0].map(|reserve| {
                             let budget = free.saturating_sub(reserve);
                             match req.explicit_workers {
