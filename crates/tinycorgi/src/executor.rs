@@ -29,12 +29,13 @@ use tinycorgi_core::platform::{
     PreparedCommand, StdioPolicy, current_backend, process_start_time,
 };
 use tinycorgi_core::session::resolve_session;
-use tinycorgi_protocol::{
-    ClampedProfileHints, ClientMsg, ContainmentHandle, DeadlineCpuWindow, DiagnosisPayload,
-    Fingerprint, HostConfig, IngressOrigin, LeaseId, LockKey, Priority, SessionId, UnavailablePolicy,
-};
 #[cfg(target_os = "macos")]
 use tinycorgi_protocol::DaemonMsg;
+use tinycorgi_protocol::{
+    ClampedProfileHints, ClientMsg, ContainmentHandle, DeadlineCpuWindow, DiagnosisPayload,
+    Fingerprint, HostConfig, IngressOrigin, LeaseId, LockKey, Priority, SessionId,
+    UnavailablePolicy,
+};
 use tokio::process::Command;
 use tokio::time::timeout;
 
