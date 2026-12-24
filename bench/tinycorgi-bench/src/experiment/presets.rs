@@ -526,7 +526,7 @@ fn compare_activity_phases(treatment: &ArmRecord, baseline: &ArmRecord) -> Vec<s
                         (base > 0.0
                             && test.probe_samples.min(control.probe_samples)
                                 >= MIN_PROBE_SAMPLES / 2)
-                            .then(|| treatment / base)
+                            .then_some(treatment / base)
                     });
             Some(serde_json::json!({"active_commands": test.active_commands,
             "duration_ms": [control.duration_ms, test.duration_ms],
@@ -767,7 +767,7 @@ fn stall_pct(previous: (Instant, Option<u64>), next: (Instant, Option<u64>)) -> 
     let interval = next.0.checked_duration_since(previous.0)?.as_secs_f64();
     let stalled_us = next.1?.checked_sub(previous.1?)?;
     (interval >= SLOT_SAMPLE_INTERVAL.as_secs_f64() / 2.0)
-        .then(|| 100.0 * stalled_us as f64 / (interval * 1_000_000.0))
+        .then_some(100.0 * stalled_us as f64 / (interval * 1_000_000.0))
 }
 
 async fn execute_job(

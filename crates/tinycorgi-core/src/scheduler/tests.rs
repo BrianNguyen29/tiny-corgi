@@ -1202,7 +1202,7 @@ mod shadow_backfill {
         state.enqueue(holder);
         let decisions = decide(&mut state, &cfg, Duration::ZERO);
         assert!(matches!(
-            decisions.as_slice().first(),
+            decisions.first(),
             Some(ScheduleDecision::Grant { request_id: 1, .. })
         ));
         assert!(state.held_locks.contains_key(&lock(lock_name)));
