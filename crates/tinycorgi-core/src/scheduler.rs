@@ -21,6 +21,9 @@ mod fairness;
 
 const PRESSURE_REOPEN_DEBOUNCE: Duration = Duration::from_secs(4);
 const THROTTLED_INTERACTIVE_MAX_MB: u64 = 512;
+/// Maximum non-head backfill grants admitted during one [`decide`] call while a protected head
+/// remains queued. Bounds how far one scheduling step can advance later session heads.
+const MAX_BACKFILL_GRANTS_PER_DECIDE: u32 = 4;
 
 /// Monotonic snapshot of OS-level memory availability and pressure signals.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -622,6 +625,20 @@ pub const fn ratchet_reservation_mb(reservation_mb: u64, usage_mb: u64) -> u64 {
 /// remaining heads via aging priority, checks drain-for-heavy, enforces atomic locks, probe-slot /
 /// stagger / hysteresis gates, selects maximal worker count `W*`, and handles bounded agent
 /// queue timeouts.
+///
+/// # Conservative backfill
+///
+/// Only session heads are eligible; a session's FIFO order is never bypassed. When the highest
+/// ranked session head waits for a request-specific reason (headroom, lock, probe slot, or
+/// stagger), it keeps an earmarked memory reservation derived from its requested or currently
+/// shaped workers. Later session heads may run only from the surplus that remains after that
+/// earmark, only when their locks do not overlap the locks of earlier waiting heads, and only up
+/// to [`MAX_BACKFILL_GRANTS_PER_DECIDE`] grants per call. Pressure/host holds and an active
+/// heavy-drain target keep their existing gates instead of adding a backfill exception.
+///
+/// These are operational bounds, not a classical weighted-fair-queueing theorem: waiting time is
+/// still governed by the aging priority heuristic, and an implicit-worker protected head reserves
+/// its currently shaped reservation rather than an unbounded future request.
 #[allow(clippy::too_many_lines)]
 pub fn decide(
     state: &mut SchedulerState,
@@ -629,6 +646,7 @@ pub fn decide(
     now: Duration,
 ) -> Vec<ScheduleDecision> {
     let mut decisions = Vec::new();
+    let mut backfill_grants = 0u32;
     let mut head_earmarks: BTreeMap<u64, u64> = BTreeMap::new();
     clear_stale_drain_target(state);
 
@@ -639,6 +657,8 @@ pub fn decide(
         }
 
         let mut made_progress = false;
+        let mut protected: Option<ProtectedHead> = None;
+        let mut reserved_locks: Vec<(u64, LockKey)> = Vec::new();
         for (req_id, sid) in candidates {
             let Some(req) = state
                 .session_queues
@@ -659,7 +679,64 @@ pub fn decide(
                 break;
             }
 
-            match evaluate_candidate(state, cfg, &req, now) {
+            if let Some(protection) = &protected {
+                if state.locks_free(&req.locks).is_none()
+                    && let Some((owner, lock)) = reserved_locks
+                        .iter()
+                        .find(|(_, reserved)| req.locks.contains(reserved))
+                        .map(|(owner, lock)| (*owner, lock.clone()))
+                {
+                    let reason = WaitReason::BackfillLockConflict {
+                        protected_request_id: owner,
+                        lock,
+                    };
+                    if let Some(decision) =
+                        handle_waiting_candidate(state, cfg, &sid, &req, &reason, now)
+                    {
+                        decisions.push(decision);
+                        made_progress = true;
+                        break;
+                    }
+                    record_reserved_locks(&mut reserved_locks, &req);
+                    continue;
+                }
+                if backfill_grants >= MAX_BACKFILL_GRANTS_PER_DECIDE {
+                    let reason = WaitReason::BackfillLimit {
+                        protected_request_id: protection.request_id,
+                    };
+                    if let Some(decision) =
+                        handle_waiting_candidate(state, cfg, &sid, &req, &reason, now)
+                    {
+                        decisions.push(decision);
+                        made_progress = true;
+                        break;
+                    }
+                    record_reserved_locks(&mut reserved_locks, &req);
+                    continue;
+                }
+            }
+
+            let outcome = if let Some(protection) = &protected {
+                let surplus_mb = state
+                    .headroom_mb(cfg)
+                    .saturating_sub(protection.reservation_mb);
+                match evaluate_candidate_with_headroom(state, cfg, &req, now, Some(surplus_mb)) {
+                    CandidateOutcome::Wait(WaitReason::InsufficientHeadroom {
+                        needed_mb, ..
+                    }) if needed_mb > surplus_mb => {
+                        CandidateOutcome::Wait(WaitReason::BackfillReserved {
+                            protected_request_id: protection.request_id,
+                            needed_mb,
+                            surplus_mb,
+                        })
+                    }
+                    outcome => outcome,
+                }
+            } else {
+                evaluate_candidate(state, cfg, &req, now)
+            };
+
+            match outcome {
                 CandidateOutcome::Grant {
                     workers,
                     reservation_mb,
@@ -676,6 +753,9 @@ pub fn decide(
                         degraded_mode,
                         now,
                     ));
+                    if protected.is_some() {
+                        backfill_grants = backfill_grants.saturating_add(1);
+                    }
                     made_progress = true;
                     break;
                 }
@@ -686,6 +766,21 @@ pub fn decide(
                         decisions.push(decision);
                         made_progress = true;
                         break;
+                    }
+                    if protected.is_none()
+                        && state.drain_target.is_none()
+                        && wait_allows_conservative_backfill(&reason)
+                    {
+                        let reservation_mb = *head_earmarks
+                            .entry(req.request_id)
+                            .or_insert_with(|| planned_reservation_mb(state, cfg, &req));
+                        protected = Some(ProtectedHead {
+                            request_id: req.request_id,
+                            reservation_mb,
+                        });
+                    }
+                    if protected.is_some() {
+                        record_reserved_locks(&mut reserved_locks, &req);
                     }
                 }
             }
@@ -698,6 +793,54 @@ pub fn decide(
 
     decisions.extend(emit_wait_snapshots(state, cfg));
     decisions
+}
+
+/// Highest-ranked waiting session head whose reservation protects later backfill grants.
+struct ProtectedHead {
+    request_id: u64,
+    reservation_mb: u64,
+}
+
+fn record_reserved_locks(reserved: &mut Vec<(u64, LockKey)>, req: &QueuedRequest) {
+    for lock in &req.locks {
+        if !reserved.iter().any(|(_, existing)| existing == lock) {
+            reserved.push((req.request_id, lock.clone()));
+        }
+    }
+}
+
+const fn wait_allows_conservative_backfill(reason: &WaitReason) -> bool {
+    matches!(
+        reason,
+        WaitReason::LockHeld { .. }
+            | WaitReason::InsufficientHeadroom { .. }
+            | WaitReason::ColdStartProbeBusy
+            | WaitReason::InteractiveProbeStagger { .. }
+            | WaitReason::WarmupStagger
+    )
+}
+
+/// Earmarked reservation for a waiting session head. Explicit worker flags keep their verbatim
+/// reservation; implicit requests reserve the workers they would currently be shaped to.
+fn planned_reservation_mb(state: &SchedulerState, cfg: &HostConfig, req: &QueuedRequest) -> u64 {
+    if let Some(workers) = req.explicit_workers {
+        return req.memory_model.estimate_mb(workers.max(1));
+    }
+    let headroom = state.headroom_mb(cfg);
+    let mut workers_cap = req
+        .max_workers_cap
+        .max(1)
+        .min(automatic_cpu_cap(state, cfg).max(1));
+    if state.gate_state == GateState::Throttled {
+        workers_cap = workers_cap.min(1);
+    }
+    for workers in (1..=workers_cap).rev() {
+        let needed = req.memory_model.estimate_mb(workers);
+        if needed <= headroom {
+            return needed;
+        }
+    }
+    req.memory_model.estimate_mb(1)
 }
 
 /// Absolute ceiling at idle. A busy host or another lease can only reduce actual headroom.
@@ -787,7 +930,14 @@ fn handle_waiting_candidate(
     }
 
     if req.origin.is_agent_bounded_wait() && now.saturating_sub(req.enqueued_at) >= max_agent_wait {
-        if let Some(degraded_mb) = try_emergency_degraded(state, cfg, req, now) {
+        let backfill_blocked = matches!(
+            reason,
+            WaitReason::BackfillReserved { .. }
+                | WaitReason::BackfillLockConflict { .. }
+                | WaitReason::BackfillLimit { .. }
+        );
+        if !backfill_blocked && let Some(degraded_mb) = try_emergency_degraded(state, cfg, req, now)
+        {
             let popped = state
                 .remove_session_head(sid)
                 .unwrap_or_else(|| unreachable!("head checked by caller"));
@@ -894,6 +1044,18 @@ enum WaitReason {
         needed_mb: u64,
         headroom_mb: u64,
     },
+    BackfillReserved {
+        protected_request_id: u64,
+        needed_mb: u64,
+        surplus_mb: u64,
+    },
+    BackfillLockConflict {
+        protected_request_id: u64,
+        lock: LockKey,
+    },
+    BackfillLimit {
+        protected_request_id: u64,
+    },
 }
 
 impl WaitReason {
@@ -907,16 +1069,20 @@ impl WaitReason {
             Self::InteractiveProbeStagger { .. } => "interactive_probe_stagger",
             Self::WarmupStagger => "warmup_stagger",
             Self::InsufficientHeadroom { .. } => "insufficient_headroom",
+            Self::BackfillReserved { .. } => "backfill_surplus_reserved",
+            Self::BackfillLockConflict { .. } => "backfill_lock_reserved",
+            Self::BackfillLimit { .. } => "backfill_limit_reached",
         }
     }
 
     fn group(&self) -> QueueReasonGroup {
         match self {
             Self::PressureGateThrottled | Self::HostHold(_) => QueueReasonGroup::Pressure,
-            Self::LockHeld { .. } => QueueReasonGroup::Lock,
-            Self::DrainForHeavyActive { .. } | Self::InsufficientHeadroom { .. } => {
-                QueueReasonGroup::Memory
-            }
+            Self::LockHeld { .. } | Self::BackfillLockConflict { .. } => QueueReasonGroup::Lock,
+            Self::DrainForHeavyActive { .. }
+            | Self::InsufficientHeadroom { .. }
+            | Self::BackfillReserved { .. }
+            | Self::BackfillLimit { .. } => QueueReasonGroup::Memory,
             Self::ColdStartProbeBusy
             | Self::InteractiveProbeStagger { .. }
             | Self::WarmupStagger => QueueReasonGroup::Warmup,
@@ -952,6 +1118,23 @@ impl WaitReason {
             } => {
                 format!("insufficient headroom (need {needed_mb} MB, available {headroom_mb} MB)")
             }
+            Self::BackfillReserved {
+                protected_request_id,
+                needed_mb,
+                surplus_mb,
+            } => format!(
+                "waiting for surplus behind protected head #{protected_request_id}: \
+                 need {needed_mb} MB, surplus {surplus_mb} MB remains after its headroom reservation"
+            ),
+            Self::BackfillLockConflict {
+                protected_request_id,
+                lock,
+            } => format!("lock '{lock}' is reserved for protected head #{protected_request_id}"),
+            Self::BackfillLimit {
+                protected_request_id,
+            } => format!(
+                "backfill grant bound reached while protected head #{protected_request_id} awaits headroom"
+            ),
         }
     }
 }
@@ -987,6 +1170,16 @@ fn evaluate_candidate(
     cfg: &HostConfig,
     req: &QueuedRequest,
     now: Duration,
+) -> CandidateOutcome {
+    evaluate_candidate_with_headroom(state, cfg, req, now, None)
+}
+
+fn evaluate_candidate_with_headroom(
+    state: &SchedulerState,
+    cfg: &HostConfig,
+    req: &QueuedRequest,
+    now: Duration,
+    headroom_override: Option<u64>,
 ) -> CandidateOutcome {
     // Gate 1: Pressure gate with hysteresis.
     if let Some(reason) = &state.host_hold {
@@ -1071,7 +1264,7 @@ fn evaluate_candidate(
     }
 
     // Gate 6: Memory headroom + optimal worker shaping (W*).
-    let headroom = state.headroom_mb(cfg);
+    let headroom = headroom_override.unwrap_or_else(|| state.headroom_mb(cfg));
     if let Some(w_exp) = req.explicit_workers {
         let w_eff = w_exp.max(1);
         let needed_mb = req.memory_model.estimate_mb(w_eff);

@@ -226,6 +226,32 @@ impl Default for HostBudgetConfig {
     }
 }
 
+impl HostBudgetConfig {
+    fn validate_kernel_limits(&self) -> Result<(), ConfigError> {
+        if self.kernel_memory_high_mb == Some(0) {
+            return Err(ConfigError::Validation {
+                field: "host.kernel_memory_high_mb",
+                reason: "must be >= 1 MB when set".to_string(),
+            });
+        }
+        if self.kernel_memory_max_mb == Some(0) {
+            return Err(ConfigError::Validation {
+                field: "host.kernel_memory_max_mb",
+                reason: "must be >= 1 MB when set".to_string(),
+            });
+        }
+        if let (Some(high), Some(max)) = (self.kernel_memory_high_mb, self.kernel_memory_max_mb)
+            && max < high
+        {
+            return Err(ConfigError::Validation {
+                field: "host.kernel_memory_max_mb",
+                reason: "must be >= host.kernel_memory_high_mb when both are set".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// OS pressure thresholds for closing and reopening the admission gate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

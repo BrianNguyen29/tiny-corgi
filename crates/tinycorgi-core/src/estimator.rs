@@ -16,6 +16,12 @@ pub struct HistoricalRunSample {
     pub allocated_workers: u32,
     /// Observed peak memory in megabytes; `0` denotes a missing positive peak.
     pub peak_mb: u64,
+    /// Bounded estimator context labels. Never contains raw command lines, paths, or secrets.
+    #[serde(default, skip_serializing_if = "historical_context_is_empty")]
+    pub context: ObservationContext,
+    /// Calibration status distinguishing clean success from censored observations.
+    #[serde(default, skip_serializing_if = "historical_status_is_success")]
+    pub status: ObservationStatus,
 }
 
 impl HistoricalRunSample {
@@ -164,6 +170,96 @@ impl MemoryModel {
             BoundKind::EmpiricalHistory
         }
     }
+    /// Reserves memory for `workers` with exact-worker calibration and hierarchical fallback.
+    ///
+    /// The hierarchy is deterministic:
+    /// 1. An exact worker bucket with at least [`MIN_CALIBRATED_SAMPLES`] positive observations
+    ///    supplies its empirical p90 bound and wins even when it is lower than the global model.
+    /// 2. Otherwise the nearest adequately sampled worker bucket (ties prefer the larger observed
+    ///    worker count) is used when its bound is at least as conservative as the global model.
+    /// 3. Otherwise this model's global estimate is the conservative fallback.
+    ///
+    /// `self` is expected to be the global model trained from `samples` by
+    /// [`Self::from_history_or_prior`] (or a cold-start prior when `samples` is empty). No
+    /// variant claims finite-sample coverage.
+    #[must_use]
+    pub fn calibrated_reservation_for(
+        &self,
+        samples: &[HistoricalRunSample],
+        workers: u32,
+    ) -> CalibratedReservation {
+        let workers = workers.max(1);
+        let mut by_workers: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
+        // Match `historical_bound_at`: keep the newest valid observations for each bucket.
+        for sample in samples
+            .iter()
+            .rev()
+            .filter(|sample| sample.is_calibratable())
+        {
+            let peaks = by_workers
+                .entry(sample.allocated_workers.max(1))
+                .or_default();
+            if peaks.len() < MODEL_SAMPLE_WINDOW {
+                peaks.push(sample.peak_mb);
+            }
+        }
+        for peaks in by_workers.values_mut() {
+            peaks.sort_unstable();
+        }
+
+        if let Some(peaks) = by_workers
+            .get(&workers)
+            .filter(|peaks| peaks.len() >= MIN_CALIBRATED_SAMPLES)
+        {
+            return CalibratedReservation {
+                workers,
+                reservation_mb: reservation_for_p90(nearest_rank_p90(peaks)),
+                sample_count: peaks.len() as u32,
+                kind: BoundKind::EmpiricalHistory,
+                scope: CalibrationScope::ExactWorker,
+            };
+        }
+
+        let nearby = by_workers
+            .iter()
+            .filter(|(observed, peaks)| {
+                **observed != workers && peaks.len() >= MIN_CALIBRATED_SAMPLES
+            })
+            .min_by(|(left, _), (right, _)| {
+                left.abs_diff(workers)
+                    .cmp(&right.abs_diff(workers))
+                    .then_with(|| right.cmp(left))
+            })
+            .map(|(observed, peaks)| {
+                (
+                    *observed,
+                    reservation_for_p90(nearest_rank_p90(peaks)),
+                    peaks.len() as u32,
+                )
+            });
+
+        let global_reservation = self.estimate_mb(workers);
+        if let Some((observed_workers, nearby_reservation, nearby_count)) = nearby
+            && nearby_reservation >= global_reservation
+        {
+            return CalibratedReservation {
+                workers,
+                reservation_mb: nearby_reservation,
+                sample_count: nearby_count,
+                kind: BoundKind::EmpiricalHistory,
+                scope: CalibrationScope::NearbyWorker { observed_workers },
+            };
+        }
+
+        CalibratedReservation {
+            workers,
+            reservation_mb: global_reservation,
+            sample_count: self.sample_count as u32,
+            kind: self.bound_kind(),
+            scope: CalibrationScope::GlobalConservative,
+        }
+    }
+
     /// Fits a [`MemoryModel`] from historical runs, or falls back to hints / runner priors.
     #[must_use]
     pub fn from_history_or_prior(
@@ -500,18 +596,22 @@ mod tests {
             HistoricalRunSample {
                 allocated_workers: 4,
                 peak_mb: 800,
+                ..Default::default()
             },
             HistoricalRunSample {
                 allocated_workers: 4,
                 peak_mb: 820,
+                ..Default::default()
             },
             HistoricalRunSample {
                 allocated_workers: 4,
                 peak_mb: 840,
+                ..Default::default()
             },
             HistoricalRunSample {
                 allocated_workers: 4,
                 peak_mb: 4_000,
+                ..Default::default()
             },
         ];
 
@@ -536,6 +636,7 @@ mod tests {
             HistoricalRunSample {
                 allocated_workers: 4,
                 peak_mb: 0,
+                ..Default::default()
             },
             30,
         ));
@@ -543,6 +644,7 @@ mod tests {
             HistoricalRunSample {
                 allocated_workers: 4,
                 peak_mb: 800,
+                ..Default::default()
             },
             30,
         ));
@@ -561,6 +663,7 @@ mod tests {
         let samples = [HistoricalRunSample {
             allocated_workers: 8,
             peak_mb: 1_000,
+            ..Default::default()
         }];
         let model = MemoryModel::from_history_or_prior("cargo", &samples, None, 8, 2048);
 
@@ -582,6 +685,7 @@ mod tests {
             .map(|workers| HistoricalRunSample {
                 allocated_workers: workers,
                 peak_mb: 800 + u64::from(workers) * 300,
+                ..Default::default()
             })
             .collect();
         let estimate = |history: &[HistoricalRunSample], hint| {
@@ -621,14 +725,17 @@ mod tests {
             HistoricalRunSample {
                 allocated_workers: 2,
                 peak_mb: 1_000,
+                ..Default::default()
             },
             HistoricalRunSample {
                 allocated_workers: 4,
                 peak_mb: 2_500,
+                ..Default::default()
             },
             HistoricalRunSample {
                 allocated_workers: 8,
                 peak_mb: 2_600,
+                ..Default::default()
             },
         ];
 
@@ -659,42 +766,52 @@ mod tests {
             HistoricalRunSample {
                 allocated_workers: 2,
                 peak_mb: 1_200,
+                ..Default::default()
             },
             HistoricalRunSample {
                 allocated_workers: 2,
                 peak_mb: 1_200,
+                ..Default::default()
             },
             HistoricalRunSample {
                 allocated_workers: 2,
                 peak_mb: 1_200,
+                ..Default::default()
             },
             HistoricalRunSample {
                 allocated_workers: 2,
                 peak_mb: 1_200,
+                ..Default::default()
             },
             HistoricalRunSample {
                 allocated_workers: 2,
                 peak_mb: 1_200,
+                ..Default::default()
             },
             HistoricalRunSample {
                 allocated_workers: 6,
                 peak_mb: 2_800,
+                ..Default::default()
             },
             HistoricalRunSample {
                 allocated_workers: 6,
                 peak_mb: 2_800,
+                ..Default::default()
             },
             HistoricalRunSample {
                 allocated_workers: 6,
                 peak_mb: 2_800,
+                ..Default::default()
             },
             HistoricalRunSample {
                 allocated_workers: 6,
                 peak_mb: 2_800,
+                ..Default::default()
             },
             HistoricalRunSample {
                 allocated_workers: 6,
                 peak_mb: 2_800,
+                ..Default::default()
             },
         ];
 
@@ -768,19 +885,230 @@ mod tests {
     }
 
     #[test]
+    fn calibrated_reservation_prefers_exact_adequately_sampled_worker_history() {
+        let samples = [
+            HistoricalRunSample {
+                allocated_workers: 4,
+                peak_mb: 800,
+                ..Default::default()
+            },
+            HistoricalRunSample {
+                allocated_workers: 4,
+                peak_mb: 800,
+                ..Default::default()
+            },
+            HistoricalRunSample {
+                allocated_workers: 4,
+                peak_mb: 800,
+                ..Default::default()
+            },
+            HistoricalRunSample {
+                allocated_workers: 8,
+                peak_mb: 5_000,
+                ..Default::default()
+            },
+            HistoricalRunSample {
+                allocated_workers: 8,
+                peak_mb: 5_000,
+                ..Default::default()
+            },
+            HistoricalRunSample {
+                allocated_workers: 8,
+                peak_mb: 5_000,
+                ..Default::default()
+            },
+        ];
+        let model = MemoryModel::from_history_or_prior("cargo", &samples, None, 8, 2048);
+        let global = model.estimate_mb(4);
+        let exact = model.calibrated_reservation_for(&samples, 4);
+
+        assert_eq!(exact.scope, CalibrationScope::ExactWorker);
+        assert_eq!(exact.kind, BoundKind::EmpiricalHistory);
+        assert_eq!(exact.sample_count, 3);
+        assert_eq!(exact.reservation_mb, 920);
+        assert!(exact.reservation_mb >= 800);
+        assert!(
+            exact.reservation_mb < global,
+            "adequately sampled exact history must win over the global model"
+        );
+    }
+
+    #[test]
+    fn calibrated_reservation_falls_back_to_nearest_adequately_sampled_bucket() {
+        let samples = [
+            HistoricalRunSample {
+                allocated_workers: 2,
+                peak_mb: 1_200,
+                ..Default::default()
+            },
+            HistoricalRunSample {
+                allocated_workers: 2,
+                peak_mb: 1_200,
+                ..Default::default()
+            },
+            HistoricalRunSample {
+                allocated_workers: 2,
+                peak_mb: 1_200,
+                ..Default::default()
+            },
+            HistoricalRunSample {
+                allocated_workers: 8,
+                peak_mb: 2_800,
+                ..Default::default()
+            },
+            HistoricalRunSample {
+                allocated_workers: 8,
+                peak_mb: 2_800,
+                ..Default::default()
+            },
+            HistoricalRunSample {
+                allocated_workers: 8,
+                peak_mb: 2_800,
+                ..Default::default()
+            },
+        ];
+        let model = MemoryModel::from_history_or_prior("pytest", &samples, None, 8, 2048);
+
+        // Missing workers=7 is nearest to the observed workers=8 bucket.
+        let nearest = model.calibrated_reservation_for(&samples, 7);
+        assert_eq!(
+            nearest.scope,
+            CalibrationScope::NearbyWorker {
+                observed_workers: 8
+            }
+        );
+        assert_eq!(nearest.kind, BoundKind::EmpiricalHistory);
+        assert_eq!(nearest.sample_count, 3);
+        assert_eq!(nearest.reservation_mb, 3_220);
+        assert!(nearest.reservation_mb >= model.estimate_mb(7));
+        assert!(nearest.reservation_mb >= 2_800);
+
+        // An equidistant missing bucket breaks ties toward the larger worker count.
+        let tied = model.calibrated_reservation_for(&samples, 5);
+        assert_eq!(
+            tied.scope,
+            CalibrationScope::NearbyWorker {
+                observed_workers: 8
+            }
+        );
+        assert_eq!(tied.reservation_mb, 3_220);
+    }
+
+    #[test]
+    fn calibrated_reservation_sparse_history_keeps_sparse_prior_metadata() {
+        let prior = MemoryModel::from_history_or_prior("cargo", &[], None, 8, 2048);
+        let cold = prior.calibrated_reservation_for(&[], 4);
+        assert_eq!(cold.scope, CalibrationScope::GlobalConservative);
+        assert_eq!(cold.kind, BoundKind::ColdStartPrior);
+        assert_eq!(cold.sample_count, 0);
+        assert_eq!(cold.reservation_mb, prior.estimate_mb(4));
+
+        let sparse_samples = [
+            HistoricalRunSample {
+                allocated_workers: 4,
+                peak_mb: 800,
+                ..Default::default()
+            },
+            HistoricalRunSample {
+                allocated_workers: 4,
+                peak_mb: 800,
+                ..Default::default()
+            },
+        ];
+        let sparse_model =
+            MemoryModel::from_history_or_prior("cargo", &sparse_samples, None, 8, 2048);
+        let sparse = sparse_model.calibrated_reservation_for(&sparse_samples, 4);
+        assert_eq!(sparse.scope, CalibrationScope::GlobalConservative);
+        assert_eq!(sparse.kind, BoundKind::SparseHistory);
+        assert_eq!(sparse.sample_count, 2);
+        assert_eq!(sparse.reservation_mb, sparse_model.estimate_mb(4));
+        assert!(sparse.reservation_mb >= prior.estimate_mb(4));
+        assert!(sparse.reservation_mb >= 800);
+        assert_ne!(sparse.kind, BoundKind::EmpiricalHistory);
+    }
+
+    #[test]
+    fn calibrated_reservation_out_of_range_workers_use_global_conservative_bound() {
+        let samples = [
+            HistoricalRunSample {
+                allocated_workers: 2,
+                peak_mb: 1_000,
+                ..Default::default()
+            },
+            HistoricalRunSample {
+                allocated_workers: 2,
+                peak_mb: 1_000,
+                ..Default::default()
+            },
+            HistoricalRunSample {
+                allocated_workers: 2,
+                peak_mb: 1_000,
+                ..Default::default()
+            },
+            HistoricalRunSample {
+                allocated_workers: 4,
+                peak_mb: 2_500,
+                ..Default::default()
+            },
+            HistoricalRunSample {
+                allocated_workers: 4,
+                peak_mb: 2_500,
+                ..Default::default()
+            },
+            HistoricalRunSample {
+                allocated_workers: 4,
+                peak_mb: 2_500,
+                ..Default::default()
+            },
+            HistoricalRunSample {
+                allocated_workers: 8,
+                peak_mb: 2_600,
+                ..Default::default()
+            },
+            HistoricalRunSample {
+                allocated_workers: 8,
+                peak_mb: 2_600,
+                ..Default::default()
+            },
+            HistoricalRunSample {
+                allocated_workers: 8,
+                peak_mb: 2_600,
+                ..Default::default()
+            },
+        ];
+        let model = MemoryModel::from_history_or_prior("pytest", &samples, None, 8, 2048);
+        let out_of_range = model.calibrated_reservation_for(&samples, 16);
+
+        assert_eq!(out_of_range.scope, CalibrationScope::GlobalConservative);
+        assert_eq!(out_of_range.kind, BoundKind::EmpiricalHistory);
+        assert_eq!(out_of_range.sample_count, 9);
+        assert_eq!(out_of_range.reservation_mb, model.estimate_mb(16));
+        let steepest_extrapolation =
+            ((1_000.0 + 750.0 * 14.0) * MEMORY_SAFETY_FACTOR).round() as u64;
+        assert!(out_of_range.reservation_mb >= steepest_extrapolation);
+        for observed_peak in [1_000_u64, 2_500, 2_600] {
+            let reserved = ((observed_peak as f64) * MEMORY_SAFETY_FACTOR).round() as u64;
+            assert!(out_of_range.reservation_mb >= reserved);
+        }
+    }
+
+    #[test]
     fn out_of_range_workers_use_conservative_slope_not_flattened_ols() {
         let samples = [
             HistoricalRunSample {
                 allocated_workers: 2,
                 peak_mb: 1_000,
+                ..Default::default()
             },
             HistoricalRunSample {
                 allocated_workers: 4,
                 peak_mb: 2_500,
+                ..Default::default()
             },
             HistoricalRunSample {
                 allocated_workers: 8,
                 peak_mb: 2_600,
+                ..Default::default()
             },
         ];
         let model = MemoryModel::from_history_or_prior("pytest", &samples, None, 8, 2048);
@@ -800,5 +1128,117 @@ mod tests {
         assert!(model.estimate_mb(16) >= steepest_extrapolation);
         assert!(model.estimate_mb(16) >= prior.estimate_mb(16));
         assert!(model.estimate_mb(1) >= prior.estimate_mb(1));
+    }
+
+    #[test]
+    fn legacy_sample_json_defaults_context_and_status() {
+        let legacy = serde_json::json!({"allocated_workers": 4, "peak_mb": 800});
+        let sample: HistoricalRunSample =
+            serde_json::from_value(legacy.clone()).expect("legacy sample decodes");
+        assert_eq!(sample, HistoricalRunSample::uncensored(4, 800));
+        assert!(sample.context.is_empty());
+        assert_eq!(sample.status, ObservationStatus::Success);
+        assert!(sample.is_calibratable());
+        assert_eq!(sample.calibration_weight(), 1);
+        assert_eq!(
+            serde_json::to_value(&sample).expect("legacy sample encodes"),
+            legacy,
+            "default metadata must not change the legacy encoding"
+        );
+
+        let context =
+            ObservationContext::bounded(Some("cargo"), Some("unit-tests"), Some("warm"), Some(8));
+        let mut enriched = HistoricalRunSample::uncensored(8, 1_200);
+        enriched.context = context.clone();
+        enriched.status = ObservationStatus::MemoryCapped;
+        let encoded = serde_json::to_value(&enriched).expect("enriched sample encodes");
+        assert_eq!(encoded["status"], "memory_capped");
+        assert_eq!(encoded["context"]["toolchain"], "cargo");
+        assert_eq!(encoded["context"]["profile"], "unit-tests");
+        assert_eq!(encoded["context"]["cache_mode"], "warm");
+        assert_eq!(encoded["context"]["worker_cap"], 8);
+        let decoded: HistoricalRunSample =
+            serde_json::from_value(encoded).expect("enriched sample decodes");
+        assert_eq!(decoded, enriched);
+        assert!(!decoded.is_calibratable());
+        assert_eq!(decoded.calibration_weight(), 0);
+
+        for status in [
+            ObservationStatus::Success,
+            ObservationStatus::MemoryCapped,
+            ObservationStatus::Oom,
+            ObservationStatus::PressureFailure,
+            ObservationStatus::MissingPeak,
+            ObservationStatus::Failed,
+        ] {
+            assert_eq!(ObservationStatus::parse(status.as_str()), Some(status));
+            assert_eq!(
+                serde_json::to_value(status).expect("status encodes"),
+                serde_json::json!(status.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn censored_observations_do_not_enter_uncensored_calibration() {
+        let clean = [
+            HistoricalRunSample::uncensored(4, 800),
+            HistoricalRunSample::uncensored(4, 800),
+            HistoricalRunSample::uncensored(4, 820),
+        ];
+        let mut mixed = clean.to_vec();
+        for (status, peak_mb) in [
+            (ObservationStatus::MemoryCapped, 9_000),
+            (ObservationStatus::Oom, 12_000),
+            (ObservationStatus::PressureFailure, 15_000),
+            (ObservationStatus::MissingPeak, 0),
+            (ObservationStatus::Failed, 20_000),
+        ] {
+            let mut sample = HistoricalRunSample::uncensored(4, peak_mb);
+            sample.status = status;
+            mixed.push(sample);
+        }
+        let mut capped_other_bucket = HistoricalRunSample::uncensored(8, 9_000);
+        capped_other_bucket.status = ObservationStatus::MemoryCapped;
+        mixed.push(capped_other_bucket);
+
+        assert_eq!(
+            historical_bound_at(&mixed, 4),
+            Some(HistoricalBound {
+                peak_mb: 820,
+                sample_count: 3,
+                kind: BoundKind::EmpiricalHistory,
+            })
+        );
+        assert_eq!(historical_p90_at(&mixed, 4), Some((820, 3)));
+        assert_eq!(historical_bound_at(&mixed, 8), None);
+
+        for sample in &mixed[..3] {
+            assert!(sample.is_calibratable());
+            assert_eq!(sample.calibration_weight(), 1);
+        }
+        for sample in &mixed[3..] {
+            assert!(!sample.is_calibratable());
+            assert_eq!(sample.calibration_weight(), 0);
+            assert!(sample.status.is_censored());
+        }
+
+        let clean_model = MemoryModel::from_history_or_prior("cargo", &clean, None, 8, 2048);
+        let mixed_model = MemoryModel::from_history_or_prior("cargo", &mixed, None, 8, 2048);
+        assert_eq!(mixed_model, clean_model);
+        assert_eq!(mixed_model.sample_count, 3);
+        assert_eq!(mixed_model.bound_kind(), BoundKind::EmpiricalHistory);
+        assert_eq!(
+            mixed_model.calibrated_reservation_for(&mixed, 4),
+            clean_model.calibrated_reservation_for(&clean, 4)
+        );
+
+        let censored_only = mixed[3..].to_vec();
+        assert_eq!(historical_bound_at(&censored_only, 4), None);
+        assert_eq!(historical_p90_at(&censored_only, 4), None);
+        let prior = MemoryModel::from_history_or_prior("cargo", &[], None, 8, 2048);
+        let fallback = MemoryModel::from_history_or_prior("cargo", &censored_only, None, 8, 2048);
+        assert_eq!(fallback, prior);
+        assert!(fallback.is_cold_start);
     }
 }

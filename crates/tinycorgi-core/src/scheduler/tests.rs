@@ -2004,3 +2004,340 @@ mod infeasible_admission {
         ));
     }
 }
+
+mod conservative_backfill {
+    use super::*;
+
+    fn lock(name: &str) -> LockKey {
+        LockKey::try_new(name).expect("valid lock key")
+    }
+
+    fn session(name: &str) -> SessionId {
+        SessionId::try_new(name).expect("valid session")
+    }
+
+    fn exact_model(target_mb: u64) -> MemoryModel {
+        let safety = crate::estimator::MEMORY_SAFETY_FACTOR;
+        let mut base_mb = target_mb as f64 / safety;
+        for _ in 0..8 {
+            let candidate = MemoryModel {
+                base_mb,
+                per_worker_mb: 0.0,
+                is_cold_start: false,
+                is_generic_cold_start: false,
+                sample_count: 10,
+            };
+            let estimate = candidate.estimate_mb(1);
+            if estimate == target_mb {
+                return candidate;
+            }
+            base_mb += (target_mb as f64 - estimate as f64) / safety;
+        }
+        panic!("could not construct a memory model estimating exactly {target_mb} MB");
+    }
+
+    fn request(
+        id: u64,
+        session_name: &str,
+        target_mb: u64,
+        locks: Vec<LockKey>,
+        priority: Priority,
+    ) -> QueuedRequest {
+        let mut req = make_req(id, session_name, "cargo", priority, 0);
+        req.origin = IngressOrigin::CliRun;
+        req.explicit_workers = Some(1);
+        req.memory_model = exact_model(target_mb);
+        req.locks = locks;
+        req
+    }
+
+    /// Grants a tiny lease that holds `lock`, returning the state and its lease ID.
+    fn lock_holder(lock_name: &str) -> (HostConfig, SchedulerState, LockKey, LeaseId) {
+        let cfg = HostConfig::default();
+        let mut state = SchedulerState::new(base_pressure(14_000));
+        let held = lock(lock_name);
+        let holder = request(1, "holder", 100, vec![held.clone()], Priority::Normal);
+        state.enqueue(holder);
+        let lease_id = match decide(&mut state, &cfg, Duration::ZERO).as_slice() {
+            [
+                ScheduleDecision::Grant {
+                    request_id: 1,
+                    lease_id,
+                    ..
+                },
+            ] => lease_id.clone(),
+            decisions => panic!("expected the lock holder grant, got {decisions:?}"),
+        };
+        (cfg, state, held, lease_id)
+    }
+
+    fn grants(decisions: &[ScheduleDecision]) -> Vec<(u64, u32, u64)> {
+        decisions
+            .iter()
+            .filter_map(|decision| match decision {
+                ScheduleDecision::Grant {
+                    request_id,
+                    workers,
+                    reservation_mb,
+                    ..
+                } => Some((*request_id, *workers, *reservation_mb)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn surplus_grant_preserves_protected_head_reservation() {
+        let (cfg, mut state, held_lock, holder_lease) = lock_holder("host:db");
+        let head = request(2, "head", 4_000, vec![held_lock], Priority::Normal);
+        let backfill = request(3, "backfill", 1_000, Vec::new(), Priority::Normal);
+        state.enqueue(head);
+        state.enqueue(backfill);
+
+        let decisions = decide(&mut state, &cfg, Duration::from_secs(1));
+        assert_eq!(
+            grants(&decisions),
+            vec![(3, 1, 1_000)],
+            "later head must run only from surplus: {decisions:?}"
+        );
+        assert_eq!(
+            state.session_queues[&session("head")]
+                .front()
+                .expect("protected head stays queued")
+                .request_id,
+            2
+        );
+        assert_eq!(
+            state.running[&holder_lease].locks,
+            vec![lock("host:db")],
+            "backfill must not disturb the existing lock holder"
+        );
+
+        state.release_lease(&holder_lease);
+        let protected = decide(&mut state, &cfg, Duration::from_secs(2));
+        assert_eq!(
+            grants(&protected),
+            vec![(2, 1, 4_000)],
+            "protected head must retain its reservation after surplus is consumed: {protected:?}"
+        );
+    }
+
+    #[test]
+    fn insufficient_surplus_waits_even_when_absolute_headroom_fits() {
+        let (cfg, mut state, held_lock, holder_lease) = lock_holder("host:db");
+        let before = state.headroom_mb(&cfg);
+        assert!(before > 4_000, "fixture requires spare absolute headroom");
+        let head = request(2, "head", 8_000, vec![held_lock], Priority::Normal);
+        let backfill = request(3, "backfill", 4_000, Vec::new(), Priority::Normal);
+        state.enqueue(head);
+        state.enqueue(backfill);
+
+        let decisions = decide(&mut state, &cfg, Duration::from_secs(1));
+        assert!(
+            grants(&decisions).is_empty(),
+            "backfill candidate exceeds the surplus left after the protected head's 8000 MB earmark: {decisions:?}"
+        );
+        assert_eq!(state.session_queues[&session("backfill")].len(), 1);
+        assert!(decisions.iter().any(|decision| matches!(
+            decision,
+            ScheduleDecision::UpdateWait {
+                request_id: 3,
+                reason,
+                ..
+            } if reason.contains("protected head #2")
+                && reason.contains("surplus")
+                && reason.contains("4000 MB")
+        )));
+
+        state.release_lease(&holder_lease);
+        let protected = decide(&mut state, &cfg, Duration::from_secs(2));
+        assert!(
+            grants(&protected).contains(&(2, 1, 8_000)),
+            "protected head must still be eligible: {protected:?}"
+        );
+    }
+
+    #[test]
+    fn lock_conflict_with_a_waiting_head_waits_while_disjoint_backfill_grants() {
+        let (cfg, mut state, held_lock, holder_lease) = lock_holder("host:db");
+        let wanted = lock("repo:build");
+        let head = request(
+            2,
+            "head",
+            2_000,
+            vec![held_lock, wanted.clone()],
+            Priority::Normal,
+        );
+        let conflicting = request(
+            3,
+            "conflicting",
+            500,
+            vec![wanted.clone()],
+            Priority::Normal,
+        );
+        let disjoint = request(4, "disjoint", 500, Vec::new(), Priority::Normal);
+        state.enqueue(head);
+        state.enqueue(conflicting);
+        state.enqueue(disjoint);
+
+        let decisions = decide(&mut state, &cfg, Duration::from_secs(1));
+        assert_eq!(
+            grants(&decisions),
+            vec![(4, 1, 500)],
+            "only the lock-disjoint candidate may backfill: {decisions:?}"
+        );
+        assert_eq!(state.session_queues[&session("conflicting")].len(), 1);
+        assert!(decisions.iter().any(|decision| matches!(
+            decision,
+            ScheduleDecision::UpdateWait {
+                request_id: 3,
+                reason,
+                reason_group: QueueReasonGroup::Lock,
+                ..
+            } if reason.contains("repo:build") && reason.contains("protected head #2")
+        )));
+
+        state.release_lease(&holder_lease);
+        let protected = decide(&mut state, &cfg, Duration::from_secs(2));
+        assert!(
+            grants(&protected).contains(&(2, 1, 2_000)),
+            "protected head must acquire both requested locks: {protected:?}"
+        );
+    }
+
+    #[test]
+    fn same_session_fifo_is_never_bypassed_by_backfill() {
+        let (cfg, mut state, held_lock, holder_lease) = lock_holder("host:db");
+        let head = request(2, "same", 2_000, vec![held_lock], Priority::Normal);
+        let follower = request(3, "same", 100, Vec::new(), Priority::Normal);
+        let other = request(4, "other", 100, Vec::new(), Priority::Normal);
+        state.enqueue(head);
+        state.enqueue(follower);
+        state.enqueue(other);
+
+        let decisions = decide(&mut state, &cfg, Duration::from_secs(1));
+        assert_eq!(
+            grants(&decisions),
+            vec![(4, 1, 100)],
+            "other-session head may backfill, same-session follower must not: {decisions:?}"
+        );
+        let same = &state.session_queues[&session("same")];
+        assert_eq!(same.len(), 2);
+        assert_eq!(same[0].request_id, 2);
+        assert_eq!(same[1].request_id, 3);
+
+        state.release_lease(&holder_lease);
+        let ordered = decide(&mut state, &cfg, Duration::from_secs(2));
+        let ids = grants(&ordered)
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            vec![2, 3],
+            "session FIFO must drain head first: {ordered:?}"
+        );
+    }
+
+    #[test]
+    fn backfill_is_bounded_and_protected_head_still_grants_after_release() {
+        let (cfg, mut state, held_lock, holder_lease) = lock_holder("host:db");
+        let head = request(2, "head", 5_000, vec![held_lock], Priority::Normal);
+        state.enqueue(head);
+        let mut candidate_ids = Vec::new();
+        for index in 0..8u64 {
+            let id = 10 + index;
+            candidate_ids.push(id);
+            state.enqueue(request(
+                id,
+                &format!("candidate-{index}"),
+                100,
+                Vec::new(),
+                Priority::Normal,
+            ));
+        }
+
+        let decisions = decide(&mut state, &cfg, Duration::from_secs(1));
+        let admitted = grants(&decisions);
+        assert_eq!(
+            admitted.len(),
+            MAX_BACKFILL_GRANTS_PER_DECIDE as usize,
+            "backfill grants must stay bounded per decide call: {decisions:?}"
+        );
+        assert!(
+            admitted
+                .iter()
+                .all(|(id, workers, reservation)| candidate_ids.contains(id)
+                    && *workers == 1
+                    && *reservation == 100)
+        );
+        assert_eq!(
+            state.session_queues[&session("head")]
+                .front()
+                .map(|r| r.request_id),
+            Some(2),
+            "protected head must remain queued"
+        );
+        assert!(
+            state.headroom_mb(&cfg) >= 5_000,
+            "backfill must leave the protected head's reservation intact"
+        );
+        assert_eq!(
+            state.queued_len(),
+            1 + candidate_ids.len() - admitted.len(),
+            "remaining candidates must stay queued"
+        );
+
+        state.release_lease(&holder_lease);
+        let protected = decide(&mut state, &cfg, Duration::from_secs(2));
+        assert!(
+            grants(&protected).contains(&(2, 1, 5_000)),
+            "protected head must grant once its blocker clears: {protected:?}"
+        );
+    }
+
+    #[test]
+    fn headroom_blocked_head_leaves_no_surplus_for_later_head() {
+        let cfg = HostConfig::default();
+        let mut state = SchedulerState::new(base_pressure(14_000));
+        let blocker = request(1, "blocker", 5_000, Vec::new(), Priority::Normal);
+        state.enqueue(blocker);
+        let blocker_decisions = decide(&mut state, &cfg, Duration::ZERO);
+        let blocker_lease = match blocker_decisions.as_slice() {
+            [
+                ScheduleDecision::Grant {
+                    request_id: 1,
+                    lease_id,
+                    ..
+                },
+            ] => lease_id.clone(),
+            decisions => panic!("expected blocker grant, got {decisions:?}"),
+        };
+
+        let head = request(2, "head", 10_000, Vec::new(), Priority::Normal);
+        let later = request(3, "later", 500, Vec::new(), Priority::Normal);
+        state.enqueue(head);
+        state.enqueue(later);
+
+        let decisions = decide(&mut state, &cfg, Duration::from_secs(1));
+        assert!(
+            grants(&decisions).is_empty(),
+            "later head must not consume the headroom blocked head's reservation: {decisions:?}"
+        );
+        assert!(decisions.iter().any(|decision| matches!(
+            decision,
+            ScheduleDecision::UpdateWait {
+                request_id: 3,
+                reason,
+                ..
+            } if reason.contains("surplus 0 MB")
+        )));
+
+        state.release_lease(&blocker_lease);
+        let protected = decide(&mut state, &cfg, Duration::from_secs(6));
+        assert!(
+            grants(&protected).contains(&(2, 1, 10_000)),
+            "headroom-blocked head must grant after capacity frees and stagger elapses: {protected:?}"
+        );
+    }
+}

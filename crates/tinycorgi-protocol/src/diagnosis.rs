@@ -75,6 +75,180 @@ impl OutcomeClass {
     }
 }
 
+/// Maximum bytes accepted for one bounded observation-context token.
+pub const MAX_CONTEXT_TOKEN_BYTES: usize = 64;
+
+/// Returns `Some(token)` only for a short privacy-safe label.
+///
+/// Context labels are identifier tokens, never raw commands, working directories, URLs, or
+/// environment values. Whitespace, path separators, quotes, and secret-like key/value pairs are
+/// rejected so an untrusted or careless producer cannot leak them into persisted history.
+#[must_use]
+pub fn bounded_context_token(raw: &str) -> Option<String> {
+    let token = raw.trim();
+    if token.is_empty()
+        || token.len() > MAX_CONTEXT_TOKEN_BYTES
+        || !token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(token.to_owned())
+}
+
+/// Bounded estimator context attached to one historical observation.
+///
+/// Every field is optional so older observations remain readable. Producers must supply labels
+/// (for example a runner/toolchain family, selected profile name, cache state such as `cold` or
+/// `warm`, and the clamped worker cap), not raw command lines or filesystem paths.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ObservationContext {
+    /// Runner/toolchain family label, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolchain: Option<String>,
+    /// Selected repository profile name, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Build/cache state label, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_mode: Option<String>,
+    /// Worker cap after host and repository clamping, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_cap: Option<u32>,
+}
+
+impl ObservationContext {
+    /// Builds a sanitized context, dropping any token that is not a short label.
+    #[must_use]
+    pub fn bounded(
+        toolchain: Option<&str>,
+        profile: Option<&str>,
+        cache_mode: Option<&str>,
+        worker_cap: Option<u32>,
+    ) -> Self {
+        let mut context = Self {
+            toolchain: toolchain.and_then(bounded_context_token),
+            profile: profile.and_then(bounded_context_token),
+            cache_mode: cache_mode.and_then(bounded_context_token),
+            worker_cap: worker_cap.filter(|cap| *cap > 0),
+        };
+        context.sanitize();
+        context
+    }
+
+    /// Drops invalid tokens and non-positive worker caps in place.
+    pub fn sanitize(&mut self) {
+        self.toolchain = self.toolchain.as_deref().and_then(bounded_context_token);
+        self.profile = self.profile.as_deref().and_then(bounded_context_token);
+        self.cache_mode = self.cache_mode.as_deref().and_then(bounded_context_token);
+        self.worker_cap = self.worker_cap.filter(|cap| *cap > 0);
+    }
+
+    /// Reports whether no context label is available.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.toolchain.is_none()
+            && self.profile.is_none()
+            && self.cache_mode.is_none()
+            && self.worker_cap.is_none()
+    }
+}
+
+/// Calibration status of one observed run peak.
+///
+/// Only [`ObservationStatus::Success`] is an uncensored clean success: it has a positive peak and
+/// was not capped, killed, or missing telemetry. Every other variant is censored evidence and
+/// must not enter uncensored calibration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservationStatus {
+    /// Clean completion with an observed positive peak.
+    #[default]
+    Success,
+    /// Memory cap or soft throttle bounded the run, so the true peak is censored.
+    MemoryCapped,
+    /// OOM kill censored the true peak.
+    Oom,
+    /// Host memory pressure failure (including environmental-pressure OOM) censored the peak.
+    PressureFailure,
+    /// No positive peak was recorded.
+    MissingPeak,
+    /// Any other non-success outcome.
+    Failed,
+}
+
+impl ObservationStatus {
+    /// Returns the stable `snake_case` label persisted in the history store.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::MemoryCapped => "memory_capped",
+            Self::Oom => "oom",
+            Self::PressureFailure => "pressure_failure",
+            Self::MissingPeak => "missing_peak",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// Parses a stored `snake_case` label. Unknown legacy values return `None`.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "success" => Some(Self::Success),
+            "memory_capped" => Some(Self::MemoryCapped),
+            "oom" => Some(Self::Oom),
+            "pressure_failure" => Some(Self::PressureFailure),
+            "missing_peak" => Some(Self::MissingPeak),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+
+    /// Reports whether this observation is an uncensored clean success.
+    #[must_use]
+    pub const fn is_uncensored(self) -> bool {
+        matches!(self, Self::Success)
+    }
+
+    /// Reports whether this observation is censored and must stay out of calibration.
+    #[must_use]
+    pub const fn is_censored(self) -> bool {
+        !self.is_uncensored()
+    }
+
+    /// Equals `1` for uncensored observations and `0` for censored ones.
+    #[must_use]
+    pub const fn calibration_weight(self) -> u32 {
+        if self.is_uncensored() { 1 } else { 0 }
+    }
+
+    /// Reports whether an OOM kill (direct or pressure-attributed) is recorded.
+    #[must_use]
+    pub const fn involves_oom(self) -> bool {
+        matches!(self, Self::Oom | Self::PressureFailure)
+    }
+
+    /// Derives observation status from an execution outcome, observed peak, and cap exposure.
+    ///
+    /// `peak_mb == 0` denotes a missing positive peak. OOM and host-pressure outcomes take
+    /// precedence because they censor the true peak even when no positive peak was sampled.
+    #[must_use]
+    pub const fn from_outcome(outcome: OutcomeClass, peak_mb: u64, memory_capped: bool) -> Self {
+        match outcome {
+            OutcomeClass::OomKilledEnvironmentalPressure => Self::PressureFailure,
+            OutcomeClass::OomKilledSuspectedMemoryRegression | OutcomeClass::OomKilledUnknown => {
+                Self::Oom
+            }
+            _ if peak_mb == 0 => Self::MissingPeak,
+            _ if memory_capped => Self::MemoryCapped,
+            OutcomeClass::Passed => Self::Success,
+            _ => Self::Failed,
+        }
+    }
+}
+
 /// Kernel CPU counters observed over a window ending near a managed deadline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeadlineCpuWindow {

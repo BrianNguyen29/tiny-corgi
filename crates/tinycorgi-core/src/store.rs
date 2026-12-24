@@ -479,20 +479,29 @@ impl HistoryStore {
         let cap = per_fp_cap.max(1);
         let extended = self.has_extended_history_columns()?;
         let mut grouped: HashMap<Fingerprint, VecDeque<HistoricalRunSample>> = HashMap::new();
-        let rows = stmt.query_map([OutcomeClass::Passed.as_str()], |row| {
-            let fp = Fingerprint {
-                repo_id: row.get(0)?,
-                runner: row.get(1)?,
-                subcommand: row.get(2)?,
-                normalized_target: row.get(3)?,
-            };
-            let workers = u32::try_from(row.get::<_, i64>(4)?.max(1)).unwrap_or(1);
-            let peak_mb = u64::try_from(row.get::<_, i64>(5)?.max(0)).unwrap_or(0);
-            Ok((
-                fp,
-                HistoricalRunSample {
-                    allocated_workers: workers,
-                    peak_mb,
+        if extended {
+            let mut stmt = self.conn.prepare(
+                "SELECT repo_id, runner, subcommand, normalized_target, allocated_workers, peak_mb,
+                        outcome_class, toolchain, profile, cache_mode, worker_cap,
+                        observation_status
+                 FROM run_history
+                 WHERE peak_mb > 0 AND outcome_class = ?1
+                   AND (observation_status IS NULL OR observation_status = ?2)
+                 ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map(
+                [
+                    OutcomeClass::Passed.as_str(),
+                    ObservationStatus::Success.as_str(),
+                ],
+                |row| {
+                    let fp = Fingerprint {
+                        repo_id: row.get(0)?,
+                        runner: row.get(1)?,
+                        subcommand: row.get(2)?,
+                        normalized_target: row.get(3)?,
+                    };
+                    Ok((fp, extended_sample_from_row(row, 4)?))
                 },
             )?;
             for row in rows {
@@ -792,6 +801,50 @@ fn open_verified_connection(path: &Path) -> Result<Connection, StoreError> {
         params![STORE_SCHEMA_VERSION],
     )?;
     Ok(conn)
+}
+
+/// Adds optional observation-metadata columns to databases created by older builds.
+///
+/// Existing rows keep `NULL` in the new columns, and loaders derive their historic status from
+/// `outcome_class` and `peak_mb`. Migration failures are reported separately from corruption so
+/// a transient alter failure cannot quarantine the user's database.
+fn migrate_run_history(conn: &Connection) -> Result<(), StoreError> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(run_history)")
+        .map_err(|err| StoreError::Migration(err.to_string()))?;
+    let columns: HashSet<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|err| StoreError::Migration(err.to_string()))?
+        .collect::<Result<_, _>>()
+        .map_err(|err| StoreError::Migration(err.to_string()))?;
+    drop(stmt);
+
+    let additions = [
+        (
+            "toolchain",
+            "ALTER TABLE run_history ADD COLUMN toolchain TEXT",
+        ),
+        ("profile", "ALTER TABLE run_history ADD COLUMN profile TEXT"),
+        (
+            "cache_mode",
+            "ALTER TABLE run_history ADD COLUMN cache_mode TEXT",
+        ),
+        (
+            "worker_cap",
+            "ALTER TABLE run_history ADD COLUMN worker_cap INTEGER",
+        ),
+        (
+            "observation_status",
+            "ALTER TABLE run_history ADD COLUMN observation_status TEXT",
+        ),
+    ];
+    for (name, ddl) in additions {
+        if !columns.contains(name) {
+            conn.execute(ddl, [])
+                .map_err(|err| StoreError::Migration(err.to_string()))?;
+        }
+    }
+    Ok(())
 }
 
 fn ensure_private_parent_dir(path: &Path) -> Result<(), StoreError> {
@@ -1294,6 +1347,280 @@ mod tests {
                 .get_diagnosis("tc_old_1")
                 .expect("get old diag")
                 .is_none()
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn legacy_history_schema_migrates_and_stays_readable() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("legacy.db");
+        let fp = sample_fp("legacy-schema");
+        let fp_key = fingerprint_storage_key(&fp);
+        {
+            let conn = Connection::open(&db_path).expect("create legacy db");
+            conn.execute_batch(
+                "CREATE TABLE run_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    lease_id TEXT NOT NULL,
+                    fingerprint_key TEXT NOT NULL,
+                    repo_id TEXT NOT NULL,
+                    runner TEXT NOT NULL,
+                    subcommand TEXT NOT NULL,
+                    normalized_target TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    allocated_workers INTEGER NOT NULL,
+                    peak_mb INTEGER NOT NULL,
+                    duration_ms INTEGER NOT NULL,
+                    outcome_class TEXT NOT NULL,
+                    recorded_at_unix_s INTEGER NOT NULL
+                );",
+            )
+            .expect("legacy schema");
+            for (id, peak_mb, outcome, recorded_at) in [
+                ("tc_legacy_1", 800_i64, "Passed", 1_i64),
+                ("tc_legacy_2", 0, "Passed", 2),
+                ("tc_legacy_3", 2_000, "OomKilled.Unknown", 3),
+                ("tc_legacy_4", 900, "TestFailure", 4),
+            ] {
+                conn.execute(
+                    "INSERT INTO run_history (
+                        lease_id, fingerprint_key, repo_id, runner, subcommand,
+                        normalized_target, session_id, allocated_workers, peak_mb,
+                        duration_ms, outcome_class, recorded_at_unix_s
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    params![
+                        id,
+                        &fp_key,
+                        &fp.repo_id,
+                        &fp.runner,
+                        &fp.subcommand,
+                        &fp.normalized_target,
+                        "s_legacy",
+                        4_i64,
+                        peak_mb,
+                        100_i64,
+                        outcome,
+                        recorded_at
+                    ],
+                )
+                .expect("insert legacy row");
+            }
+        }
+
+        let legacy = HistoryStore::open_read_only(&db_path).expect("open legacy read-only");
+        assert_eq!(
+            legacy
+                .load_samples_for_fingerprint(&fp, 100)
+                .expect("legacy calibratable samples"),
+            vec![HistoricalRunSample::uncensored(4, 800)]
+        );
+        let legacy_observations = legacy
+            .load_observations_for_fingerprint(&fp, 100)
+            .expect("legacy observations");
+        assert_eq!(
+            legacy_observations
+                .iter()
+                .map(|sample| sample.status)
+                .collect::<Vec<_>>(),
+            vec![
+                ObservationStatus::Success,
+                ObservationStatus::MissingPeak,
+                ObservationStatus::Oom,
+                ObservationStatus::Failed,
+            ]
+        );
+
+        let opened = HistoryStore::open_or_recover(&db_path).expect("migrate legacy db");
+        assert!(!opened.recovered_from_corrupt);
+        let store = opened.store;
+        assert_eq!(
+            store
+                .load_samples_for_fingerprint(&fp, 100)
+                .expect("migrated calibratable samples"),
+            vec![HistoricalRunSample::uncensored(4, 800)]
+        );
+        let observations = store
+            .load_observations_for_fingerprint(&fp, 100)
+            .expect("migrated observations");
+        assert_eq!(
+            observations
+                .iter()
+                .map(|sample| (sample.peak_mb, sample.status, sample.context.is_empty()))
+                .collect::<Vec<_>>(),
+            vec![
+                (800, ObservationStatus::Success, true),
+                (0, ObservationStatus::MissingPeak, true),
+                (2_000, ObservationStatus::Oom, true),
+                (900, ObservationStatus::Failed, true),
+            ]
+        );
+        let preloaded = store
+            .load_all_recent_samples(100)
+            .expect("preload migrated");
+        assert_eq!(
+            preloaded[&fp].iter().cloned().collect::<Vec<_>>(),
+            vec![HistoricalRunSample::uncensored(4, 800)]
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn observation_context_round_trips_and_filters_censored_rows() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("observations.db");
+        let mut store = HistoryStore::open_or_recover(&db_path)
+            .expect("open history")
+            .store;
+        let fp = sample_fp("observations");
+        let context =
+            ObservationContext::bounded(Some("cargo"), Some("unit-tests"), Some("warm"), Some(8));
+        let raw_context = ObservationContext {
+            toolchain: Some("cargo test -- --secret-token".to_string()),
+            profile: Some("/home/dev/private-repo".to_string()),
+            cache_mode: Some("cold".to_string()),
+            worker_cap: Some(0),
+        };
+
+        let mut record = |id: &str,
+                          outcome: OutcomeClass,
+                          peak_mb: u64,
+                          stored_context: &ObservationContext,
+                          memory_capped: bool,
+                          timestamp: i64| {
+            store
+                .record_run_with_observation(
+                    &RecordedRun {
+                        lease_id: id,
+                        fingerprint: &fp,
+                        session_id: "s_observations",
+                        allocated_workers: 4,
+                        peak_mb,
+                        duration_ms: 100,
+                        outcome_class: outcome,
+                        diagnosis: None,
+                        recorded_at_unix_s: timestamp,
+                    },
+                    &RecordedObservation {
+                        context: stored_context,
+                        memory_capped,
+                    },
+                )
+                .expect("record observation");
+        };
+        record("pass", OutcomeClass::Passed, 1_200, &context, false, 10);
+        record("capped", OutcomeClass::Passed, 600, &context, true, 11);
+        record(
+            "oom",
+            OutcomeClass::OomKilledUnknown,
+            5_000,
+            &context,
+            false,
+            12,
+        );
+        record(
+            "pressure",
+            OutcomeClass::OomKilledEnvironmentalPressure,
+            4_000,
+            &context,
+            false,
+            13,
+        );
+        record("missing", OutcomeClass::Passed, 0, &context, false, 14);
+        record(
+            "failed",
+            OutcomeClass::TestFailure,
+            900,
+            &context,
+            false,
+            15,
+        );
+        record(
+            "sanitized",
+            OutcomeClass::Passed,
+            700,
+            &raw_context,
+            false,
+            16,
+        );
+
+        let calibratable = store
+            .load_samples_for_fingerprint(&fp, 100)
+            .expect("load calibratable");
+        assert_eq!(
+            calibratable
+                .iter()
+                .map(|sample| sample.peak_mb)
+                .collect::<Vec<_>>(),
+            vec![1_200, 700]
+        );
+        assert!(
+            calibratable
+                .iter()
+                .all(|sample| sample.status == ObservationStatus::Success)
+        );
+        assert_eq!(calibratable[0].context, context);
+        assert_eq!(
+            calibratable[1].context,
+            ObservationContext::bounded(None, None, Some("cold"), None)
+        );
+
+        let observations = store
+            .load_observations_for_fingerprint(&fp, 100)
+            .expect("load observations");
+        assert_eq!(
+            observations
+                .iter()
+                .map(|sample| sample.status)
+                .collect::<Vec<_>>(),
+            vec![
+                ObservationStatus::Success,
+                ObservationStatus::MemoryCapped,
+                ObservationStatus::Oom,
+                ObservationStatus::PressureFailure,
+                ObservationStatus::MissingPeak,
+                ObservationStatus::Failed,
+                ObservationStatus::Success,
+            ]
+        );
+        assert_eq!(observations[0].context, context);
+
+        let stored_raw = store
+            .conn
+            .query_row(
+                "SELECT toolchain, profile, cache_mode, worker_cap, observation_status
+                 FROM run_history WHERE lease_id = 'sanitized'",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                    ))
+                },
+            )
+            .expect("query sanitized row");
+        assert_eq!(
+            stored_raw,
+            (
+                None,
+                None,
+                Some("cold".to_string()),
+                None,
+                Some("success".to_string()),
+            ),
+            "raw command/cwd-like labels and zero worker caps must not persist"
+        );
+
+        let preloaded = store.load_all_recent_samples(100).expect("preload history");
+        assert_eq!(
+            preloaded[&fp]
+                .iter()
+                .map(|sample| sample.peak_mb)
+                .collect::<Vec<_>>(),
+            vec![1_200, 700]
         );
     }
 }
