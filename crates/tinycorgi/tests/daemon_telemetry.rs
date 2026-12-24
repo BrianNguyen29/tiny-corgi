@@ -478,7 +478,9 @@ async fn assert_stats(db: &Path, full: &CaseResult, legacy: &CaseResult) {
     assert_eq!(efficiency["mean_workers"], serde_json::json!(1.0));
     assert_eq!(efficiency["cancelled"], serde_json::json!(0));
     // A startup queue notice can supply a reason, but these jobs request no locks.
-    let reasons = efficiency["queue_reason_samples"].as_u64().unwrap();
+    let reasons = efficiency["queue_reason_samples"]
+        .as_u64()
+        .expect("queue_reason_samples is an integer");
     assert_eq!(
         efficiency["lock_waits"],
         serde_json::json!((reasons > 0).then_some(0))
