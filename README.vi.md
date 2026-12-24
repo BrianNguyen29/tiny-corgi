@@ -2,6 +2,7 @@
 <h1 align="center">TinyCorgi</h1>
 <p align="center"><strong>Nhiều agent cùng build và test trên một máy, dùng chung một ngân sách RAM.</strong></p>
 <p align="center"><a href="README.md">English</a> · <b>Tiếng Việt</b> &nbsp; · &nbsp; <a href="#chọn-công-cụ">So sánh</a> &nbsp; · &nbsp; <a href="#chạy-thử">Chạy thử</a> &nbsp; · &nbsp; <a href="#benchmark">Benchmark</a> &nbsp; · &nbsp; <a href="#kết-nối-trợ-lý-lập-trình">Kết nối agent</a></p>
+<p align="center"><strong>Experimental beta · cài từ mã nguồn · chưa phát hành binary</strong></p>
 
 `cargo build -j 4` giới hạn số worker của một lượt build. Nếu ba agent cùng chạy lệnh này ở ba worktree, máy có thể phải chia RAM cho tới 12 worker.
 
@@ -33,6 +34,8 @@ Bảng trên đối chiếu cách dùng theo tài liệu từng dự án. [Bench
 
 ## Chạy thử
 
+> **Experimental beta**. Hiện có thể cài từ mã nguồn để chạy demo hoặc thử trên workload nhỏ. Binary chỉ được phát hành sau khi CI, provenance và packaging gate hoàn tất.
+
 <details>
 <summary>Cài binary đã kiểm tra khi có bản phát hành</summary>
 
@@ -44,7 +47,7 @@ Trên [Releases](https://github.com/BrianNguyen29/tiny-corgi/releases), tải g�
 
 </details>
 
-Cài từ mã nguồn với Rust 1.95 trở lên. Đảm bảo thư mục chứa các chương trình do Cargo cài đặt đã có trong `PATH`.
+Cài từ mã nguồn với Rust 1.95 trở lên. Đây là cách cài được khuyến nghị trong giai đoạn beta. Đảm bảo thư mục chứa các chương trình do Cargo cài đặt đã có trong `PATH`.
 
 ```sh
 git clone https://github.com/BrianNguyen29/tiny-corgi.git

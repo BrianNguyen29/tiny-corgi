@@ -2,6 +2,7 @@
 <h1 align="center">TinyCorgi</h1>
 <p align="center"><strong>One memory budget for every build and test your agents run through TinyCorgi.</strong></p>
 <p align="center"><b>English</b> · <a href="README.vi.md">Tiếng Việt</a> &nbsp; · &nbsp; <a href="#choosing-a-tool">Compare tools</a> &nbsp; · &nbsp; <a href="#quickstart">Quickstart</a> &nbsp; · &nbsp; <a href="#benchmark">Benchmark</a> &nbsp; · &nbsp; <a href="#connect-a-coding-agent">Agent setup</a></p>
+<p align="center"><strong>Experimental beta · source install available · binary releases are not published yet</strong></p>
 
 `cargo build -j 4` limits one build. Run it in three worktrees and you can have twelve build workers competing for the same RAM.
 
@@ -33,6 +34,8 @@ The comparison describes documented workflows. The [benchmark](#benchmark) measu
 
 ## Quickstart
 
+> **Experimental beta**. The supported public path today is installing from source and trying the demo or a small real workload. Binary releases will be published only after the CI, provenance and packaging gates pass.
+
 <details>
 <summary>Install a verified binary when a release is available</summary>
 
@@ -44,7 +47,7 @@ On [Releases](https://github.com/BrianNguyen29/tiny-corgi/releases), download th
 
 </details>
 
-Install from source with Rust 1.95 or newer. Make sure Cargo’s binary directory is on `PATH`.
+Install from source with Rust 1.95 or newer. Make sure Cargo’s binary directory is on `PATH`. This is the recommended path while the project is in beta.
 
 ```sh
 git clone https://github.com/BrianNguyen29/tiny-corgi.git
