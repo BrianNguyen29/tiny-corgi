@@ -241,7 +241,7 @@ pub enum Priority {
 }
 
 impl Priority {
-    /// Returns the base WFQ priority score defined in `docs/ADMISSION_POLICY.md`.
+    /// Returns the base aging-priority score used to rank queued session heads.
     #[must_use]
     pub const fn base_score(self) -> f64 {
         match self {

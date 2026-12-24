@@ -183,9 +183,17 @@ struct HostSnapshot {
 
 impl HostSnapshot {
     fn new(pressure: HostPressureSample) -> Self {
+        #[cfg(target_os = "linux")]
+        let (physical_total_mb, physical_available_mb) = {
+            let meminfo = std::fs::read_to_string("/proc/meminfo").ok();
+            physical_memory_baseline(&pressure, meminfo.as_deref())
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (physical_total_mb, physical_available_mb) =
+            (pressure.mem_total_mb, pressure.mem_available_mb);
         let snapshot = Self {
-            physical_total_mb: pressure.mem_total_mb,
-            physical_available_mb: pressure.mem_available_mb,
+            physical_total_mb,
+            physical_available_mb,
             physical_cores: pressure.logical_cores,
             effective_total_mb: pressure.mem_total_mb,
             effective_available_mb: pressure.mem_available_mb,
@@ -218,6 +226,14 @@ impl HostSnapshot {
         self.cgroup_limits = limits;
         self
     }
+}
+
+/// Keeps raw physical memory distinct from the cgroup-bounded Linux pressure sample.
+#[cfg(target_os = "linux")]
+fn physical_memory_baseline(pressure: &HostPressureSample, meminfo: Option<&str>) -> (u64, u64) {
+    meminfo
+        .and_then(tinycorgi_core::platform::linux::parse_meminfo_mb)
+        .unwrap_or((pressure.mem_total_mb, pressure.mem_available_mb))
 }
 
 #[cfg(target_os = "linux")]
@@ -2158,6 +2174,26 @@ mod tests {
         ] {
             assert!(text.contains(required), "missing section {required}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn physical_baseline_stays_unclamped_when_pressure_is_cgroup_bounded() {
+        let pressure = HostPressureSample {
+            mem_total_mb: 8192,
+            mem_available_mb: 2048,
+            logical_cores: 8,
+            psi_memory_some_avg10: Some(1.0),
+            psi_memory_full_avg10: Some(0.1),
+            windows_commit_pct: None,
+            mac_pressure_level: None,
+        };
+        let meminfo = "MemTotal:       16777216 kB\nMemAvailable:   12582912 kB\n";
+        assert_eq!(
+            physical_memory_baseline(&pressure, Some(meminfo)),
+            (16_384, 12_288)
+        );
+        assert_eq!(physical_memory_baseline(&pressure, None), (8192, 2048));
     }
 
     #[test]

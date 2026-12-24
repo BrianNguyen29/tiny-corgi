@@ -1,4 +1,4 @@
-//! WFQ/aging fairness ranking and heavy-request drain coordination.
+//! Aging-priority fairness ranking and heavy-request drain coordination.
 //!
 //! These helpers are pure and deterministic like the rest of the scheduler: they only read
 //! scheduler snapshots and mutate the drain target in response to caller-supplied timestamps.
@@ -13,6 +13,8 @@ use super::{QueuedRequest, SchedulerState};
 pub(super) const AGING_POINTS_PER_SEC: f64 = 2.0;
 pub(super) const SESSION_MEMORY_PENALTY_PER_MB: f64 = 0.005;
 pub(super) const DRAIN_BYPASS_TINY_MAX_MB: u64 = 256;
+/// Drain bypass grants at most this many workers, matching the one-worker reservation checked.
+pub(super) const DRAIN_BYPASS_MAX_WORKERS: u32 = 1;
 
 impl SchedulerState {
     pub(super) fn session_active_mb(&self) -> HashMap<SessionId, u64> {
@@ -24,7 +26,12 @@ impl SchedulerState {
         totals
     }
 
-    pub(super) fn lock_conflicts_with_drain(&self, req: &QueuedRequest) -> bool {
+    /// Returns `true` when `req` must wait for the active heavy drain target.
+    ///
+    /// Invariant: the tiny-bypass reservation is checked at `DRAIN_BYPASS_MAX_WORKERS` and
+    /// `evaluate_candidate` caps a bypassed grant at that same worker count. An explicit request
+    /// for more workers cannot bypass the drain and is never silently reduced.
+    pub(super) fn blocks_for_drain(&self, req: &QueuedRequest) -> bool {
         let Some(target_id) = self.drain_target else {
             return false;
         };
@@ -39,9 +46,15 @@ impl SchedulerState {
         if req.request_id == target_id {
             return false;
         }
-        let est_one = req.memory_model.estimate_mb(1);
+        let bypass_workers = req
+            .explicit_workers
+            .unwrap_or(DRAIN_BYPASS_MAX_WORKERS)
+            .max(1);
+        let est_bypass = req.memory_model.estimate_mb(bypass_workers);
         let shares_lock = req.locks.iter().any(|l| target.locks.contains(l));
-        est_one > DRAIN_BYPASS_TINY_MAX_MB || shares_lock
+        bypass_workers > DRAIN_BYPASS_MAX_WORKERS
+            || est_bypass > DRAIN_BYPASS_TINY_MAX_MB
+            || shares_lock
     }
 }
 

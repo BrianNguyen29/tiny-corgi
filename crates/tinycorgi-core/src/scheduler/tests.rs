@@ -42,7 +42,7 @@ fn make_req(id: u64, session: &str, runner: &str, priority: Priority, at_s: u64)
 }
 
 #[test]
-fn wfq_fairness_balances_two_concurrent_agent_sessions() {
+fn aging_fairness_balances_two_concurrent_agent_sessions() {
     let cfg = HostConfig::default();
     let now = Duration::ZERO;
     let mut state = SchedulerState::new(base_pressure(14_000));
@@ -70,7 +70,7 @@ fn wfq_fairness_balances_two_concurrent_agent_sessions() {
 }
 
 #[test]
-fn wfq_fairness_keeps_a_burst_of_sessions_balanced() {
+fn aging_fairness_keeps_a_burst_of_sessions_balanced() {
     let cfg = HostConfig::default();
     let mut state = SchedulerState::new(base_pressure(16_000));
 
@@ -112,7 +112,7 @@ fn wfq_fairness_keeps_a_burst_of_sessions_balanced() {
         let maximum = *counts.iter().max().expect("three sessions");
         assert!(
             maximum - minimum <= 1,
-            "WFQ should keep every prefix balanced, prefix {prefix_len} has {counts:?}"
+            "aging priority should keep every prefix balanced, prefix {prefix_len} has {counts:?}"
         );
     }
 }
@@ -174,6 +174,27 @@ fn configured_interactive_probe_bypasses_only_one_cold_start() {
             ..
         }]
     ));
+}
+
+#[test]
+fn cold_start_probe_token_survives_the_legacy_time_window() {
+    let cfg = HostConfig::default();
+    let mut state = SchedulerState::new(base_pressure(14_000));
+    state.enqueue(cold_request(1, "cargo", Priority::Normal));
+    assert!(matches!(
+        decide(&mut state, &cfg, Duration::ZERO)[0],
+        ScheduleDecision::Grant { request_id: 1, .. }
+    ));
+    state.enqueue(cold_request(2, "pytest", Priority::Normal));
+    let decisions = decide(&mut state, &cfg, Duration::from_secs(16));
+    assert!(
+        matches!(
+            decisions.as_slice(),
+            [ScheduleDecision::UpdateWait { request_id: 2, reason, .. }]
+                if reason.contains("warm-up probe")
+        ),
+        "unexpected decisions: {decisions:?}"
+    );
 }
 
 #[test]
@@ -732,6 +753,125 @@ fn heavy_head_gets_a_bounded_progress_path_after_drain_starts() {
         after_release.first(),
         Some(ScheduleDecision::Grant { request_id: 1, .. })
     ));
+}
+
+#[test]
+fn drain_bypass_reservation_matches_granted_worker_count() {
+    let mut cfg = HostConfig::default();
+    cfg.policy.max_wait_heavy_sec = 5;
+    let mut state = SchedulerState::new(base_pressure(12_000));
+
+    let mut blocker = make_req(100, "blocker", "cargo", Priority::Normal, 0);
+    blocker.explicit_workers = Some(1);
+    blocker.origin = IngressOrigin::CliRun;
+    blocker.memory_model = MemoryModel {
+        base_mb: 5_000.0,
+        per_worker_mb: 500.0,
+        is_cold_start: false,
+        is_generic_cold_start: false,
+        sample_count: 10,
+    };
+    state.enqueue(blocker);
+    assert!(matches!(
+        decide(&mut state, &cfg, Duration::ZERO).as_slice(),
+        [ScheduleDecision::Grant {
+            request_id: 100,
+            ..
+        }]
+    ));
+
+    let mut heavy = make_req(1, "heavy", "cargo", Priority::Background, 0);
+    heavy.origin = IngressOrigin::CliRun;
+    heavy.explicit_workers = Some(1);
+    heavy.memory_model = MemoryModel {
+        base_mb: 4_000.0,
+        per_worker_mb: 0.0,
+        is_cold_start: false,
+        is_generic_cold_start: false,
+        sample_count: 10,
+    };
+    state.enqueue(heavy);
+    let drained = decide(&mut state, &cfg, Duration::from_secs(5));
+    assert!(matches!(
+        drained.as_slice(),
+        [ScheduleDecision::UpdateWait { request_id: 1, .. }]
+    ));
+    assert_eq!(state.drain_target, Some(1));
+
+    let small_model = MemoryModel {
+        base_mb: 60.0,
+        per_worker_mb: 50.0,
+        is_cold_start: false,
+        is_generic_cold_start: false,
+        sample_count: 10,
+    };
+    assert_eq!(small_model.estimate_mb(1), 126);
+    assert!(small_model.estimate_mb(4) > 256);
+
+    let mut implicit = make_req(2, "implicit-tiny", "pytest", Priority::Normal, 5);
+    implicit.origin = IngressOrigin::CliRun;
+    implicit.memory_model = small_model;
+    state.enqueue(implicit);
+    let implicit_grant = decide(&mut state, &cfg, Duration::from_secs(6));
+    assert!(
+        matches!(
+            implicit_grant.as_slice(),
+            [
+                ScheduleDecision::Grant {
+                    request_id: 2,
+                    workers: 1,
+                    reservation_mb: 126,
+                    degraded_mode: false,
+                    ..
+                },
+                ..
+            ]
+        ),
+        "drain bypass must cap and reserve at one worker: {implicit_grant:?}"
+    );
+
+    let mut explicit = make_req(3, "explicit-wide", "pytest", Priority::Normal, 6);
+    explicit.origin = IngressOrigin::CliRun;
+    explicit.explicit_workers = Some(4);
+    explicit.memory_model = small_model;
+    state.enqueue(explicit);
+    let explicit_wait = decide(&mut state, &cfg, Duration::from_secs(7));
+    assert!(
+        explicit_wait
+            .iter()
+            .all(|decision| !matches!(decision, ScheduleDecision::Grant { .. })),
+        "multi-worker request must not bypass drain: {explicit_wait:?}"
+    );
+    assert!(
+        explicit_wait.iter().any(|decision| matches!(
+            decision,
+            ScheduleDecision::UpdateWait {
+                request_id: 3,
+                reason,
+                ..
+            } if reason.contains("draining")
+        )),
+        "{explicit_wait:?}"
+    );
+
+    state.drain_target = None;
+    let explicit_grant = decide(&mut state, &cfg, Duration::from_secs(8));
+    assert!(
+        matches!(
+            explicit_grant.as_slice(),
+            [
+                ScheduleDecision::Grant {
+                    request_id: 3,
+                    workers: 4,
+                    reservation_mb: 299,
+                    degraded_mode: false,
+                    ..
+                },
+                ..
+            ]
+        ),
+        "explicit workers must be preserved once drain clears: {explicit_grant:?}"
+    );
 }
 
 #[test]

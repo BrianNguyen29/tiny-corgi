@@ -1,6 +1,6 @@
 //! Validate estimator training against persisted SQLite observations.
 use tempfile::TempDir;
-use tinycorgi_core::estimator::{MemoryModel, historical_p90_at};
+use tinycorgi_core::estimator::{BoundKind, MemoryModel, historical_bound_at, historical_p90_at};
 use tinycorgi_core::store::{HistoryStore, RecordedRun};
 use tinycorgi_protocol::{Fingerprint, OutcomeClass};
 
@@ -59,8 +59,15 @@ fn reloaded_sqlite_history_feeds_only_the_newest_30_valid_observations() {
 
     let slice: Vec<_> = samples.iter().copied().collect();
     assert_eq!(historical_p90_at(&slice, 4), Some((800, 30)));
+    let bound = historical_bound_at(&slice, 4).expect("exact worker bucket");
+    assert_eq!(bound.peak_mb, 800);
+    assert_eq!(bound.sample_count, 30);
+    assert_eq!(bound.kind, BoundKind::EmpiricalHistory);
+    assert!(historical_bound_at(&slice, 2).is_none());
+
     let model = MemoryModel::from_history_or_prior("cargo", &slice, None, 8, 2048);
     assert!(!model.is_cold_start);
     assert_eq!(model.sample_count, 30);
-    assert_eq!(model.estimate_mb(4), 920);
+    assert_eq!(model.bound_kind(), BoundKind::EmpiricalHistory);
+    assert_eq!(model.estimate_mb(4), 1_150);
 }

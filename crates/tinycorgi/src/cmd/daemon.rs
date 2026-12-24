@@ -54,6 +54,10 @@ const DEFAULT_ORPHAN_RECLAIM_MS: u64 = 10_000;
 const CLEANUP_RETRY_DELAY: Duration = Duration::from_secs(1);
 const CANCEL_DELIVERY_GRACE: Duration = Duration::from_secs(4);
 const MAX_DIAGNOSIS_PRESSURE_AGE: Duration = Duration::from_secs(3);
+const MAX_PRESSURE_SAMPLE_AGE: Duration = Duration::from_secs(PRESSURE_SAMPLE_SEC * 3);
+const MAX_CONSECUTIVE_PRESSURE_FAILURES: u32 = 3;
+const STALE_PRESSURE_HOLD_REASON: &str =
+    "pressure sample stale; holding new leases until a fresh sample arrives";
 
 /// CLI flags for `tinycorgi daemon`.
 #[derive(Debug, Args)]
@@ -207,13 +211,26 @@ async fn sample_host_pressure(
     let mut interval = tokio::time::interval(Duration::from_secs(PRESSURE_SAMPLE_SEC));
     loop {
         interval.tick().await;
-        if let Ok(sample) = backend.sample_host_pressure().await
-            && cmd_tx
-                .send(ActorCommand::PressureSample(sample))
-                .await
-                .is_err()
-        {
-            break;
+        match backend.sample_host_pressure().await {
+            Ok(sample) => {
+                if cmd_tx
+                    .send(ActorCommand::PressureSample(sample))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "host pressure probe failed");
+                if cmd_tx
+                    .send(ActorCommand::PressureProbeFailed)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
         }
     }
 }
@@ -359,6 +376,7 @@ enum ActorCommand {
         reply: oneshot::Sender<DaemonMsg>,
     },
     PressureSample(HostPressureSample),
+    PressureProbeFailed,
     #[cfg(target_os = "linux")]
     HostHold(Option<&'static str>),
     Tick,
@@ -539,6 +557,7 @@ struct DaemonActor {
     state: SchedulerState,
     telemetry: DaemonTelemetry,
     last_pressure_at: Duration,
+    pressure_probe_failures: u32,
     next_request_id: u64,
     pending: BTreeMap<u64, PendingMeta>,
     active: BTreeMap<LeaseId, ActiveMeta>,
@@ -641,6 +660,25 @@ impl DaemonActor {
         !self.unclaimed_handles.is_empty() || (cfg!(windows) && now < self.reconcile_until)
     }
 
+    fn pressure_is_stale(&self, now: Duration) -> bool {
+        self.pressure_probe_failures >= MAX_CONSECUTIVE_PRESSURE_FAILURES
+            || now.saturating_sub(self.last_pressure_at) > MAX_PRESSURE_SAMPLE_AGE
+    }
+
+    /// Stale or repeatedly failing pressure probes enter a conservative host hold without
+    /// overwriting an independent admission hold. A fresh sample releases only this hold.
+    fn apply_pressure_safety(&mut self, now: Duration) {
+        if self.pressure_is_stale(now) {
+            if self.state.host_hold.is_none()
+                || self.state.host_hold.as_deref() == Some(STALE_PRESSURE_HOLD_REASON)
+            {
+                self.state.host_hold = Some(STALE_PRESSURE_HOLD_REASON.to_owned());
+            }
+        } else if self.state.host_hold.as_deref() == Some(STALE_PRESSURE_HOLD_REASON) {
+            self.state.host_hold = None;
+        }
+    }
+
     fn notify_pending_reconciling(&mut self, now: Duration) {
         let headroom_mb = self.state.headroom_mb(&self.cfg);
         let mut pos = 1u32;
@@ -663,6 +701,7 @@ impl DaemonActor {
 
     fn run_scheduler_step(&mut self) {
         let now = self.now_monotonic();
+        self.apply_pressure_safety(now);
         self.prune_disconnected_waiters();
         if self.is_reconciling(now) {
             self.notify_pending_reconciling(now);
@@ -1304,25 +1343,32 @@ impl DaemonActor {
                 message: redact_secrets(&agent_hint),
             },
         };
-        self.persist_diagnosis(PersistTask {
+        let diagnosis_id = diagnosis.job_id.clone();
+        let persisted_enqueue = self.persist_diagnosis(PersistTask {
             diagnosis,
             recorded_at_unix_s: unix_timestamp_secs(),
-            completion: PersistCompletion::Admission {
-                budget,
-                reply: meta.wait_tx,
-                reason,
-                agent_hint,
-            },
+            completion: PersistCompletion::Admission,
+        });
+        let _ = meta.wait_tx.try_send(DaemonMsg::Rejected {
+            reason,
+            budget,
+            exit_code_suggestion: if budget.is_some() { 78 } else { 75 },
+            agent_hint,
+            diagnosis_id: persisted_enqueue.then_some(diagnosis_id),
         });
     }
 
-    fn persist_diagnosis(&self, task: PersistTask) {
+    fn persist_diagnosis(&self, task: PersistTask) -> bool {
         if let Some(tx) = &self.db_tx {
             if let Err(err) = tx.send(task) {
                 err.0.complete(false);
+                false
+            } else {
+                true
             }
         } else {
             task.complete(false);
+            false
         }
     }
 
@@ -1543,6 +1589,7 @@ fn new_actor(
         state,
         telemetry,
         last_pressure_at: Duration::ZERO,
+        pressure_probe_failures: 0,
         next_request_id: 1,
         pending: BTreeMap::new(),
         active: BTreeMap::new(),
@@ -1681,7 +1728,12 @@ fn dispatch_actor_command(actor: &mut DaemonActor, cmd: ActorCommand) {
         ActorCommand::PressureSample(sample) => {
             let now = actor.now_monotonic();
             actor.last_pressure_at = now;
+            actor.pressure_probe_failures = 0;
             actor.state.update_pressure(sample, &actor.cfg, now);
+            actor.run_scheduler_step();
+        }
+        ActorCommand::PressureProbeFailed => {
+            actor.pressure_probe_failures = actor.pressure_probe_failures.saturating_add(1);
             actor.run_scheduler_step();
         }
         ActorCommand::Tick => {

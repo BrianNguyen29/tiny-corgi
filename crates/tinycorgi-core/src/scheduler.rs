@@ -19,7 +19,6 @@ use fairness::{clear_stale_drain_target, maybe_start_drain, ranked_session_heads
 
 mod fairness;
 
-const WARMUP_PROBE_WINDOW: Duration = Duration::from_secs(15);
 const PRESSURE_REOPEN_DEBOUNCE: Duration = Duration::from_secs(4);
 const THROTTLED_INTERACTIVE_MAX_MB: u64 = 512;
 
@@ -510,10 +509,10 @@ impl SchedulerState {
         })
     }
 
-    fn has_active_cold_start_probe(&self, now: Duration) -> bool {
-        self.running.values().any(|lease| {
-            lease.is_cold_start && now.saturating_sub(lease.granted_at) < WARMUP_PROBE_WINDOW
-        })
+    fn has_active_cold_start_probe(&self, _now: Duration) -> bool {
+        // A probe token belongs to the cold-start lease until that lease completes or is
+        // reclaimed. A wall-clock expiry could release the token before a late linker peak.
+        self.running.values().any(|lease| lease.is_cold_start)
     }
 
     fn locks_free(&self, locks: &[LockKey]) -> Option<(LockKey, Option<SessionId>)> {
@@ -612,7 +611,7 @@ pub const fn ratchet_reservation_mb(reservation_mb: u64, usage_mb: u64) -> u64 {
 /// Pure scheduling step advancing `state` at monotonic time `now` (`INV-02`).
 ///
 /// Eliminates structurally impossible session heads before drain selection, then evaluates
-/// remaining heads via WFQ + aging, checks drain-for-heavy, enforces atomic locks, probe-slot /
+/// remaining heads via aging priority, checks drain-for-heavy, enforces atomic locks, probe-slot /
 /// stagger / hysteresis gates, selects maximal worker count `W*`, and handles bounded agent
 /// queue timeouts.
 pub fn decide(
@@ -955,6 +954,23 @@ enum CandidateOutcome {
     Wait(WaitReason),
 }
 
+fn apply_drain_gate(
+    state: &SchedulerState,
+    req: &QueuedRequest,
+    pressure_max_w: &mut u32,
+) -> Option<WaitReason> {
+    let target_id = state.drain_target?;
+    if state.blocks_for_drain(req) {
+        return Some(WaitReason::DrainForHeavyActive { target_id });
+    }
+    if req.request_id != target_id {
+        // Invariant: a drain bypass grants at most the one worker whose reservation was
+        // checked by `blocks_for_drain`.
+        *pressure_max_w = (*pressure_max_w).min(1);
+    }
+    None
+}
+
 fn evaluate_candidate(
     state: &SchedulerState,
     cfg: &HostConfig,
@@ -1009,10 +1025,8 @@ fn evaluate_candidate(
     }
 
     // Gate 3: Drain-for-Heavy check.
-    if state.lock_conflicts_with_drain(req)
-        && let Some(target_id) = state.drain_target
-    {
-        return CandidateOutcome::Wait(WaitReason::DrainForHeavyActive { target_id });
+    if let Some(reason) = apply_drain_gate(state, req, &mut pressure_max_w) {
+        return CandidateOutcome::Wait(reason);
     }
 
     // Gate 4: Single cold-start probe slot, with an optional host-bounded exception.

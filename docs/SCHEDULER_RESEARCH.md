@@ -19,7 +19,7 @@ The artifact contains six rounds per history and the matrix summary is `COMPLETE
 
 ### 1. The fairness implementation is aging plus a memory penalty
 
-`crates/tinycorgi-core/src/scheduler/fairness.rs` ranks session heads with
+The current fairness ranking scores session heads with
 
 ```text
 priority_base + 2.0 * waited_seconds - 0.005 * active_memory_mb
@@ -33,7 +33,7 @@ The estimator uses per-worker p90 values, ordinary least squares across worker b
 
 ### 3. Admission and persistence are coupled on the rejection path
 
-The rejection path creates `PersistCompletion::Admission` in `crates/tinycorgi/src/cmd/daemon.rs`. `persistence.rs` writes the diagnosis before `PersistTask::complete` sends `DaemonMsg::Rejected`. The SQLite store uses a three-second busy timeout. The client waits two seconds for the first daemon response.
+The rejection path writes the admission diagnosis through the persistence worker before sending the rejection to the client. The SQLite store uses a three-second busy timeout. The client waits two seconds for the first daemon response.
 
 This creates a real risk path. A scheduler rejection can arrive after the client response deadline if the SQLite worker is blocked. The client may then apply the configured daemon-unavailable policy. The complete end-to-end behavior still needs a deterministic lock-injection test.
 
@@ -41,7 +41,7 @@ The admission decision should be sent immediately. Persistence should be best ef
 
 ### 4. Pressure samples can become stale for admission
 
-The daemon samples pressure every second and ignores a failed sample. `last_pressure_at` is used when attaching pressure evidence to a diagnosis, but the scheduler admission path does not reject or degrade solely because the sample age exceeds a bound. A probe outage can therefore leave the scheduler using an old pressure snapshot.
+The daemon samples pressure every second and ignores a failed sample. The last sample timestamp is attached to diagnosis evidence, but the scheduler admission path does not reject or degrade solely because the sample age exceeds a bound. A probe outage can therefore leave the scheduler using an old pressure snapshot.
 
 Use an explicit sample age in scheduler state. After a short failure budget, stop granting new leases or enter a conservative mode. Keep the previous snapshot for diagnosis, but do not treat it as current capacity evidence.
 
@@ -51,7 +51,7 @@ The Linux probe reads `MemTotal` and `MemAvailable` from `/proc/meminfo`. It als
 
 ### 6. Drain bypass uses a one-worker estimate
 
-`lock_conflicts_with_drain` decides whether a request is tiny using `estimate_mb(1)`. The later grant path can select more workers. This can let a request pass a bypass check with a one-worker estimate and receive a larger reservation. The bypass check should use the reservation at the worker count that will actually be granted, or cap the bypass to one worker.
+The drain bypass decides whether a request is tiny using a one-worker estimate. The later grant path can select more workers. This can let a request pass a bypass check with a one-worker estimate and receive a larger reservation. The bypass check should use the reservation at the worker count that will actually be granted, or cap the bypass to one worker.
 
 ### 7. The kernel limit is conflated with the admission reservation
 
@@ -141,6 +141,8 @@ The defensible TinyCorgi contribution is their integration for local coding-agen
 
 ## Priority roadmap
 
+[The scheduler roadmap](SCHEDULER_ROADMAP.md) turns these priorities into executable slices with named checks. [The benchmark matrix plan](SCHEDULER_ROADMAP.md#preregistered-benchmark-matrix-plan) preregisters the evaluation design.
+
 ### P1
 
 1. Decouple admission rejection from SQLite persistence.
@@ -160,9 +162,9 @@ The defensible TinyCorgi contribution is their integration for local coding-agen
 ### P3
 
 1. Add an opt-in PSI AIMD outer loop.
-2. Run a preregistered benchmark with direct, tuned-static, TinyCorgi, and two-slot baselines.
-3. Stratify cold and warm history, repository, toolchain, cache mode, host memory, peak RSS, OOM count, makespan, queue latency, and PSI-full integral.
-4. Require held-out repositories and a native long-duration soak before production claims.
+2. Execute the preregistered matrix with direct, tuned-static, TinyCorgi, and two-slot baselines, held-out repositories, host-memory strata, cold and warm history, and rotated paired blocks.
+3. Report makespan, peak RSS, OOM count, queue latency, fairness, and the PSI-full integral for every arm and cell.
+4. Require the native long-duration soak before production claims.
 
 ## Primary sources
 

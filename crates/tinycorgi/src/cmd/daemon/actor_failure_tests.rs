@@ -12,6 +12,7 @@ use std::time::Duration;
 use tinycorgi_core::ipc::{read_frame, write_frame};
 use tinycorgi_core::locks::normalize_lock_keys;
 use tinycorgi_core::platform::{PlatformBackend, current_backend, process_start_time};
+use tinycorgi_core::scheduler::HostPressureSample;
 use tinycorgi_protocol::{
     ClientMsg, ContainmentHandle, DaemonMsg, Fingerprint, HostConfig, HostStatusSnapshot,
     IngressOrigin, LeaseId, LockKey, OutcomeClass, Priority, ReannouncedLease, SessionId,
@@ -678,4 +679,202 @@ async fn repeated_identity_mismatch_stalls_without_unlocking() {
         .expect("confirmation");
     assert!(actor.handle_cleanup_result(confirmed, &mut rx));
     assert_eq!(actor.status_snapshot(None).locks, Vec::new());
+}
+
+fn empty_telemetry() -> DaemonTelemetry {
+    DaemonTelemetry {
+        scheduler_trace: None,
+        reservation_shadow: None,
+        shadow_trace: None,
+    }
+}
+
+fn roomy_host_pressure() -> HostPressureSample {
+    HostPressureSample {
+        mem_total_mb: 16 * 1024,
+        mem_available_mb: 8 * 1024,
+        logical_cores: 8,
+        psi_memory_some_avg10: None,
+        psi_memory_full_avg10: None,
+        windows_commit_pct: None,
+        mac_pressure_level: None,
+    }
+}
+
+fn admission_payload(
+    fingerprint: Fingerprint,
+    worktree: &Path,
+    wait_tx: mpsc::Sender<DaemonMsg>,
+) -> super::EnqueuePayload {
+    super::EnqueuePayload {
+        fingerprint,
+        session_id: "s_admission".into(),
+        worktree_path: worktree.display().to_string(),
+        git_tree_hash: None,
+        raw_command: vec!["true".into()],
+        priority: Priority::Normal,
+        explicit_workers: Some(1),
+        max_workers_cap: 1,
+        memory_mb_hint: None,
+        deadline_sec: Some(120),
+        locks: Vec::new(),
+        origin: IngressOrigin::CliRun,
+        client_identity: None,
+        retried: false,
+        wait_tx,
+    }
+}
+
+#[tokio::test]
+async fn rejected_admission_is_sent_while_sqlite_write_is_blocked() {
+    let (tmp, _, fingerprint, _) = actor_failure_inputs();
+    let db_path = tmp.path().join("admission.db");
+    let store_init = super::init_store_and_worker(&db_path, 1);
+    let tx = store_init.tx.expect("store worker started");
+    let worker = store_init.worker.expect("store worker handle");
+
+    let lock_conn = rusqlite::Connection::open(&db_path).expect("open lock connection");
+    lock_conn
+        .busy_timeout(Duration::from_secs(2))
+        .expect("set busy timeout");
+    for _ in 0..100 {
+        if lock_conn.execute_batch("BEGIN IMMEDIATE;").is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !lock_conn.is_autocommit(),
+        "test must hold a SQLite write transaction"
+    );
+
+    let backend: Arc<dyn PlatformBackend> = Arc::from(current_backend());
+    let pressure = HostPressureSample {
+        mem_total_mb: 1024,
+        mem_available_mb: 1024,
+        logical_cores: 4,
+        psi_memory_some_avg10: None,
+        psi_memory_full_avg10: None,
+        windows_commit_pct: None,
+        mac_pressure_level: None,
+    };
+    let mut cfg = test_config();
+    cfg.host.max_managed_memory_pct = 10;
+    let mut actor = super::new_actor(
+        cfg,
+        backend,
+        pressure,
+        Vec::new(),
+        HashMap::new(),
+        Some(tx),
+        empty_telemetry(),
+    );
+    actor.last_pressure_at = actor.now_monotonic();
+    let (wait_tx, mut wait_rx) = mpsc::channel(8);
+    actor.enqueue_request(admission_payload(fingerprint, tmp.path(), wait_tx));
+    let reply = timeout(Duration::from_millis(750), wait_rx.recv())
+        .await
+        .expect("rejection must not wait for SQLite")
+        .expect("rejection reply");
+    let diagnosis_id = match reply {
+        DaemonMsg::Rejected {
+            budget: Some(_),
+            exit_code_suggestion: 78,
+            diagnosis_id: Some(id),
+            ..
+        } => id,
+        other => panic!("expected immediate infeasible rejection: {other:?}"),
+    };
+    assert!(diagnosis_id.as_str().starts_with("ta_"));
+
+    lock_conn.execute_batch("ROLLBACK;").expect("release lock");
+    drop(lock_conn);
+    drop(actor);
+    tokio::task::spawn_blocking(move || worker.join().expect("persist worker exits"))
+        .await
+        .expect("join persist worker");
+
+    let conn = rusqlite::Connection::open(&db_path).expect("open persisted db");
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM job_diagnostics WHERE job_id = ?1",
+            [diagnosis_id.as_str()],
+            |row| row.get(0),
+        )
+        .expect("query admission diagnosis");
+    assert_eq!(count, 1, "admission diagnosis was not persisted");
+}
+
+#[tokio::test]
+async fn stale_pressure_holds_new_leases_until_fresh_sample_arrives() {
+    let backend: Arc<dyn PlatformBackend> = Arc::from(current_backend());
+    let mut actor = super::new_actor(
+        test_config(),
+        backend,
+        roomy_host_pressure(),
+        Vec::new(),
+        HashMap::new(),
+        None,
+        empty_telemetry(),
+    );
+    actor.last_pressure_at = Duration::ZERO;
+    actor.started_at =
+        tokio::time::Instant::now() - super::MAX_PRESSURE_SAMPLE_AGE - Duration::from_secs(1);
+    let (tmp, _, fingerprint, _) = actor_failure_inputs();
+    let (wait_tx, mut wait_rx) = mpsc::channel(8);
+    actor.enqueue_request(admission_payload(fingerprint, tmp.path(), wait_tx));
+    match wait_rx.try_recv().expect("first admission reply") {
+        DaemonMsg::Queued { .. } => {}
+        other => panic!("stale pressure must not grant a lease: {other:?}"),
+    }
+    assert!(actor.status_snapshot(None).pressure_throttled);
+
+    super::dispatch_actor_command(&mut actor, super::ActorCommand::Tick);
+    while let Ok(reply) = wait_rx.try_recv() {
+        assert!(
+            !matches!(reply, DaemonMsg::Granted { .. }),
+            "stale pressure granted a lease on tick: {reply:?}"
+        );
+    }
+
+    super::dispatch_actor_command(
+        &mut actor,
+        super::ActorCommand::PressureSample(roomy_host_pressure()),
+    );
+    match wait_rx.try_recv().expect("grant after fresh sample") {
+        DaemonMsg::Granted { .. } => {}
+        other => panic!("fresh sample must release stale hold: {other:?}"),
+    }
+    assert!(!actor.status_snapshot(None).pressure_throttled);
+}
+
+#[tokio::test]
+async fn consecutive_pressure_probe_failures_enter_and_recover_from_hold() {
+    let backend: Arc<dyn PlatformBackend> = Arc::from(current_backend());
+    let mut actor = super::new_actor(
+        test_config(),
+        backend,
+        roomy_host_pressure(),
+        Vec::new(),
+        HashMap::new(),
+        None,
+        empty_telemetry(),
+    );
+    actor.last_pressure_at = actor.now_monotonic();
+    for _ in 1..super::MAX_CONSECUTIVE_PRESSURE_FAILURES {
+        super::dispatch_actor_command(&mut actor, super::ActorCommand::PressureProbeFailed);
+        assert!(
+            !actor.status_snapshot(None).pressure_throttled,
+            "hold entered before failure threshold"
+        );
+    }
+    super::dispatch_actor_command(&mut actor, super::ActorCommand::PressureProbeFailed);
+    assert!(actor.status_snapshot(None).pressure_throttled);
+
+    super::dispatch_actor_command(
+        &mut actor,
+        super::ActorCommand::PressureSample(roomy_host_pressure()),
+    );
+    assert!(!actor.status_snapshot(None).pressure_throttled);
+    assert_eq!(actor.pressure_probe_failures, 0);
 }

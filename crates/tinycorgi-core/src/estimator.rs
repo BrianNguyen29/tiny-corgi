@@ -32,10 +32,49 @@ pub struct MemoryModel {
 pub const MEMORY_SAFETY_FACTOR: f64 = 1.15;
 const MIN_BASE_MB: f64 = 64.0;
 const MIN_PER_WORKER_MB: f64 = 32.0;
+/// Number of observations required before history is reported as empirical evidence rather
+/// than a sparse, prior-floored bound.
+pub const MIN_CALIBRATED_SAMPLES: usize = 3;
 /// Number of most recent positive-peak observations used to fit and summarize history.
 const MODEL_SAMPLE_WINDOW: usize = 30;
 
+/// Honest provenance of a memory bound. None of these variants imply finite-sample
+/// conformal coverage; `EmpiricalHistory` only means enough observations exist to use
+/// historical p90 floors instead of a sparse prior fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BoundKind {
+    /// No usable empirical history; the runner prior (optionally hint-adjusted) applies.
+    ColdStartPrior,
+    /// Fewer than [`MIN_CALIBRATED_SAMPLES`] observations; prior floors apply and the
+    /// result must not be described as calibrated coverage.
+    SparseHistory,
+    /// Empirical history with at least [`MIN_CALIBRATED_SAMPLES`] observations.
+    EmpiricalHistory,
+}
+
+/// Empirical p90 for one exact worker count, with its honest sample count and bound kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoricalBound {
+    /// Nearest-rank p90 peak memory in megabytes for the exact worker bucket.
+    pub peak_mb: u64,
+    /// Number of positive observations in that exact worker bucket (capped by the window).
+    pub sample_count: u32,
+    /// Whether the bucket is sparse or has enough observations to be empirical evidence.
+    pub kind: BoundKind,
+}
+
 impl MemoryModel {
+    /// Reports whether this model is a cold-start prior, sparse history, or empirical history.
+    #[must_use]
+    pub const fn bound_kind(&self) -> BoundKind {
+        if self.is_cold_start {
+            BoundKind::ColdStartPrior
+        } else if self.sample_count < MIN_CALIBRATED_SAMPLES {
+            BoundKind::SparseHistory
+        } else {
+            BoundKind::EmpiricalHistory
+        }
+    }
     /// Fits a [`MemoryModel`] from historical runs, or falls back to hints / runner priors.
     #[must_use]
     pub fn from_history_or_prior(
@@ -80,6 +119,15 @@ impl MemoryModel {
 /// Computes the nearest-rank 90th percentile of `peak_mb` at `workers` from historical samples.
 #[must_use]
 pub fn historical_p90_at(samples: &[HistoricalRunSample], workers: u32) -> Option<(u64, u32)> {
+    historical_bound_at(samples, workers).map(|bound| (bound.peak_mb, bound.sample_count))
+}
+
+/// Computes the nearest-rank p90 at `workers` together with honest sample-count metadata.
+#[must_use]
+pub fn historical_bound_at(
+    samples: &[HistoricalRunSample],
+    workers: u32,
+) -> Option<HistoricalBound> {
     let mut matching: Vec<u64> = samples
         .iter()
         .rev()
@@ -91,8 +139,17 @@ pub fn historical_p90_at(samples: &[HistoricalRunSample], workers: u32) -> Optio
         return None;
     }
     matching.sort_unstable();
-    let count = matching.len() as u32;
-    Some((nearest_rank_p90(&matching), count))
+    let sample_count = matching.len() as u32;
+    let kind = if (sample_count as usize) < MIN_CALIBRATED_SAMPLES {
+        BoundKind::SparseHistory
+    } else {
+        BoundKind::EmpiricalHistory
+    };
+    Some(HistoricalBound {
+        peak_mb: nearest_rank_p90(&matching),
+        sample_count,
+        kind,
+    })
 }
 
 fn fit_from_samples(
@@ -188,6 +245,28 @@ fn fit_from_samples(
         .fold(MIN_BASE_MB, f64::max);
     model.base_mb = model.base_mb.max(observed_base);
 
+    // Linear extrapolation beyond the observed worker counts must not use a slope flatter
+    // than observed growth. OLS is a weighted average and can understate the steepest
+    // observed increment; a single bucket has no increment, so use its average per-worker
+    // peak as the upper slope bound. Raising only the slope keeps every prior estimate a
+    // lower bound, so previously covered worker counts stay covered.
+    let extrapolation_slope = if points.len() == 1 {
+        let (workers, p90) = points[0];
+        p90 / workers.max(1.0)
+    } else {
+        points
+            .windows(2)
+            .filter_map(|pair| {
+                let delta_workers = pair[1].0 - pair[0].0;
+                (delta_workers > f64::EPSILON).then_some((pair[1].1 - pair[0].1) / delta_workers)
+            })
+            .fold(0.0, f64::max)
+    };
+    model.per_worker_mb = model
+        .per_worker_mb
+        .max(extrapolation_slope)
+        .max(MIN_PER_WORKER_MB);
+
     Some(model)
 }
 
@@ -282,7 +361,9 @@ mod tests {
         let model_single = MemoryModel::from_history_or_prior("pytest", &single_w, None, 8, 2048);
         assert!(!model_single.is_cold_start);
         assert!((model_single.base_mb - 500.0).abs() < 1e-6);
-        assert!((model_single.per_worker_mb - 375.0).abs() < 1e-6);
+        // A single bucket uses its average per-worker peak as the conservative extrapolation
+        // slope instead of the old 75% split.
+        assert!((model_single.per_worker_mb - 500.0).abs() < 1e-6);
 
         // Two worker counts: P(2) = 1200, P(6) = 2800 -> slope = 400, base = 400.
         let multi_w = vec![
@@ -338,7 +419,7 @@ mod tests {
         assert_eq!(historical_p90_at(&samples, 4), Some((4_000, 4)));
         let model = MemoryModel::from_history_or_prior("cargo", &samples, None, 8, 2048);
         assert!(!model.is_cold_start);
-        assert_eq!(model.estimate_mb(4), 4_600);
+        assert_eq!(model.estimate_mb(4), 5_750);
     }
 
     #[test]
@@ -369,8 +450,8 @@ mod tests {
         let model = MemoryModel::from_history_or_prior("cargo", &samples, None, 8, 2048);
         assert_eq!(model.sample_count, 30);
         assert!((model.base_mb - 200.0).abs() < 1e-6);
-        assert!((model.per_worker_mb - 150.0).abs() < 1e-6);
-        assert_eq!(model.estimate_mb(4), 920);
+        assert!((model.per_worker_mb - 200.0).abs() < 1e-6);
+        assert_eq!(model.estimate_mb(4), 1_150);
         assert_eq!(historical_p90_at(&samples, 4), Some((800, 30)));
     }
 
@@ -453,9 +534,11 @@ mod tests {
 
         let model = MemoryModel::from_history_or_prior("pytest", &samples, None, 8, 2048);
         assert_eq!(model.sample_count, 3);
-        assert!((model.per_worker_mb - 1_625.0 / 7.0).abs() < 1e-6);
+        // The steepest observed adjacent increment (W=2 -> 4) is 750 MB/worker, so
+        // extrapolation cannot fall back to the flatter OLS slope of ~232 MB/worker.
+        assert!((model.per_worker_mb - 750.0).abs() < 1e-6);
         assert!((model.base_mb - 11_000.0 / 7.0).abs() < 1e-6);
-        assert_eq!(model.estimate_mb(4), 2_875);
+        assert_eq!(model.estimate_mb(4), 5_257);
         for (workers, p90) in [(2, 1_000), (4, 2_500), (8, 2_600)] {
             assert_eq!(historical_p90_at(&samples, workers), Some((p90, 1)));
             assert!(model.estimate_mb(workers) >= p90 * MEMORY_SAFETY_FACTOR as u64);
@@ -518,7 +601,7 @@ mod tests {
         assert_eq!(one.sample_count, 10);
         assert_eq!(
             [1, 4, 8, 16].map(|workers| one.estimate_mb(workers)),
-            [791, 1_438, 2_300, 4_025]
+            [862, 1_725, 2_875, 5_175]
         );
 
         let many = MemoryModel::from_history_or_prior("pytest", &many_buckets, None, 8, 2048);
@@ -529,5 +612,90 @@ mod tests {
         );
         assert!(many.estimate_mb(16) > many.estimate_mb(8));
         assert!(many.estimate_mb(8) > many.estimate_mb(6));
+    }
+
+    #[test]
+    fn small_samples_report_sparse_bound_kind_and_preserve_count() {
+        let empty = MemoryModel::from_history_or_prior("pytest", &[], None, 8, 2048);
+        assert_eq!(empty.bound_kind(), BoundKind::ColdStartPrior);
+        assert_eq!(empty.sample_count, 0);
+        assert!(historical_bound_at(&[], 4).is_none());
+
+        let prior = MemoryModel::from_history_or_prior("cargo", &[], None, 8, 2048);
+        for count in 1..MIN_CALIBRATED_SAMPLES {
+            let samples = vec![
+                HistoricalRunSample {
+                    allocated_workers: 4,
+                    peak_mb: 800,
+                };
+                count
+            ];
+            let bound = historical_bound_at(&samples, 4).expect("exact worker bucket");
+            assert_eq!(bound.peak_mb, 800);
+            assert_eq!(bound.sample_count, count as u32);
+            assert_eq!(bound.kind, BoundKind::SparseHistory);
+
+            let model = MemoryModel::from_history_or_prior("cargo", &samples, None, 8, 2048);
+            assert!(!model.is_cold_start);
+            assert_eq!(model.sample_count, count);
+            assert_eq!(model.bound_kind(), BoundKind::SparseHistory);
+            for workers in [1, 2, 4, 8, 16] {
+                assert!(
+                    model.estimate_mb(workers) >= prior.estimate_mb(workers),
+                    "sparse history at {workers} workers must stay prior-floored"
+                );
+            }
+        }
+
+        let enough = vec![
+            HistoricalRunSample {
+                allocated_workers: 4,
+                peak_mb: 800,
+            };
+            MIN_CALIBRATED_SAMPLES
+        ];
+        let bound = historical_bound_at(&enough, 4).expect("exact worker bucket");
+        assert_eq!(bound.sample_count, MIN_CALIBRATED_SAMPLES as u32);
+        assert_eq!(bound.kind, BoundKind::EmpiricalHistory);
+        assert!(historical_bound_at(&enough, 2).is_none());
+
+        let model = MemoryModel::from_history_or_prior("cargo", &enough, None, 8, 2048);
+        assert_eq!(model.bound_kind(), BoundKind::EmpiricalHistory);
+        assert!(model.estimate_mb(4) >= 800 * MEMORY_SAFETY_FACTOR as u64);
+    }
+
+    #[test]
+    fn out_of_range_workers_use_conservative_slope_not_flattened_ols() {
+        let samples = [
+            HistoricalRunSample {
+                allocated_workers: 2,
+                peak_mb: 1_000,
+            },
+            HistoricalRunSample {
+                allocated_workers: 4,
+                peak_mb: 2_500,
+            },
+            HistoricalRunSample {
+                allocated_workers: 8,
+                peak_mb: 2_600,
+            },
+        ];
+        let model = MemoryModel::from_history_or_prior("pytest", &samples, None, 8, 2048);
+        let prior = MemoryModel::from_history_or_prior("pytest", &[], None, 8, 2048);
+        assert_eq!(model.sample_count, 3);
+        assert_eq!(model.bound_kind(), BoundKind::EmpiricalHistory);
+
+        for (workers, p90) in [(2, 1_000), (4, 2_500), (8, 2_600)] {
+            let calibrated = (p90 as f64 * MEMORY_SAFETY_FACTOR).round() as u64;
+            assert!(model.estimate_mb(workers) >= calibrated);
+        }
+
+        // OLS slope is ~232 MB/worker and would reserve only ~6.1 GiB at W=16. Extending the
+        // steepest observed segment (W=2 -> 4) requires at least 13_225 MB at W=16.
+        let steepest_extrapolation =
+            ((1_000.0 + 750.0 * 14.0) * MEMORY_SAFETY_FACTOR).round() as u64;
+        assert!(model.estimate_mb(16) >= steepest_extrapolation);
+        assert!(model.estimate_mb(16) >= prior.estimate_mb(16));
+        assert!(model.estimate_mb(1) >= prior.estimate_mb(1));
     }
 }

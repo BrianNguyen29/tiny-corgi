@@ -31,6 +31,8 @@ const CGROUP_POLL_TIMEOUT_MS: i32 = 50;
 const SCOPE_ATTACH_TIMEOUT: Duration = Duration::from_secs(2);
 const CGROUP_EVENTS_BUF_LEN: usize = 4096;
 const CGROUP_SCALAR_BUF_LEN: usize = 64;
+const CGROUP2_MOUNT_ROOT: &str = "/sys/fs/cgroup";
+const BYTES_PER_MB: u64 = 1024 * 1024;
 
 /// Primary Linux backend (`L3Contain` via `systemd --user`, gracefully degrading to `L2Shape`).
 #[derive(Debug, Default)]
@@ -368,7 +370,7 @@ fn probe_static_linux() -> StaticLinuxProbe {
 
 fn read_linux_pressure_sample() -> Result<HostPressureSample, PlatformError> {
     let Ok(meminfo) = fs::read_to_string("/proc/meminfo") else {
-        return sample_sysinfo_pressure();
+        return sample_sysinfo_pressure().map(bound_host_pressure_by_cgroup);
     };
 
     let (mem_total_mb, mem_available_mb) = parse_meminfo_mb(&meminfo).ok_or_else(|| {
@@ -385,7 +387,7 @@ fn read_linux_pressure_sample() -> Result<HostPressureSample, PlatformError> {
             .ok()
             .map_or((None, None), |raw| parse_psi_memory(&raw));
 
-    Ok(HostPressureSample {
+    Ok(bound_host_pressure_by_cgroup(HostPressureSample {
         mem_total_mb,
         mem_available_mb,
         logical_cores,
@@ -393,10 +395,119 @@ fn read_linux_pressure_sample() -> Result<HostPressureSample, PlatformError> {
         psi_memory_full_avg10,
         windows_commit_pct: None,
         mac_pressure_level: None,
-    })
+    }))
 }
 
-pub(crate) fn parse_meminfo_mb(raw: &str) -> Option<(u64, u64)> {
+/// Effective memory capacity imposed by finite `memory.max` limits on ancestor cgroups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct CgroupMemoryCapacity {
+    /// Tightest finite `memory.max` across the ancestor hierarchy, in MiB.
+    max_mb: Option<u64>,
+    /// Smallest remaining allowance below a finite `memory.max`, in MiB.
+    available_mb: Option<u64>,
+}
+
+/// Bounds this process's host pressure sample by its effective cgroup v2 ancestor memory cap.
+fn bound_host_pressure_by_cgroup(sample: HostPressureSample) -> HostPressureSample {
+    let Ok(raw) = fs::read_to_string("/proc/self/cgroup") else {
+        return sample;
+    };
+    let Some(group) = parse_unified_cgroup_path(&raw) else {
+        return sample;
+    };
+    let capacity = effective_cgroup_memory_capacity(Path::new(CGROUP2_MOUNT_ROOT), &group);
+    bound_host_pressure(sample, capacity)
+}
+
+fn bound_host_pressure(
+    sample: HostPressureSample,
+    capacity: CgroupMemoryCapacity,
+) -> HostPressureSample {
+    if capacity.max_mb.is_none() && capacity.available_mb.is_none() {
+        return sample;
+    }
+    let mut bounded = sample;
+    if let Some(max_mb) = capacity.max_mb {
+        bounded.mem_total_mb = bounded.mem_total_mb.min(max_mb);
+        bounded.mem_available_mb = bounded.mem_available_mb.min(max_mb);
+    }
+    if let Some(available_mb) = capacity.available_mb {
+        bounded.mem_available_mb = bounded.mem_available_mb.min(available_mb);
+    }
+    bounded
+}
+
+fn parse_unified_cgroup_path(raw: &str) -> Option<String> {
+    raw.lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .and_then(normalize_cgroup_path)
+}
+
+fn normalize_cgroup_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('/') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in trimmed.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return None,
+            name => parts.push(name),
+        }
+    }
+    Some(format!("/{}", parts.join("/")))
+}
+
+fn cgroup_ancestor_prefixes(group: &str) -> Vec<String> {
+    let mut prefixes = vec![String::new()];
+    let mut accumulated = String::new();
+    for part in group.split('/').filter(|part| !part.is_empty()) {
+        accumulated.push('/');
+        accumulated.push_str(part);
+        prefixes.push(accumulated.clone());
+    }
+    prefixes
+}
+
+fn read_cgroup_u64(path: &Path) -> Option<u64> {
+    fs::read_to_string(path).ok()?.trim().parse::<u64>().ok()
+}
+
+/// Walks the cgroup v2 ancestor chain under `mount_root` and collects the tightest finite limits.
+fn effective_cgroup_memory_capacity(mount_root: &Path, group: &str) -> CgroupMemoryCapacity {
+    let Some(group) = normalize_cgroup_path(group) else {
+        return CgroupMemoryCapacity::default();
+    };
+    let mut capacity = CgroupMemoryCapacity::default();
+    for prefix in cgroup_ancestor_prefixes(&group) {
+        let dir = if prefix.is_empty() {
+            mount_root.to_path_buf()
+        } else {
+            mount_root.join(prefix.trim_start_matches('/'))
+        };
+        let Some(max_bytes) = read_cgroup_u64(&dir.join("memory.max")) else {
+            continue;
+        };
+        let max_mb = max_bytes / BYTES_PER_MB;
+        capacity.max_mb = Some(capacity.max_mb.map_or(max_mb, |old| old.min(max_mb)));
+        if let Some(current_bytes) = read_cgroup_u64(&dir.join("memory.current")) {
+            let available_mb = max_bytes.saturating_sub(current_bytes) / BYTES_PER_MB;
+            capacity.available_mb = Some(
+                capacity
+                    .available_mb
+                    .map_or(available_mb, |old| old.min(available_mb)),
+            );
+        }
+    }
+    capacity
+}
+
+/// Parses `MemTotal` and `MemAvailable` (or `MemFree`) from `/proc/meminfo` into megabytes.
+///
+/// This reports raw host memory and does not apply cgroup ancestor limits.
+#[must_use]
+pub fn parse_meminfo_mb(raw: &str) -> Option<(u64, u64)> {
     let mut mem_total_kb = None;
     let mut mem_available_kb = None;
     let mut mem_free_kb = None;
@@ -1467,10 +1578,13 @@ pub(crate) const fn bytes_to_mb_ceil(bytes: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        StaticLinuxProbe, StaticTier, bytes_to_mb_ceil, capabilities_from_probe,
-        discover_linux_active_scopes, extract_v2_cgroup_relpath, parse_meminfo_mb,
-        parse_memory_events, parse_proc_stat_start_time_str, parse_psi_memory, windows_memory_hold,
+        CgroupMemoryCapacity, StaticLinuxProbe, StaticTier, bound_host_pressure, bytes_to_mb_ceil,
+        capabilities_from_probe, discover_linux_active_scopes, effective_cgroup_memory_capacity,
+        extract_v2_cgroup_relpath, parse_meminfo_mb, parse_memory_events,
+        parse_proc_stat_start_time_str, parse_psi_memory, parse_unified_cgroup_path,
+        windows_memory_hold,
     };
+    use crate::scheduler::HostPressureSample;
     use std::{fs, io};
     use tinycorgi_protocol::{CapabilityLevel, ContainmentHandle};
 
@@ -1617,5 +1731,107 @@ mod tests {
             ),
             Some("/user.slice/user-1000.slice/tinycorgi.slice/tinycorgi-tc_1.scope")
         );
+    }
+
+    #[test]
+    fn parses_only_normalized_unified_cgroup_paths() {
+        assert_eq!(
+            parse_unified_cgroup_path("2:cpu:/legacy\n0::/user.slice/user-1000.slice\n").as_deref(),
+            Some("/user.slice/user-1000.slice")
+        );
+        assert_eq!(parse_unified_cgroup_path("0::/\n").as_deref(), Some("/"));
+        for raw in [
+            "",
+            "2:cpu:/legacy\n",
+            "0::relative/path\n",
+            "0::/../../escape\n",
+            "0::/user/../escape\n",
+        ] {
+            assert!(parse_unified_cgroup_path(raw).is_none(), "accepted {raw:?}");
+        }
+    }
+
+    #[test]
+    fn effective_cgroup_capacity_keeps_tightest_max_and_headroom() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::write(root.join("memory.max"), "max\n")?;
+        let slice = root.join("user.slice");
+        fs::create_dir(&slice)?;
+        fs::write(slice.join("memory.max"), "17179869184\n")?; // 16 GiB
+        fs::write(slice.join("memory.current"), "16642998272\n")?; // 15.5 GiB
+        let leaf = slice.join("session.scope");
+        fs::create_dir(&leaf)?;
+        fs::write(leaf.join("memory.max"), "8589934592\n")?; // 8 GiB
+        fs::write(leaf.join("memory.current"), "1073741824\n")?; // 1 GiB
+
+        let capacity = effective_cgroup_memory_capacity(root, "/user.slice/session.scope");
+        assert_eq!(
+            capacity,
+            CgroupMemoryCapacity {
+                max_mb: Some(8192),
+                available_mb: Some(512),
+            }
+        );
+
+        fs::write(slice.join("memory.current"), "1048576000\n")?; // 1000 MiB
+        let capacity = effective_cgroup_memory_capacity(root, "/user.slice/session.scope");
+        assert_eq!(capacity.available_mb, Some(7168));
+
+        let escaped = effective_cgroup_memory_capacity(root, "/../../etc");
+        assert_eq!(escaped, CgroupMemoryCapacity::default());
+        Ok(())
+    }
+
+    #[test]
+    fn cgroup_capacity_bounds_pressure_but_preserves_other_signals() {
+        let sample = HostPressureSample {
+            mem_total_mb: 16_384,
+            mem_available_mb: 12_000,
+            logical_cores: 8,
+            psi_memory_some_avg10: Some(2.5),
+            psi_memory_full_avg10: Some(0.5),
+            windows_commit_pct: None,
+            mac_pressure_level: None,
+        };
+        let unchanged = bound_host_pressure(sample, CgroupMemoryCapacity::default());
+        assert_eq!(unchanged, sample);
+
+        let bounded = bound_host_pressure(
+            sample,
+            CgroupMemoryCapacity {
+                max_mb: Some(8192),
+                available_mb: Some(2048),
+            },
+        );
+        assert_eq!(bounded.mem_total_mb, 8192);
+        assert_eq!(bounded.mem_available_mb, 2048);
+        assert_eq!(bounded.logical_cores, sample.logical_cores);
+        assert_eq!(bounded.psi_memory_some_avg10, sample.psi_memory_some_avg10);
+        assert_eq!(bounded.psi_memory_full_avg10, sample.psi_memory_full_avg10);
+
+        let max_only = bound_host_pressure(
+            sample,
+            CgroupMemoryCapacity {
+                max_mb: Some(8192),
+                available_mb: None,
+            },
+        );
+        assert_eq!(max_only.mem_total_mb, 8192);
+        assert_eq!(max_only.mem_available_mb, 8192);
+
+        let generous = bound_host_pressure(
+            HostPressureSample {
+                mem_total_mb: 4096,
+                mem_available_mb: 3000,
+                ..sample
+            },
+            CgroupMemoryCapacity {
+                max_mb: Some(8192),
+                available_mb: Some(7000),
+            },
+        );
+        assert_eq!(generous.mem_total_mb, 4096);
+        assert_eq!(generous.mem_available_mb, 3000);
     }
 }

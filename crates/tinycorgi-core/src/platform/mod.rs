@@ -296,6 +296,9 @@ pub trait PlatformBackend: Send + Sync {
     async fn probe_capabilities(&self) -> PlatformCapabilities;
 
     /// Collects a non-blocking snapshot of host memory availability and OS pressure signals.
+    ///
+    /// On Linux the sample is bounded by the tightest applicable ancestor cgroup v2
+    /// `memory.max` and its remaining headroom.
     async fn sample_host_pressure(&self) -> Result<HostPressureSample, PlatformError>;
 
     /// Spawns `cmd` isolated under OS containment limits specified in `spec`.

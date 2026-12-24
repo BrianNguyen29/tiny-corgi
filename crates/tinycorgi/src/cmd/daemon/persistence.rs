@@ -6,7 +6,7 @@ use std::path::Path;
 use tinycorgi_core::estimator::HistoricalRunSample;
 use tinycorgi_core::store::{DEFAULT_MAX_SAMPLES_PER_FINGERPRINT, HistoryStore, RecordedRun};
 use tinycorgi_protocol::{DaemonMsg, DiagnosisPayload, Fingerprint};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use super::unix_timestamp_secs;
 
@@ -32,12 +32,7 @@ pub(super) enum PersistCompletion {
         verified_tree: Option<String>,
         reply: oneshot::Sender<DaemonMsg>,
     },
-    Admission {
-        budget: Option<tinycorgi_protocol::AdmissionBudget>,
-        reply: mpsc::Sender<DaemonMsg>,
-        reason: String,
-        agent_hint: String,
-    },
+    Admission,
 }
 
 impl PersistTask {
@@ -53,20 +48,7 @@ impl PersistTask {
                     retry_allowed: retry_candidate && persisted,
                 });
             }
-            PersistCompletion::Admission {
-                budget,
-                reply,
-                reason,
-                agent_hint,
-            } => {
-                let _ = reply.try_send(DaemonMsg::Rejected {
-                    reason,
-                    budget,
-                    exit_code_suggestion: if budget.is_some() { 78 } else { 75 },
-                    agent_hint,
-                    diagnosis_id: persisted.then_some(self.diagnosis.job_id),
-                });
-            }
+            PersistCompletion::Admission => {}
         }
     }
 }
@@ -157,7 +139,7 @@ fn run_store_worker(
                 },
                 verified_tree.as_deref(),
             ),
-            PersistCompletion::Admission { .. } => store
+            PersistCompletion::Admission => store
                 .record_admission_diagnosis(diagnosis, task.recorded_at_unix_s)
                 .map(|()| false),
         };
