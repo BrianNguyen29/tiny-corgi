@@ -529,7 +529,7 @@ def _telemetry(report, history, reasons, missing):
                 left = _job_value(managed, index, "duration_ms") if managed else None
                 right = _job_value(competitor, index, "duration_ms") if competitor else None
                 if left is not None and right is not None:
-                    differences.append(left - right)
+                    differences.append(abs(left - right))
                 else:
                     differences.append(None)
             summary = _summary(
