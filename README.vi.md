@@ -1,13 +1,30 @@
 <p align="center"><img src="assets/corgi.svg" width="108" alt="TinyCorgi"></p>
 <h1 align="center">TinyCorgi</h1>
-<p align="center"><strong>Điều phối build và test giữa các terminal và trợ lý lập trình trên cùng một máy.</strong></p>
-<p align="center"><a href="README.md">English</a> · <b>Tiếng Việt</b> &nbsp; · &nbsp; <a href="#benchmark">Benchmark</a> &nbsp; · &nbsp; <a href="CHANGELOG.md">Changelog</a> &nbsp; · &nbsp; <a href="SECURITY.md">Security</a></p>
+<p align="center"><strong>Chạy nhiều AI agent trên cùng một máy mà không phải canh từng lượt build.</strong></p>
+<p align="center"><a href="README.md">English</a> · <b>Tiếng Việt</b> &nbsp; · &nbsp; <a href="#chạy-thử">Chạy thử</a> &nbsp; · &nbsp; <a href="#benchmark">Benchmark</a> &nbsp; · &nbsp; <a href="#kết-nối-trợ-lý-lập-trình">Kết nối agent</a></p>
 
-Hai trợ lý lập trình đang build và chạy test. Bạn mở thêm một terminal để kiểm tra phần vừa sửa. Từng lệnh chạy riêng đều đủ RAM, nhưng khi chạy cùng lúc, máy có thể phải dùng swap. TinyCorgi kiểm tra RAM còn trống và phần bộ nhớ đã dành cho các lệnh khác trước khi cho phép chạy thêm. Bạn có thể xem lệnh nào đang chờ và vì sao.
+Bạn đặt `-j 2` để vẫn có thể làm việc trong lúc máy đang build. Rồi ba agent cùng chạy lệnh đó ở ba worktree khác nhau. **Mỗi lệnh giới hạn hai worker, nhưng cả máy có thể phải chạy tới sáu worker cùng lúc.** Khi RAM cạn và máy bắt đầu dùng swap, ngay cả việc gõ code cũng có thể bị giật.
 
-![Giao diện terminal của TinyCorgi với các phiên và tác vụ mô phỏng](assets/tinycorgi-top.gif)
+**TinyCorgi điều phối các lệnh build và test ngay trên máy của bạn.** Các terminal và agent dùng chung một ngân sách RAM. Khi đủ chỗ, nhiều tác vụ chạy song song. Khi thiếu tài nguyên, TinyCorgi đưa tác vụ vào hàng đợi và cho bạn biết nó đang chờ điều gì.
 
-Bốn tác vụ đang chạy. Tác vụ thứ năm, `opencode/ui`, phải chờ khóa `cargo:ui` dù máy vẫn còn RAM. [Xem ảnh tĩnh](assets/tinycorgi-top.png) hoặc dùng `tinycorgi top --demo` để thử với dữ liệu mẫu mà không cần khởi động daemon.
+![TinyCorgi hiển thị bốn tác vụ đang chạy và một tác vụ đang chờ khóa](assets/tinycorgi-top.gif)
+
+*Vì sao `opencode/ui` vẫn chờ dù còn RAM?* Mở **Locks**, bạn sẽ thấy `codex/ui` đang giữ khóa `cargo:ui`. Các tác vụ khác vẫn chạy. [Xem ảnh tĩnh](assets/tinycorgi-top.png) hoặc thử `tinycorgi top --demo`.
+
+## Khi nào bạn cần TinyCorgi?
+
+| Vấn đề bạn gặp | TinyCorgi giúp gì? |
+| --- | --- |
+| Máy bắt đầu dùng swap mỗi khi nhiều lượt build chạy trùng nhau. | Ngoài RAM còn trống, TinyCorgi tính cả phần bộ nhớ mà tác vụ đang chạy đã đặt trước nhưng chưa dùng. Nhờ vậy, máy còn dư địa cho những bước ngốn RAM về cuối như liên kết mã. |
+| Bạn cần test nhanh một thay đổi trong khi agent đang chờ build bản release. | Đặt `interactive` cho lệnh test và `background` cho lệnh build. Khi cả hai cùng chờ, lệnh test được ưu tiên xét chạy. |
+| Hai bộ test ghi đè dữ liệu mẫu của nhau. | Thêm `--lock repo:fixtures` vào cả hai lệnh trong cùng repo. Hai bộ test sẽ lần lượt dùng tài nguyên chung, còn việc khác vẫn có thể chạy song song. |
+| Agent báo lệnh thất bại, bạn chưa rõ có phải do thiếu RAM. | `tinycorgi explain JOB_ID` hiển thị dữ liệu đã ghi nhận. Khi nghi ngờ thiếu RAM, bạn có thể đối chiếu mức sử dụng cao nhất với các lần chạy trước và tình trạng bộ nhớ của máy. |
+
+### Vì sao cần điều phối chung?
+
+Giới hạn worker chỉ có hiệu lực với từng lệnh. Nếu buộc mọi lệnh chạy lần lượt, ngay cả những tác vụ nhỏ cũng phải chờ nhau. TinyCorgi có thể cho nhiều tác vụ chạy cùng lúc và đề xuất số worker cho các công cụ được hỗ trợ. TinyCorgi giữ nguyên cờ bạn đặt như `-j 2`. Công cụ con kế thừa quyền chạy (lease) hợp lệ sẽ dùng chung lease với lệnh cha.
+
+Daemon quyết định **khi nào** tác vụ có thể bắt đầu. CLI khởi chạy lệnh ngay trong thư mục làm việc hiện tại, giữ nguyên terminal, cách dùng Ctrl+C và mã thoát. TinyCorgi chỉ điều phối những lệnh được đưa qua nó.
 
 ## Chạy thử
 
@@ -20,37 +37,46 @@ cargo install --path crates/tinycorgi --locked
 tinycorgi top --demo
 ```
 
-Nhấn `q` để thoát. Trong một dự án Rust, kiểm tra tài nguyên của máy rồi chạy test.
+Bản demo dùng dữ liệu mẫu và không cần khởi động daemon. Nhấn `q` để thoát.
+
+**Thử ngay trên dự án của bạn.** Trong một dự án Rust, thêm `tinycorgi run --` trước lệnh bạn vẫn dùng.
 
 ```sh
-tinycorgi doctor --readiness
-tinycorgi preset --mode safe
 tinycorgi run -- cargo test -j 2
 ```
 
-`preset` chỉ in cấu hình gợi ý. Khi test đang chạy, mở `tinycorgi top` ở terminal thứ hai. Nhấn `Tab` để chuyển màn hình, `/` để tìm kiếm, `Enter` để xem chi tiết và `?` để mở trợ giúp. Mặc định bạn chỉ có thể xem. Dùng `top --control` nếu muốn hủy tác vụ thuộc phiên của mình sau khi xác nhận.
+Mở `tinycorgi top` trong terminal thứ hai. Nhấn `Tab` để chuyển màn hình, `/` để tìm kiếm, `Enter` để xem chi tiết và `?` để mở trợ giúp. Mặc định bạn chỉ có thể xem. Dùng `tinycorgi top --control` để hủy tác vụ thuộc phiên của mình sau khi xác nhận.
 
-## Khi nhiều lệnh chạy cùng lúc
+<details>
+<summary>Ưu tiên lệnh test của bạn khi agent chờ build</summary>
 
-| Tình huống | TinyCorgi xử lý thế nào? |
-| --- | --- |
-| Ba terminal đều chạy lệnh với `-j 2` | Giữ nguyên số worker bạn chỉ định cho từng lệnh và kiểm tra ngân sách RAM chung trước khi cho chạy. |
-| Hai lệnh cần dùng riêng cùng một tài nguyên | Truyền `--lock repo:fixtures` cho cả hai trong cùng repo. Lệnh sau sẽ chờ lệnh trước nhả khóa. |
-| Một trợ lý gọi thêm công cụ qua shim | Nếu lệnh con kế thừa quyền chạy (lease) hợp lệ, nó chạy ngay mà không phải xếp hàng lần nữa. |
-| Bạn muốn dừng lệnh đang chạy ở terminal | CLI khởi chạy lệnh ngay tại máy, giữ thư mục làm việc, terminal, tín hiệu và mã thoát. Daemon quyết định khi nào lệnh được chạy. |
-
-Nếu cần kiểm tra nhanh trong khi một lượt build dài đang chờ, bạn có thể đặt mức ưu tiên cho từng lệnh ở hai terminal riêng.
+Chạy hai lệnh ở hai terminal riêng. Mức ưu tiên chỉ ảnh hưởng đến hàng đợi. Lượt build đã bắt đầu sẽ tiếp tục chạy.
 
 ```sh
 tinycorgi run --priority background -- cargo build --release
 tinycorgi run --priority interactive -- cargo test --lib
 ```
 
-Mức ưu tiên chỉ ảnh hưởng đến hàng đợi. Lượt build đã chạy sẽ tiếp tục. Khi thiếu RAM, thử `tinycorgi run --max-workers 1 -- cargo test`. Cờ số worker do bạn truyền trực tiếp cho công cụ luôn được ưu tiên. Nếu không kết nối được với daemon, mặc định CLI cảnh báo rồi chạy lệnh ngoài sự quản lý của TinyCorgi. Để bắt buộc có lease, đặt `on_daemon_unavailable = "fail"` trong mục `[policy]` của cấu hình máy.
+</details>
+
+<details>
+<summary>Chạy trên máy ít RAM hoặc yêu cầu mọi lệnh phải có lease</summary>
+
+```sh
+tinycorgi doctor --readiness
+tinycorgi preset --mode safe
+tinycorgi run --max-workers 1 -- cargo test
+```
+
+`preset` chỉ in cấu hình gợi ý. Cờ số worker bạn truyền trực tiếp cho công cụ được ưu tiên hơn `--max-workers`.
+
+Nếu không kết nối được với daemon, mặc định CLI cảnh báo rồi chạy lệnh ngoài sự quản lý của TinyCorgi. Để bắt buộc có lease, đặt `on_daemon_unavailable = "fail"` trong mục `[policy]` của cấu hình máy.
+
+</details>
 
 ## Benchmark
 
-**Mở bảng theo dõi có làm chậm tác vụ không?** Trong [lần đo bản release Linux x86-64 tại `418ea8c`](https://github.com/BrianNguyen29/tiny-corgi/actions/runs/51522932323), độ trễ p95 của tác vụ khi mở `top` thấp hơn 1 ms ở lượt đo đầu có bật TUI và cao hơn 3 ms khi đảo thứ tự. Lượt đối chứng tắt TUI ở cả hai nhóm.
+**TinyCorgi mất bao lâu để quyết định cho một lệnh chạy?** Trong sáu nhóm tác vụ ngắn, thời gian ra quyết định ở phân vị 95 (p95) dao động từ **184 đến 190 µs**. [Lần đo bản release Linux x86-64 tại `418ea8c`](https://github.com/BrianNguyen29/tiny-corgi/actions/runs/51522932323) cũng so sánh độ trễ khi bật và tắt TUI, có đảo thứ tự và có lượt đối chứng.
 
 | Thứ tự mở TUI | p95 tác vụ, nhóm đầu | p95 tác vụ, nhóm sau | p95 xét cấp quyền chạy, đầu → sau |
 | --- | ---: | ---: | ---: |

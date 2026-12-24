@@ -1,17 +1,34 @@
 <p align="center"><img src="assets/corgi.svg" width="108" alt="TinyCorgi"></p>
 <h1 align="center">TinyCorgi</h1>
-<p align="center"><strong>Schedule builds and tests across terminals and coding agents on one machine.</strong></p>
-<p align="center"><b>English</b> · <a href="README.vi.md">Tiếng Việt</a> &nbsp; · &nbsp; <a href="#benchmark">Benchmark</a> &nbsp; · &nbsp; <a href="CHANGELOG.md">Changelog</a> &nbsp; · &nbsp; <a href="SECURITY.md">Security</a></p>
+<p align="center"><strong>Run multiple coding agents without babysitting their builds.</strong></p>
+<p align="center"><b>English</b> · <a href="README.vi.md">Tiếng Việt</a> &nbsp; · &nbsp; <a href="#quickstart">Quickstart</a> &nbsp; · &nbsp; <a href="#benchmark">Benchmark</a> &nbsp; · &nbsp; <a href="#connect-a-coding-agent">Agent setup</a></p>
 
-Two agents start a build and a test suite while you run a quick check. Each command can fit in memory on its own. Together, they can push the machine into swap. TinyCorgi checks available memory and reservations across managed commands before starting another job. You can see what is waiting and why.
+You set `-j 2` to keep a build from taking over your laptop. Then three agents each start a build in a separate worktree. **That two-worker limit just became six potential build workers.** When memory runs low, even your editor can slow to a crawl.
 
-![TinyCorgi terminal dashboard with simulated sessions and jobs](assets/tinycorgi-top.gif)
+**TinyCorgi is a local scheduler for builds and tests.** It gives commands from different terminals and agents a shared memory budget. Jobs can run side by side when they fit. When they don’t, TinyCorgi queues work and shows you what needs to change before it can start.
 
-Four jobs are running. A fifth, `opencode/ui`, is waiting for the `cargo:ui` lock even though memory is available. [View the still image](assets/tinycorgi-top.png) or explore the sample data with `tinycorgi top --demo` without starting a daemon.
+![TinyCorgi showing four running jobs and a fifth waiting for a lock](assets/tinycorgi-top.gif)
 
-## First run
+*Why is `opencode/ui` waiting with RAM to spare?* Open **Locks** and you’ll see `codex/ui` holds `cargo:ui`. The other jobs keep running. [View the screenshot](assets/tinycorgi-top.png) or try `tinycorgi top --demo`.
 
-Install from source with Rust 1.95 or newer. Make sure Cargo’s binary directory is on your `PATH`.
+## When to use TinyCorgi
+
+| What gets in your way | How TinyCorgi helps |
+| --- | --- |
+| Your machine starts swapping when builds overlap. | The scheduler checks available RAM and accounts for memory that running jobs have reserved but haven’t used yet. This leaves room for late peaks such as linking. |
+| A quick test competes with a full release build. | Mark the test `interactive` and the build `background` to favor the test when both are queued. Running builds keep their place. |
+| Two test suites overwrite the same fixtures. | Give both commands `--lock repo:fixtures` in the same repository. They take turns while unrelated work can continue. |
+| An agent says a command failed, but you can’t tell whether it ran out of memory. | `tinycorgi explain JOB_ID` shows recorded evidence from the run. For suspected memory failures, compare peak usage with previous runs and host pressure before changing code. |
+
+### Why a shared scheduler?
+
+A flag like `-j 2` limits one command. Running everything one at a time makes even small jobs wait for one another. TinyCorgi can start several jobs at once and suggest worker counts for supported tools. It respects explicit flags and lets nested tools reuse a valid lease from their parent.
+
+The daemon decides **when** work can start. The CLI starts it in your working directory, so the terminal, Ctrl+C and exit status stay with your shell. Only commands routed through TinyCorgi participate in scheduling.
+
+## Quickstart
+
+Install from source with Rust 1.95 or newer. Make sure Cargo’s binary directory is on `PATH`.
 
 ```sh
 git clone https://github.com/BrianNguyen29/tiny-corgi.git
@@ -20,37 +37,46 @@ cargo install --path crates/tinycorgi --locked
 tinycorgi top --demo
 ```
 
-Press `q` to exit. In a Rust project, check the host and run your tests.
+The demo uses sample data and runs without a daemon. Press `q` to exit.
+
+**Try it on your own project.** In a Rust workspace, prefix a command you already use with `tinycorgi run --`.
 
 ```sh
-tinycorgi doctor --readiness
-tinycorgi preset --mode safe
 tinycorgi run -- cargo test -j 2
 ```
 
-`preset` prints suggestions without changing your settings. Open `tinycorgi top` in a second terminal while the tests run. Use `Tab` to switch views, `/` to search, `Enter` for details and `?` for help. The dashboard is read-only by default. `top --control` lets you confirm cancellation of jobs in your session.
+Open `tinycorgi top` in a second terminal. Press `Tab` to switch views, `/` to search, `Enter` for details and `?` for help. The dashboard is read-only by default. `tinycorgi top --control` lets you confirm cancellation of jobs in your session.
 
-## What changes when several commands run together?
+<details>
+<summary>Give your own tests priority over background builds</summary>
 
-| Situation | What TinyCorgi does |
-| --- | --- |
-| Three terminals each request `-j 2` | Keeps the explicit worker count on each command and checks the shared memory budget before granting a start. |
-| A test and a build both need an exclusive resource | Give both commands the same `--lock repo:fixtures` key. One waits until the other releases it. |
-| An agent launches a second tool through a shim | A valid inherited lease lets the nested command run without queuing twice. |
-| You need to stop a foreground job | The CLI launches it locally, preserving the working directory, terminal, signals and exit status. The daemon makes scheduling decisions. |
-
-For a quick test while a longer build is waiting, set a priority on each command in separate terminals.
+Run these in separate terminals. Priority affects queued work and does not interrupt a running build.
 
 ```sh
 tinycorgi run --priority background -- cargo build --release
 tinycorgi run --priority interactive -- cargo test --lib
 ```
 
-Priority affects queued work. It does not interrupt a running build. With limited memory, try `tinycorgi run --max-workers 1 -- cargo test`. An explicit runner flag takes precedence. If the daemon remains unreachable, the CLI warns and runs unmanaged by default. To require a lease, set `on_daemon_unavailable = "fail"` in the host configuration’s `[policy]` section.
+</details>
+
+<details>
+<summary>Work on a low-memory machine or require a lease</summary>
+
+```sh
+tinycorgi doctor --readiness
+tinycorgi preset --mode safe
+tinycorgi run --max-workers 1 -- cargo test
+```
+
+`preset` prints suggestions without changing your settings. An explicit runner flag takes precedence over `--max-workers`.
+
+If the daemon remains unreachable, the CLI warns and runs unmanaged by default. To require a lease, set `on_daemon_unavailable = "fail"` in the host configuration’s `[policy]` section.
+
+</details>
 
 ## Benchmark
 
-**How much latency does the live dashboard add?** In a [Linux x86-64 release run at `418ea8c`](https://github.com/BrianNguyen29/tiny-corgi/actions/runs/51522932323), the job p95 with `top` open was 1 ms lower in one order and 3 ms higher in the reverse order. The control kept the dashboard closed twice.
+**How much time does scheduling take?** Across six blocks of short jobs, the scheduler’s p95 decision time ranged from **184 to 190 µs**. The [Linux x86-64 release run at `418ea8c`](https://github.com/BrianNguyen29/tiny-corgi/actions/runs/51522932323) also measured job latency with the dashboard open and closed, reversing the order and including a control run.
 
 | Dashboard order | Job p95, first block | Job p95, second block | Admission p95, first → second |
 | --- | ---: | ---: | ---: |
