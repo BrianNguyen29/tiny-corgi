@@ -121,7 +121,7 @@ fn shadow_scenario() -> Vec<ShadowTraceStep> {
     state.enqueue(request(1, "s-lock", &["repo:build"], None, 500.0));
     state.enqueue(request(2, "s-lock", &[], Some(2), 500.0));
     state.enqueue(request(3, "s-ram", &[], None, 500.0));
-    state.enqueue(request(4, "s-ram", &[], None, 50_000.0));
+    state.enqueue(request(4, "s-ram", &[], None, 9_500.0));
     let (step0, post0) = make_step(0, Duration::ZERO, &state, &cfg, Vec::new());
     let (step1, _) = make_step(1, Duration::from_secs(1), &post0, &cfg, Vec::new());
     vec![step0, step1]

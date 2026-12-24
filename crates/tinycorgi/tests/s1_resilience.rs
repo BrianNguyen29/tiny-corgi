@@ -904,6 +904,8 @@ fn fixture_report(lease_id: LeaseId, peak_mb: Option<u64>) -> ClientMsg {
         signal: None,
         peak_mb,
         cgroup_peak_mb: None,
+        cpu_usage_usec: None,
+        reclaim_confirmed: None,
         launch_failed: false,
         client_cancelled: false,
         deadline_cpu: None,
@@ -1377,6 +1379,56 @@ fn assert_jobs_still_running(jobs: &mut [(Child, PathBuf)], context: &str) {
             idx + 1
         );
     }
+}
+
+#[tokio::test]
+async fn impossible_cli_request_reports_the_budget_without_launching() {
+    let tmp = TempDir::new().expect("tempdir");
+    let sock = tmp.path().join("budget.sock");
+    let slice = format!("tinycorgi_budget_{}", std::process::id());
+    let daemon = start_daemon_with_env(&sock, &slice, &[]).await;
+    let output = tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new(tinycorgi_bin())
+            .args(["run", "--no-autostart", "--socket"])
+            .arg(&sock)
+            .args(["--", "cargo", "build", "-j", "1000000"])
+            .env_remove("TINYCORGI_LEASE")
+            .current_dir(tmp.path())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("request must not wait for drain")
+    .expect("CLI");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(78), "{stderr}");
+    let id = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("[tinycorgi] diagnosis job="))
+        .expect("rejection prints diagnostic ID");
+    let result = Command::new(tinycorgi_bin())
+        .args(["explain", id, "--json", "--db"])
+        .arg(sock.with_extension("db"))
+        .output()
+        .await
+        .expect("explain budget");
+    let json: serde_json::Value = serde_json::from_slice(&result.stdout).expect("budget diagnosis");
+    assert_eq!(json["classification"], "InfraError");
+    let evidence = &json["evidence"][0];
+    assert_eq!(evidence["kind"], "InfeasibleMemory");
+    let budget = &evidence["budget"];
+    assert!(
+        budget["needed_mb"].as_u64().expect("need")
+            > budget["ceiling_mb"].as_u64().expect("ceiling")
+    );
+    assert_eq!(json["execution"]["allocated_workers"], 0);
+    assert_eq!(json["execution"]["explicit_workers"], 1_000_000);
+    assert_eq!(
+        json["recommended_action"]["suggested_workers"],
+        budget["suggested_workers"]
+    );
+    shutdown_daemon(daemon).await;
 }
 
 #[tokio::test]

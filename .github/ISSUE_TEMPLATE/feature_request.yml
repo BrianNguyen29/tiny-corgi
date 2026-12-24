@@ -1,0 +1,25 @@
+name: Feature request
+description: Describe a workflow that TinyCorgi could support better.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report is public. Remove secrets, private paths, hostnames, repository names and session identifiers. Never attach raw logs or history databases. Follow the [security policy](https://github.com/BrianNguyen29/tiny-corgi/security/policy) for vulnerabilities.
+  - type: textarea
+    attributes:
+      label: Problem
+      description: What blocks your current workflow?
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Current workaround
+      description: How do you manage this today?
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Desired outcome
+      description: Describe a measurable improvement and relevant constraints.
+    validations:
+      required: true

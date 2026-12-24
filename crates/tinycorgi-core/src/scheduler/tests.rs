@@ -1124,16 +1124,38 @@ mod shadow_backfill {
             }
         );
 
-        // Default admission is untouched: blocked heads still hold their followers in place.
+        // Default admission does not backfill behind a blocked head, but it does eliminate the
+        // impossible head so that session's feasible follower can progress as the new head.
         let mut admission = state.clone();
         let decisions = decide(&mut admission, &cfg, now);
         assert!(
+            decisions.iter().all(|decision| !matches!(
+                decision,
+                ScheduleDecision::Grant {
+                    request_id: 10 | 11,
+                    ..
+                }
+            )),
+            "decide() must not backfill behind the locked head: {decisions:?}"
+        );
+        assert!(
+            decisions.iter().any(|decision| matches!(
+                decision,
+                ScheduleDecision::Reject {
+                    request_id: 20,
+                    budget: Some(_),
+                    ..
+                }
+            )),
+            "impossible head must be rejected with a budget: {decisions:?}"
+        );
+        assert!(
             decisions
                 .iter()
-                .all(|decision| !matches!(decision, ScheduleDecision::Grant { .. })),
-            "decide() must not backfill behind a blocked head: {decisions:?}"
+                .any(|decision| matches!(decision, ScheduleDecision::Grant { request_id: 21, .. })),
+            "feasible follower must become head and progress: {decisions:?}"
         );
-        assert_eq!(admission.queued_len(), 4);
+        assert_eq!(admission.queued_len(), 2);
     }
 
     #[test]
@@ -1252,5 +1274,524 @@ mod shadow_backfill {
 
         let empty = SchedulerState::new(base_pressure(14_000));
         assert_eq!(shadow_backfill_candidates(&empty, &cfg, Duration::ZERO), []);
+    }
+}
+
+mod infeasible_admission {
+    use super::*;
+    use tinycorgi_protocol::AdmissionBudget;
+
+    fn pressure(total_mb: u64, avail_mb: u64) -> HostPressureSample {
+        HostPressureSample {
+            mem_total_mb: total_mb,
+            mem_available_mb: avail_mb,
+            logical_cores: 8,
+            psi_memory_some_avg10: Some(0.5),
+            psi_memory_full_avg10: Some(0.0),
+            windows_commit_pct: None,
+            mac_pressure_level: None,
+        }
+    }
+
+    fn model(base_mb: f64, per_worker_mb: f64) -> MemoryModel {
+        MemoryModel {
+            base_mb,
+            per_worker_mb,
+            is_cold_start: false,
+            is_generic_cold_start: false,
+            sample_count: 5,
+        }
+    }
+
+    fn exact_model(target_mb: u64) -> MemoryModel {
+        let safety = crate::estimator::MEMORY_SAFETY_FACTOR;
+        let mut base_mb = target_mb as f64 / safety;
+        for _ in 0..8 {
+            let candidate = model(base_mb, 0.0);
+            let estimate = candidate.estimate_mb(1);
+            if estimate == target_mb {
+                return candidate;
+            }
+            base_mb += (target_mb as f64 - estimate as f64) / safety;
+        }
+        panic!("could not construct a memory model estimating exactly {target_mb} MB");
+    }
+
+    fn reject_for(
+        decisions: &[ScheduleDecision],
+        request_id: u64,
+    ) -> (&str, &str, Option<AdmissionBudget>) {
+        decisions
+            .iter()
+            .find_map(|decision| match decision {
+                ScheduleDecision::Reject {
+                    request_id: id,
+                    reason,
+                    agent_hint,
+                    budget,
+                    ..
+                } if *id == request_id => Some((reason.as_str(), agent_hint.as_str(), *budget)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("request {request_id} must be rejected: {decisions:?}"))
+    }
+
+    #[test]
+    fn maximum_explicit_workers_and_legacy_rejection_are_bounded() {
+        let prior = MemoryModel::from_history_or_prior("cargo", &[], None, 8, 2048);
+        assert_eq!(lower_worker_limit(prior, u32::MAX, 5120), Some(7));
+        let old = serde_json::json!({"Reject":{"request_id":4,"session_id":"legacy","reason":"busy","agent_hint":"retry"}});
+        let decoded: ScheduleDecision =
+            serde_json::from_value(old.clone()).expect("legacy rejection");
+        assert_eq!(serde_json::to_value(decoded).expect("encode"), old);
+    }
+
+    #[test]
+    fn impossible_requests_are_rejected_before_drain_and_unblock_queues() {
+        let cfg = HostConfig::default();
+        let mut state = SchedulerState::new(pressure(16_384, 14_000));
+
+        let mut impossible = make_req(1, "blocked", "cargo", Priority::Normal, 0);
+        impossible.origin = IngressOrigin::DirectShim;
+        impossible.explicit_workers = Some(1);
+        impossible.memory_model = model(13_000.0, 0.0);
+        let mut follower = make_req(2, "blocked", "pytest", Priority::Normal, 0);
+        follower.origin = IngressOrigin::CliRun;
+        follower.explicit_workers = Some(1);
+        follower.memory_model = model(400.0, 0.0);
+        let mut other = make_req(3, "other", "pytest", Priority::Normal, 0);
+        other.origin = IngressOrigin::CliRun;
+        other.explicit_workers = Some(1);
+        other.memory_model = model(300.0, 0.0);
+
+        state.enqueue(impossible);
+        state.enqueue(follower);
+        state.enqueue(other);
+
+        let decisions = decide(&mut state, &cfg, Duration::ZERO);
+        let (reason, hint, budget) = reject_for(&decisions, 1);
+        assert!(reason.starts_with("code=infeasible_memory;"), "{reason}");
+        assert!(reason.contains("needed_mb=14950;"), "{reason}");
+        assert!(reason.contains("ceiling_mb=12288;"), "{reason}");
+        assert!(!hint.contains("Do NOT modify code"), "{hint}");
+        assert_eq!(
+            budget,
+            Some(AdmissionBudget {
+                needed_mb: 14_950,
+                ceiling_mb: 12_288,
+                suggested_workers: None,
+            })
+        );
+
+        let grants: Vec<(u64, u64)> = decisions
+            .iter()
+            .filter_map(|decision| match decision {
+                ScheduleDecision::Grant {
+                    request_id,
+                    reservation_mb,
+                    ..
+                } => Some((*request_id, *reservation_mb)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(grants, vec![(2, 460), (3, 345)]);
+        assert_eq!(state.queued_len(), 0);
+        assert_eq!(state.drain_target, None);
+    }
+
+    #[test]
+    fn feasible_heavy_is_preserved_and_drain_starts_at_the_clock_boundary() {
+        let mut cfg = HostConfig::default();
+        cfg.policy.max_wait_heavy_sec = 5;
+        let mut state = SchedulerState::new(pressure(16_384, 12_000));
+
+        let mut blocker = make_req(100, "blocker", "cargo", Priority::Normal, 0);
+        blocker.origin = IngressOrigin::CliRun;
+        blocker.explicit_workers = Some(1);
+        blocker.memory_model = model(3000.0, 0.0);
+        state.enqueue(blocker);
+        assert!(matches!(
+            decide(&mut state, &cfg, Duration::ZERO).as_slice(),
+            [ScheduleDecision::Grant {
+                request_id: 100,
+                ..
+            }]
+        ));
+
+        let mut heavy = make_req(1, "heavy", "cargo", Priority::Background, 10);
+        heavy.origin = IngressOrigin::CliRun;
+        heavy.explicit_workers = Some(2);
+        heavy.memory_model = model(4000.0, 500.0);
+        state.enqueue(heavy);
+
+        let before_boundary = decide(&mut state, &cfg, Duration::from_millis(14_999));
+        assert!(matches!(
+            before_boundary.as_slice(),
+            [ScheduleDecision::UpdateWait { request_id: 1, .. }]
+        ));
+        assert_eq!(state.drain_target, None);
+
+        let at_boundary = decide(&mut state, &cfg, Duration::from_secs(15));
+        assert!(matches!(
+            at_boundary.as_slice(),
+            [ScheduleDecision::UpdateWait { request_id: 1, .. }]
+        ));
+        assert_eq!(state.drain_target, Some(1));
+        assert_eq!(state.queued_len(), 1);
+
+        let running_ids: Vec<_> = state.running.keys().cloned().collect();
+        for lease_id in running_ids {
+            state.release_lease(&lease_id);
+        }
+        let granted = decide(&mut state, &cfg, Duration::from_secs(16));
+        assert!(matches!(
+            granted.as_slice(),
+            [ScheduleDecision::Grant {
+                request_id: 1,
+                workers: 2,
+                reservation_mb: 5750,
+                degraded_mode: false,
+                ..
+            }]
+        ));
+        assert_eq!(state.drain_target, None);
+    }
+
+    #[test]
+    fn explicit_worker_flags_are_preserved_and_impossible_explicit_gets_advice() {
+        let cfg = HostConfig::default();
+        let mut state = SchedulerState::new(pressure(16_384, 14_000));
+
+        let mut impossible = make_req(1, "explicit-wide", "cargo", Priority::Normal, 0);
+        impossible.origin = IngressOrigin::CliRun;
+        impossible.explicit_workers = Some(4);
+        impossible.memory_model = model(1000.0, 4000.0);
+        let mut feasible = make_req(2, "explicit-ok", "pytest", Priority::Normal, 0);
+        feasible.origin = IngressOrigin::CliRun;
+        feasible.explicit_workers = Some(4);
+        feasible.memory_model = model(500.0, 500.0);
+
+        state.enqueue(impossible);
+        state.enqueue(feasible);
+        let decisions = decide(&mut state, &cfg, Duration::ZERO);
+        let (reason, hint, budget) = reject_for(&decisions, 1);
+        assert!(reason.starts_with("code=infeasible_memory;"), "{reason}");
+        assert!(reason.contains("suggested_workers=2;"), "{reason}");
+        assert!(hint.contains("2 workers or fewer"), "{hint}");
+        assert!(!hint.contains("Do NOT modify code"), "{hint}");
+        assert_eq!(
+            budget,
+            Some(AdmissionBudget {
+                needed_mb: 19_550,
+                ceiling_mb: 12_288,
+                suggested_workers: Some(2),
+            })
+        );
+        assert!(matches!(
+            decisions
+                .iter()
+                .find(|d| matches!(d, ScheduleDecision::Grant { request_id: 2, .. })),
+            Some(ScheduleDecision::Grant {
+                workers: 4,
+                reservation_mb: 2875,
+                degraded_mode: false,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn unknown_host_and_temporarily_low_ram_never_false_reject() {
+        let cfg = HostConfig::default();
+
+        let mut low = SchedulerState::new(pressure(16_384, 256));
+        let mut waiting = make_req(1, "low-ram", "cargo", Priority::Normal, 0);
+        waiting.origin = IngressOrigin::DirectShim;
+        waiting.explicit_workers = Some(1);
+        waiting.memory_model = model(4000.0, 0.0);
+        low.enqueue(waiting);
+        let decisions = decide(&mut low, &cfg, Duration::ZERO);
+        assert!(
+            matches!(
+                decisions.as_slice(),
+                [ScheduleDecision::UpdateWait { request_id: 1, .. }]
+            ),
+            "{decisions:?}"
+        );
+        low.pressure = pressure(16_384, 14_000);
+        let decisions = decide(&mut low, &cfg, Duration::from_secs(1));
+        assert!(
+            matches!(
+                decisions.as_slice(),
+                [ScheduleDecision::Grant {
+                    request_id: 1,
+                    workers: 1,
+                    ..
+                }]
+            ),
+            "{decisions:?}"
+        );
+
+        let mut unknown = SchedulerState::new(pressure(0, 14_000));
+        let mut waiting = make_req(1, "unknown-host", "cargo", Priority::Normal, 0);
+        waiting.origin = IngressOrigin::DirectShim;
+        waiting.explicit_workers = Some(1);
+        waiting.memory_model = model(4000.0, 0.0);
+        unknown.enqueue(waiting);
+        let decisions = decide(&mut unknown, &cfg, Duration::ZERO);
+        assert!(
+            matches!(
+                decisions.as_slice(),
+                [ScheduleDecision::UpdateWait { request_id: 1, reason, .. }]
+                    if !reason.starts_with("code=")
+            ),
+            "{decisions:?}"
+        );
+        unknown.pressure = pressure(16_384, 14_000);
+        let decisions = decide(&mut unknown, &cfg, Duration::from_secs(1));
+        assert!(
+            matches!(
+                decisions.as_slice(),
+                [ScheduleDecision::Grant { request_id: 1, .. }]
+            ),
+            "{decisions:?}"
+        );
+
+        let mut held = SchedulerState::new(pressure(16_384, 14_000));
+        held.host_hold = Some("waiting for host pressure sample".to_owned());
+        let mut huge = make_req(1, "held-host", "cargo", Priority::Normal, 0);
+        huge.origin = IngressOrigin::DirectShim;
+        huge.explicit_workers = Some(1);
+        huge.memory_model = model(13_000.0, 0.0);
+        held.enqueue(huge);
+        let decisions = decide(&mut held, &cfg, Duration::ZERO);
+        assert!(
+            matches!(
+                decisions.as_slice(),
+                [ScheduleDecision::UpdateWait { request_id: 1, reason, .. }]
+                    if reason.starts_with("waiting for host pressure sample")
+            ),
+            "{decisions:?}"
+        );
+        assert_eq!(held.queued_len(), 1);
+    }
+
+    #[test]
+    fn bounded_emergency_w1_uses_half_reserve_and_budget_boundaries() {
+        let mut cfg = HostConfig::default();
+        cfg.policy.agent_max_queue_wait_sec = 5;
+
+        let mut state = SchedulerState::new(pressure(4096, 4096));
+        let mut at_ceiling = make_req(1, "bounded", "cargo", Priority::Normal, 0);
+        at_ceiling.origin = IngressOrigin::DirectShim;
+        at_ceiling.explicit_workers = Some(1);
+        at_ceiling.memory_model = exact_model(2560);
+        state.enqueue(at_ceiling);
+        let before = decide(&mut state, &cfg, Duration::from_secs(4));
+        assert!(
+            matches!(
+                before.as_slice(),
+                [ScheduleDecision::UpdateWait { request_id: 1, .. }]
+            ),
+            "{before:?}"
+        );
+        let at = decide(&mut state, &cfg, Duration::from_secs(5));
+        assert!(
+            matches!(
+                at.as_slice(),
+                [ScheduleDecision::Grant {
+                    request_id: 1,
+                    workers: 1,
+                    reservation_mb: 2560,
+                    degraded_mode: true,
+                    ..
+                }]
+            ),
+            "{at:?}"
+        );
+
+        let mut over = SchedulerState::new(pressure(4096, 4096));
+        let mut too_large = make_req(1, "too-large", "cargo", Priority::Normal, 0);
+        too_large.origin = IngressOrigin::DirectShim;
+        too_large.explicit_workers = Some(1);
+        too_large.memory_model = exact_model(2561);
+        over.enqueue(too_large);
+        let decisions = decide(&mut over, &cfg, Duration::ZERO);
+        let (reason, _, budget) = reject_for(&decisions, 1);
+        assert!(reason.starts_with("code=infeasible_memory;"), "{reason}");
+        assert_eq!(
+            budget,
+            Some(AdmissionBudget {
+                needed_mb: 2561,
+                ceiling_mb: 2560,
+                suggested_workers: None,
+            })
+        );
+
+        let mut wide = SchedulerState::new(pressure(4096, 4096));
+        let mut explicit = make_req(1, "explicit", "cargo", Priority::Normal, 0);
+        explicit.origin = IngressOrigin::DirectShim;
+        explicit.explicit_workers = Some(2);
+        explicit.memory_model = model(500.0, 200.0);
+        wide.enqueue(explicit);
+        let decisions = decide(&mut wide, &cfg, Duration::ZERO);
+        let (reason, _, budget) = reject_for(&decisions, 1);
+        assert!(reason.contains("suggested_workers=1;"), "{reason}");
+        assert_eq!(
+            budget,
+            Some(AdmissionBudget {
+                needed_mb: 1035,
+                ceiling_mb: 1024,
+                suggested_workers: Some(1),
+            })
+        );
+    }
+
+    #[test]
+    fn simulation_4_8_16_32_gib_respects_ceiling_boundaries() {
+        let cases = [
+            (4096u64, 1024u64, 2560u64),
+            (8192, 5120, 6144),
+            (16_384, 12_288, 12_288),
+            (32_768, 24_576, 24_576),
+        ];
+        for (total_mb, normal_ceiling, emergency_ceiling) in cases {
+            let mut cfg = HostConfig::default();
+            cfg.policy.agent_max_queue_wait_sec = 5;
+
+            let mut fit = SchedulerState::new(pressure(total_mb, total_mb));
+            let mut request = make_req(1, "fit", "cargo", Priority::Normal, 0);
+            request.origin = IngressOrigin::CliRun;
+            request.explicit_workers = Some(1);
+            request.memory_model = exact_model(normal_ceiling);
+            fit.enqueue(request);
+            let decisions = decide(&mut fit, &cfg, Duration::ZERO);
+            assert!(
+                matches!(
+                    decisions.as_slice(),
+                    [ScheduleDecision::Grant {
+                        request_id: 1,
+                        workers: 1,
+                        reservation_mb,
+                        degraded_mode: false,
+                        ..
+                    }] if *reservation_mb == normal_ceiling
+                ),
+                "total={total_mb} normal fit: {decisions:?}"
+            );
+
+            let mut over_normal = SchedulerState::new(pressure(total_mb, total_mb));
+            let mut request = make_req(1, "over-normal", "cargo", Priority::Normal, 0);
+            request.origin = IngressOrigin::DirectShim;
+            request.explicit_workers = Some(1);
+            request.memory_model = exact_model(normal_ceiling + 1);
+            over_normal.enqueue(request);
+            let decisions = decide(&mut over_normal, &cfg, Duration::ZERO);
+            if emergency_ceiling > normal_ceiling {
+                assert!(
+                    matches!(
+                        decisions.as_slice(),
+                        [ScheduleDecision::UpdateWait { request_id: 1, .. }]
+                    ),
+                    "total={total_mb} normal+1 before timeout: {decisions:?}"
+                );
+                let decisions = decide(&mut over_normal, &cfg, Duration::from_secs(5));
+                assert!(
+                    matches!(
+                        decisions.as_slice(),
+                        [ScheduleDecision::Grant {
+                            request_id: 1,
+                            workers: 1,
+                            reservation_mb,
+                            degraded_mode: true,
+                            ..
+                        }] if *reservation_mb == normal_ceiling + 1
+                    ),
+                    "total={total_mb} normal+1 emergency: {decisions:?}"
+                );
+            } else {
+                let (_, _, budget) = reject_for(&decisions, 1);
+                assert_eq!(
+                    budget,
+                    Some(AdmissionBudget {
+                        needed_mb: normal_ceiling + 1,
+                        ceiling_mb: emergency_ceiling,
+                        suggested_workers: None,
+                    }),
+                    "total={total_mb}"
+                );
+            }
+
+            for (origin, ceiling_mb) in [
+                (IngressOrigin::CliRun, normal_ceiling),
+                (IngressOrigin::DirectShim, emergency_ceiling),
+            ] {
+                let mut state = SchedulerState::new(pressure(total_mb, total_mb));
+                let mut request = make_req(1, "over", "cargo", Priority::Normal, 0);
+                request.origin = origin;
+                request.explicit_workers = Some(1);
+                request.memory_model = exact_model(ceiling_mb + 1);
+                state.enqueue(request);
+                let decisions = decide(&mut state, &cfg, Duration::ZERO);
+                let (_, _, budget) = reject_for(&decisions, 1);
+                assert_eq!(
+                    budget,
+                    Some(AdmissionBudget {
+                        needed_mb: ceiling_mb + 1,
+                        ceiling_mb,
+                        suggested_workers: None
+                    }),
+                    "total={total_mb} origin={origin:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn queue_timeout_clock_boundary_and_structured_timeout_reject() {
+        let mut cfg = HostConfig::default();
+        cfg.policy.agent_max_queue_wait_sec = 5;
+        let mut state = SchedulerState::new(pressure(16_384, 14_000));
+        let lock = LockKey::try_new("host:port:5432").expect("lock");
+
+        let mut holder = make_req(1, "holder", "pytest", Priority::Normal, 0);
+        holder.origin = IngressOrigin::CliRun;
+        holder.explicit_workers = Some(1);
+        holder.locks = vec![lock.clone()];
+        state.enqueue(holder);
+        assert!(matches!(
+            decide(&mut state, &cfg, Duration::ZERO).as_slice(),
+            [ScheduleDecision::Grant { request_id: 1, .. }]
+        ));
+
+        let mut waiter = make_req(2, "waiter", "pytest", Priority::Normal, 100);
+        waiter.origin = IngressOrigin::DirectShim;
+        waiter.explicit_workers = Some(1);
+        waiter.locks = vec![lock];
+        waiter.memory_model = model(500.0, 0.0);
+        state.enqueue(waiter);
+
+        let before_enqueue = decide(&mut state, &cfg, Duration::from_secs(99));
+        assert!(matches!(
+            before_enqueue.as_slice(),
+            [ScheduleDecision::UpdateWait { request_id: 2, .. }]
+        ));
+
+        let before_boundary = decide(&mut state, &cfg, Duration::from_millis(104_999));
+        assert!(matches!(
+            before_boundary.as_slice(),
+            [ScheduleDecision::UpdateWait { request_id: 2, .. }]
+        ));
+
+        let at_boundary = decide(&mut state, &cfg, Duration::from_secs(105));
+        let (reason, hint, budget) = reject_for(&at_boundary, 2);
+        assert!(reason.starts_with("code=admission_timeout;"), "{reason}");
+        assert!(reason.contains("cause=lock_held;"), "{reason}");
+        assert!(reason.contains("needed_mb=575;"), "{reason}");
+        assert!(reason.contains("ceiling_mb=12288;"), "{reason}");
+        assert_eq!(budget, None);
+        assert!(!hint.contains("Do NOT modify code"), "{hint}");
+        assert!(hint.contains("Admission deferred after 5s"), "{hint}");
+        assert_eq!(state.queued_len(), 0);
     }
 }

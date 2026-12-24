@@ -32,6 +32,8 @@ pub struct MemoryModel {
 pub const MEMORY_SAFETY_FACTOR: f64 = 1.15;
 const MIN_BASE_MB: f64 = 64.0;
 const MIN_PER_WORKER_MB: f64 = 32.0;
+/// Number of most recent positive-peak observations used to fit and summarize history.
+const MODEL_SAMPLE_WINDOW: usize = 30;
 
 impl MemoryModel {
     /// Fits a [`MemoryModel`] from historical runs, or falls back to hints / runner priors.
@@ -43,7 +45,7 @@ impl MemoryModel {
         max_workers_cap: u32,
         unknown_job_mb: u64,
     ) -> Self {
-        if let Some(fitted) = fit_from_samples(samples) {
+        if let Some(fitted) = fit_from_samples(runner, samples, unknown_job_mb) {
             return fitted;
         }
 
@@ -80,7 +82,9 @@ impl MemoryModel {
 pub fn historical_p90_at(samples: &[HistoricalRunSample], workers: u32) -> Option<(u64, u32)> {
     let mut matching: Vec<u64> = samples
         .iter()
+        .rev()
         .filter(|s| s.allocated_workers == workers && s.peak_mb > 0)
+        .take(MODEL_SAMPLE_WINDOW)
         .map(|s| s.peak_mb)
         .collect();
     if matching.is_empty() {
@@ -91,12 +95,20 @@ pub fn historical_p90_at(samples: &[HistoricalRunSample], workers: u32) -> Optio
     Some((nearest_rank_p90(&matching), count))
 }
 
-fn fit_from_samples(samples: &[HistoricalRunSample]) -> Option<MemoryModel> {
+fn fit_from_samples(
+    runner: &str,
+    samples: &[HistoricalRunSample],
+    unknown_job_mb: u64,
+) -> Option<MemoryModel> {
     let mut by_workers: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
-    for sample in samples.iter().take(30) {
-        if sample.peak_mb == 0 {
-            continue;
-        }
+    // Rings are persisted oldest-to-newest, so walk backwards to keep only the newest valid
+    // observations regardless of where the caller's window starts.
+    for sample in samples
+        .iter()
+        .rev()
+        .filter(|s| s.peak_mb > 0)
+        .take(MODEL_SAMPLE_WINDOW)
+    {
         by_workers
             .entry(sample.allocated_workers.max(1))
             .or_default()
@@ -108,53 +120,75 @@ fn fit_from_samples(samples: &[HistoricalRunSample]) -> Option<MemoryModel> {
     }
 
     let sample_count: usize = by_workers.values().map(Vec::len).sum();
-    if by_workers.len() == 1 {
-        let (&w_obs, peaks) = by_workers.iter().next()?;
-        let mut sorted = peaks.clone();
-        sorted.sort_unstable();
-        let p90 = nearest_rank_p90(&sorted) as f64;
-        return Some(MemoryModel {
-            base_mb: (0.25 * p90).max(MIN_BASE_MB),
-            per_worker_mb: ((0.75 * p90) / f64::from(w_obs)).max(MIN_PER_WORKER_MB),
-            is_cold_start: false,
-            is_generic_cold_start: false,
-            sample_count,
-        });
-    }
-
-    // Multiple distinct worker counts: compute p90 per W_i and fit ordinary least squares.
     let points: Vec<(f64, f64)> = by_workers
         .into_iter()
-        .map(|(w, mut peaks)| {
+        .map(|(workers, mut peaks)| {
             peaks.sort_unstable();
-            (f64::from(w), nearest_rank_p90(&peaks) as f64)
+            (f64::from(workers), nearest_rank_p90(&peaks) as f64)
         })
         .collect();
 
-    let n = points.len() as f64;
-    let mean_x = points.iter().map(|(x, _)| *x).sum::<f64>() / n;
-    let mean_y = points.iter().map(|(_, y)| *y).sum::<f64>() / n;
-    let var_x: f64 = points.iter().map(|(x, _)| (x - mean_x).powi(2)).sum();
-    let cov_xy: f64 = points
-        .iter()
-        .map(|(x, y)| (x - mean_x) * (y - mean_y))
-        .sum();
-
-    let raw_w = if var_x > f64::EPSILON {
-        cov_xy / var_x
+    let mut model = if points.len() == 1 {
+        let (w_obs, p90) = points[0];
+        MemoryModel {
+            base_mb: (0.25 * p90).max(MIN_BASE_MB),
+            per_worker_mb: ((0.75 * p90) / w_obs).max(MIN_PER_WORKER_MB),
+            is_cold_start: false,
+            is_generic_cold_start: false,
+            sample_count,
+        }
     } else {
-        MIN_PER_WORKER_MB
-    };
-    let w = raw_w.max(MIN_PER_WORKER_MB);
-    let b = (mean_y - w * mean_x).max(MIN_BASE_MB);
+        // Multiple distinct worker counts: compute p90 per W_i and fit ordinary least squares.
+        let n = points.len() as f64;
+        let mean_x = points.iter().map(|(x, _)| *x).sum::<f64>() / n;
+        let mean_y = points.iter().map(|(_, y)| *y).sum::<f64>() / n;
+        let var_x: f64 = points.iter().map(|(x, _)| (x - mean_x).powi(2)).sum();
+        let cov_xy: f64 = points
+            .iter()
+            .map(|(x, y)| (x - mean_x) * (y - mean_y))
+            .sum();
 
-    Some(MemoryModel {
-        base_mb: b,
-        per_worker_mb: w,
-        is_cold_start: false,
-        is_generic_cold_start: false,
-        sample_count,
-    })
+        let raw_w = if var_x > f64::EPSILON {
+            cov_xy / var_x
+        } else {
+            MIN_PER_WORKER_MB
+        };
+        let w = raw_w.max(MIN_PER_WORKER_MB);
+        let b = (mean_y - w * mean_x).max(MIN_BASE_MB);
+
+        MemoryModel {
+            base_mb: b,
+            per_worker_mb: w,
+            is_cold_start: false,
+            is_generic_cold_start: false,
+            sample_count,
+        }
+    };
+
+    // One or two observations are too sparse to trust below the runner prior; keep the
+    // trusted prior baseline and slope as floors so lower worker counts cannot under-reserve.
+    if sample_count < 3 {
+        let prior = runner_prior_model(runner, unknown_job_mb);
+        if prior.is_generic_cold_start {
+            // The generic prior is a per-job amount, independent of the worker count.
+            model.base_mb = model
+                .base_mb
+                .max(prior.base_mb + prior.per_worker_mb - model.per_worker_mb);
+        } else {
+            model.base_mb = model.base_mb.max(prior.base_mb);
+            model.per_worker_mb = model.per_worker_mb.max(prior.per_worker_mb);
+        }
+    }
+
+    // OLS can pass below a bucket when its p90 is an outlier or the slope is clamped upward;
+    // raise the intercept so every observed worker count reserves at least its historical p90.
+    let observed_base = points
+        .iter()
+        .map(|(workers, p90)| p90 - model.per_worker_mb * workers)
+        .fold(MIN_BASE_MB, f64::max);
+    model.base_mb = model.base_mb.max(observed_base);
+
+    Some(model)
 }
 
 fn runner_prior_model(runner: &str, unknown_job_mb: u64) -> MemoryModel {
@@ -305,5 +339,174 @@ mod tests {
         let model = MemoryModel::from_history_or_prior("cargo", &samples, None, 8, 2048);
         assert!(!model.is_cold_start);
         assert_eq!(model.estimate_mb(4), 4_600);
+    }
+
+    #[test]
+    fn restart_ring_uses_newest_30_positive_samples_in_old_to_new_order() {
+        // Oldest 30 high outliers, then invalid zero-peak rows, then 30 newest low observations.
+        let mut samples = vec![
+            HistoricalRunSample {
+                allocated_workers: 4,
+                peak_mb: 4_000,
+            };
+            30
+        ];
+        samples.extend(std::iter::repeat_n(
+            HistoricalRunSample {
+                allocated_workers: 4,
+                peak_mb: 0,
+            },
+            30,
+        ));
+        samples.extend(std::iter::repeat_n(
+            HistoricalRunSample {
+                allocated_workers: 4,
+                peak_mb: 800,
+            },
+            30,
+        ));
+
+        let model = MemoryModel::from_history_or_prior("cargo", &samples, None, 8, 2048);
+        assert_eq!(model.sample_count, 30);
+        assert!((model.base_mb - 200.0).abs() < 1e-6);
+        assert!((model.per_worker_mb - 150.0).abs() < 1e-6);
+        assert_eq!(model.estimate_mb(4), 920);
+        assert_eq!(historical_p90_at(&samples, 4), Some((800, 30)));
+    }
+
+    #[test]
+    fn sparse_history_keeps_the_trusted_prior_as_a_floor() {
+        let prior = MemoryModel::from_history_or_prior("cargo", &[], None, 8, 2048);
+        let samples = [HistoricalRunSample {
+            allocated_workers: 8,
+            peak_mb: 1_000,
+        }];
+        let model = MemoryModel::from_history_or_prior("cargo", &samples, None, 8, 2048);
+
+        assert!(!model.is_cold_start);
+        assert_eq!(model.sample_count, 1);
+        for workers in [1, 2, 4, 8, 16] {
+            assert!(
+                model.estimate_mb(workers) >= prior.estimate_mb(workers),
+                "sparse fit at {workers} workers must not undercut the cold-start prior"
+            );
+        }
+        assert_eq!(model.estimate_mb(1), 1_178);
+        assert_eq!(model.estimate_mb(8), 5_299);
+    }
+
+    #[test]
+    fn clamped_hints_at_or_below_the_prior_reference_never_lower_the_prior() {
+        let prior = MemoryModel::from_history_or_prior("cargo", &[], None, 8, 2048);
+        let pool_cap_mb = 8_192_u64;
+        for hint in [0, 64, 1_024, 4_608] {
+            let clamped = hint.min((pool_cap_mb as f64 / MEMORY_SAFETY_FACTOR) as u64);
+            let hinted = MemoryModel::from_history_or_prior("cargo", &[], Some(clamped), 8, 2048);
+            assert_eq!(
+                hinted, prior,
+                "hint {hint} clamped to {clamped} must not lower prior"
+            );
+            for workers in [1, 4, 8] {
+                assert!(hinted.estimate_mb(workers) >= prior.estimate_mb(workers));
+            }
+        }
+    }
+
+    #[test]
+    fn observed_buckets_never_undershoot_their_historical_p90() {
+        // OLS alone places W=4 at ~1879 MB, below the observed 2500 MB p90 at that bucket.
+        let samples = [
+            HistoricalRunSample {
+                allocated_workers: 2,
+                peak_mb: 1_000,
+            },
+            HistoricalRunSample {
+                allocated_workers: 4,
+                peak_mb: 2_500,
+            },
+            HistoricalRunSample {
+                allocated_workers: 8,
+                peak_mb: 2_600,
+            },
+        ];
+
+        let model = MemoryModel::from_history_or_prior("pytest", &samples, None, 8, 2048);
+        assert_eq!(model.sample_count, 3);
+        assert!((model.per_worker_mb - 1_625.0 / 7.0).abs() < 1e-6);
+        assert!((model.base_mb - 11_000.0 / 7.0).abs() < 1e-6);
+        assert_eq!(model.estimate_mb(4), 2_875);
+        for (workers, p90) in [(2, 1_000), (4, 2_500), (8, 2_600)] {
+            assert_eq!(historical_p90_at(&samples, workers), Some((p90, 1)));
+            assert!(model.estimate_mb(workers) >= p90 * MEMORY_SAFETY_FACTOR as u64);
+        }
+    }
+
+    #[test]
+    fn one_vs_many_worker_buckets_extrapolate_conservatively() {
+        let single_bucket = vec![
+            HistoricalRunSample {
+                allocated_workers: 8,
+                peak_mb: 2_000,
+            };
+            10
+        ];
+        let many_buckets = [
+            HistoricalRunSample {
+                allocated_workers: 2,
+                peak_mb: 1_200,
+            },
+            HistoricalRunSample {
+                allocated_workers: 2,
+                peak_mb: 1_200,
+            },
+            HistoricalRunSample {
+                allocated_workers: 2,
+                peak_mb: 1_200,
+            },
+            HistoricalRunSample {
+                allocated_workers: 2,
+                peak_mb: 1_200,
+            },
+            HistoricalRunSample {
+                allocated_workers: 2,
+                peak_mb: 1_200,
+            },
+            HistoricalRunSample {
+                allocated_workers: 6,
+                peak_mb: 2_800,
+            },
+            HistoricalRunSample {
+                allocated_workers: 6,
+                peak_mb: 2_800,
+            },
+            HistoricalRunSample {
+                allocated_workers: 6,
+                peak_mb: 2_800,
+            },
+            HistoricalRunSample {
+                allocated_workers: 6,
+                peak_mb: 2_800,
+            },
+            HistoricalRunSample {
+                allocated_workers: 6,
+                peak_mb: 2_800,
+            },
+        ];
+
+        let one = MemoryModel::from_history_or_prior("pytest", &single_bucket, None, 8, 2048);
+        assert_eq!(one.sample_count, 10);
+        assert_eq!(
+            [1, 4, 8, 16].map(|workers| one.estimate_mb(workers)),
+            [791, 1_438, 2_300, 4_025]
+        );
+
+        let many = MemoryModel::from_history_or_prior("pytest", &many_buckets, None, 8, 2048);
+        assert_eq!(many.sample_count, 10);
+        assert_eq!(
+            [1, 2, 4, 6, 8, 16].map(|workers| many.estimate_mb(workers)),
+            [920, 1_380, 2_300, 3_220, 4_140, 7_820]
+        );
+        assert!(many.estimate_mb(16) > many.estimate_mb(8));
+        assert!(many.estimate_mb(8) > many.estimate_mb(6));
     }
 }

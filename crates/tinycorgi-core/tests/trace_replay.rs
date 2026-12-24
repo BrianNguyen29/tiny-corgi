@@ -26,6 +26,7 @@ use tinycorgi_protocol::{
 
 const TRACE: &str = include_str!("fixtures/simulated_scheduler_trace.jsonl");
 const LATE_PEAK_TRACE: &str = include_str!("fixtures/late_peak_reservation_trace.jsonl");
+const INFEASIBLE_TRACE: &str = include_str!("fixtures/infeasible_request_trace.jsonl");
 const REPLAY_BUDGET: Duration = Duration::from_millis(50);
 const FIXTURE_REPO_ID: &str = "m0_simulated";
 
@@ -115,15 +116,26 @@ struct BeatRecord {
     reservation_after_mb: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RejectRecord {
+    t_ms: u64,
+    request_id: u64,
+    reason: String,
+    agent_hint: String,
+    budget: Option<(u64, u64, Option<u32>)>,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct ReplayLog {
     grants: Vec<GrantRecord>,
     waits: Vec<WaitRecord>,
+    rejects: Vec<RejectRecord>,
     beats: Vec<BeatRecord>,
     gate_states: Vec<(u64, GateState)>,
     reannounced: Vec<(String, u64, u64)>,
     end_running: Vec<String>,
     end_locks: Vec<String>,
+    end_drain_target: Option<u64>,
 }
 
 fn parse_trace(trace: &str) -> Vec<TraceLine> {
@@ -193,10 +205,11 @@ struct ReplayCtx {
     pressure: HostPressureSample,
     issued: BTreeMap<u64, LeaseId>,
     log: ReplayLog,
+    allow_rejects: bool,
 }
 
 impl ReplayCtx {
-    fn new() -> Self {
+    fn new(allow_rejects: bool) -> Self {
         let pressure = default_pressure();
         Self {
             cfg: HostConfig::default(),
@@ -204,6 +217,7 @@ impl ReplayCtx {
             pressure,
             issued: BTreeMap::new(),
             log: ReplayLog::default(),
+            allow_rejects,
         }
     }
 
@@ -400,11 +414,29 @@ impl ReplayCtx {
                 }),
                 ScheduleDecision::Reject {
                     request_id,
-                    ref reason,
+                    reason,
+                    agent_hint,
+                    budget,
                     ..
-                } => panic!(
-                    "trace replay must never reject (request {request_id} at {t_ms} ms: {reason})"
-                ),
+                } => {
+                    assert!(
+                        self.allow_rejects,
+                        "unexpected rejection {request_id} at {t_ms} ms: {reason}"
+                    );
+                    self.log.rejects.push(RejectRecord {
+                        t_ms,
+                        request_id,
+                        reason,
+                        agent_hint,
+                        budget: budget.map(|budget| {
+                            (
+                                budget.needed_mb,
+                                budget.ceiling_mb,
+                                budget.suggested_workers,
+                            )
+                        }),
+                    });
+                }
             }
         }
         assert_lease_accounting(&self.state);
@@ -432,7 +464,16 @@ impl ReplayCtx {
 
 /// Replays `trace` once, asserting `INV-02`-style invariants at every decision point.
 fn replay(trace: &str) -> ReplayLog {
-    let mut ctx = ReplayCtx::new();
+    replay_with(trace, false)
+}
+
+/// Replays a fixture that intentionally exercises impossible-request rejections.
+fn replay_allowing_rejects(trace: &str) -> ReplayLog {
+    replay_with(trace, true)
+}
+
+fn replay_with(trace: &str, allow_rejects: bool) -> ReplayLog {
+    let mut ctx = ReplayCtx::new(allow_rejects);
     for line in parse_trace(trace) {
         ctx.apply(line);
     }
@@ -448,6 +489,7 @@ fn replay(trace: &str) -> ReplayLog {
         .keys()
         .map(|key| key.as_str().to_string())
         .collect();
+    ctx.log.end_drain_target = ctx.state.drain_target;
     ctx.log
 }
 
@@ -695,4 +737,43 @@ fn late_peak_fixture_ratchets_reservation_and_blocks_new_admission() {
         .find(|wait| wait.request_id == 2)
         .expect("follow-up request must remain queued after the late peak");
     assert!(follow_up_wait.reason.contains("insufficient headroom"));
+}
+
+#[test]
+fn infeasible_trace_rejects_before_drain_and_unblocks_followers() {
+    let log = replay_allowing_rejects(INFEASIBLE_TRACE);
+    assert_eq!(log.rejects.len(), 2, "rejects: {:?}", log.rejects);
+    assert_eq!(log.waits.len(), 0, "waits: {:?}", log.waits);
+
+    let impossible = log
+        .rejects
+        .iter()
+        .find(|reject| reject.request_id == 1)
+        .expect("impossible head must be rejected");
+    assert_eq!(impossible.t_ms, 0);
+    assert!(impossible.reason.starts_with("code=infeasible_memory;"));
+    assert_eq!(impossible.budget, Some((14_950, 12_288, None)));
+    assert!(!impossible.agent_hint.contains("Do NOT modify code"));
+
+    let explicit = log
+        .rejects
+        .iter()
+        .find(|reject| reject.request_id == 4)
+        .expect("oversized explicit request must be rejected");
+    assert_eq!(explicit.t_ms, 0);
+    assert!(explicit.reason.contains("suggested_workers=2;"));
+    assert_eq!(explicit.budget, Some((19_550, 12_288, Some(2))));
+
+    let grants: Vec<(u64, u64)> = log
+        .grants
+        .iter()
+        .map(|grant| (grant.request_id, grant.reservation_mb))
+        .collect();
+    assert_eq!(
+        grants,
+        vec![(2, 460), (3, 345)],
+        "same-session follower and other session must progress in the same tick"
+    );
+    assert_eq!(log.end_drain_target, None);
+    assert!(log.end_running.len() == 2, "running: {:?}", log.end_running);
 }

@@ -33,6 +33,17 @@ The comparison describes documented workflows. The [benchmark](#benchmark) measu
 
 ## Quickstart
 
+<details>
+<summary>Install a verified binary when a release is available</summary>
+
+On [Releases](https://github.com/BrianNguyen29/tiny-corgi/releases), download the archive and its matching `.sha256` file for Linux x86-64, Windows x86-64 or macOS arm64. If the release has no binaries for your platform, use the source build below.
+
+1. In the download directory, run `sha256sum -c ARCHIVE.sha256` on Linux or `shasum -a 256 -c ARCHIVE.sha256` on macOS. On Windows, compare `(Get-FileHash ARCHIVE -Algorithm SHA256).Hash` with the first field in `ARCHIVE.sha256`. Replace `ARCHIVE` with the full filename, including the extension. Stop on mismatch.
+2. Extract into a new directory. Check the commit in `release-metadata.json` against the release tag. Put the directory containing `tinycorgi` or `tinycorgi.exe` on `PATH`. Run `tinycorgi --version` and `tinycorgi doctor`.
+3. Before switching versions, let managed jobs finish, stop the old daemon and keep the previous directory. Reinstall any shims from the new version. To roll back, repeat the switch using the previous directory.
+
+</details>
+
 Install from source with Rust 1.95 or newer. Make sure Cargo’s binary directory is on `PATH`.
 
 ```sh
@@ -81,7 +92,7 @@ If the daemon remains unreachable, the CLI warns and runs unmanaged by default. 
 
 ## Benchmark
 
-**How much time does scheduling take?** Across six blocks of short jobs, the scheduler’s p95 decision time ranged from **184 to 190 µs**. The [Linux x86-64 release run at `418ea8c`](https://github.com/BrianNguyen29/tiny-corgi/actions/runs/51522932323) also measured job latency with the dashboard open and closed, reversing the order and including a control run.
+**How long does it take to get a lease?** Across six blocks of short jobs, p95 latency from request to grant ranged from **184 to 190 µs**. [Linux x86-64 release run at `418ea8c`](https://github.com/BrianNguyen29/tiny-corgi/actions/runs/51522932323) also measured job latency with the dashboard open and closed, reversing the order and including a control run.
 
 | Dashboard order | Job p95, first block | Job p95, second block | Admission p95, first → second |
 | --- | ---: | ---: | ---: |
@@ -89,7 +100,7 @@ If the daemon remains unreachable, the CLI warns and runs unmanaged by default. 
 | Off → On | 92 ms | 91 ms | 186 → 190 µs |
 | On → Off | 95 ms | 92 ms | 188 → 184 µs |
 
-Each row covers two blocks of 30 managed Python commands, each sleeping for 50 ms. Admission measures the scheduling decision separately from job latency. These short jobs measure dashboard overhead. They cannot predict build speedups or memory savings for your project.
+Each row covers two blocks of 30 managed Python commands, each sleeping for 50 ms. The client measures admission from request to grant, including communication with the daemon. These dashboard measurements cannot establish build speedups, memory savings or a reduction in OOM failures.
 
 A separate [PTY test](scripts/test_top_pty.py) showed the first job marker after **3.6 ms** in one simulated snapshot of 100 running jobs. To repeat the checks, see the [measurement script](bench/tinycorgi-bench/scripts/top-overhead.py) and [Linux workflow](.github/workflows/release.yml).
 
@@ -98,11 +109,13 @@ A separate [PTY test](scripts/test_top_pty.py) showed the first job marker after
 ```sh
 tinycorgi status --verbose
 tinycorgi stats --since 24h --efficiency
-tinycorgi stats --runner cargo --compare-workers
+tinycorgi stats --runner cargo --compare-workers --efficiency
 tinycorgi explain JOB_ID
 ```
 
 Check `status` for queue reasons, locks and reservations. `stats` reads local history. Replace `JOB_ID` with the completed job’s lease ID for a diagnosis. Add `--json` for scripts.
+
+`stats` compares peak memory against the initial grant by worker count. It skips incomplete pairs. If a request cannot fit even on an idle host, `run` exits with 78. Use `explain` to see the budget and any suggested worker count. A temporary queue timeout returns 75.
 
 ## Platform support
 

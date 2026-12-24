@@ -61,6 +61,89 @@ fn inv01_daemon_never_spawns_workloads() {
 }
 
 #[test]
+fn inherited_lease_passthrough_requires_live_ancestry_and_obeys_fail_policy() {
+    let tmp = TempDir::new().expect("tempdir");
+    let dead_sock = tmp.path().join("missing/sock");
+    let config = tmp.path().join("fail.toml");
+    fs::write(&config, "[policy]\non_daemon_unavailable = 'fail'\n")
+        .expect("write fail-closed config");
+    let (shell, args) = shell_echo_exit("inherited-ok", 42);
+    let owner_pid = std::process::id();
+    let owner_start =
+        tinycorgi_core::platform::process_start_time(owner_pid).expect("test start time");
+    let unrelated_pid = 999_999;
+    let unrelated_start = 1;
+
+    let run = |lease: Option<(&str, Option<u32>, Option<u64>)>| {
+        let mut command = Command::new(tinycorgi_bin());
+        command
+            .args(["run", "--no-autostart", "--socket"])
+            .arg(&dead_sock)
+            .arg("--config")
+            .arg(&config)
+            .arg("--")
+            .arg(&shell)
+            .args(&args)
+            .env_remove("TINYCORGI_LEASE")
+            .env_remove("TINYCORGI_LEASE_OWNER_PID")
+            .env_remove("TINYCORGI_LEASE_OWNER_START");
+        if let Some((lease, pid, start)) = lease {
+            command.env("TINYCORGI_LEASE", lease);
+            if let Some(pid) = pid {
+                command.env("TINYCORGI_LEASE_OWNER_PID", pid.to_string());
+            }
+            if let Some(start) = start {
+                command.env("TINYCORGI_LEASE_OWNER_START", start.to_string());
+            }
+        }
+        command.output().expect("run tinycorgi")
+    };
+
+    let valid = run(Some((
+        "tc_inherited_explicit",
+        Some(owner_pid),
+        Some(owner_start),
+    )));
+    assert_eq!(
+        valid.status.code(),
+        Some(42),
+        "valid managed ancestry must pass through: {}",
+        String::from_utf8_lossy(&valid.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&valid.stdout).trim(),
+        "inherited-ok"
+    );
+    assert!(
+        !String::from_utf8_lossy(&valid.stderr).contains("fail-open"),
+        "valid inherited passthrough must not touch the daemon"
+    );
+
+    for stale in [
+        None,
+        Some(("tc_stale_env", None, None)),
+        Some((
+            "tc_unrelated_owner",
+            Some(unrelated_pid),
+            Some(unrelated_start),
+        )),
+    ] {
+        let denied = run(stale);
+        assert_eq!(
+            denied.status.code(),
+            Some(1),
+            "stale or unrelated lease must respect fail-closed policy for {stale:?}: {}",
+            String::from_utf8_lossy(&denied.stderr)
+        );
+        assert_eq!(denied.stdout, b"");
+        assert!(
+            String::from_utf8_lossy(&denied.stderr).contains("fail-closed"),
+            "missing fail-closed diagnostic: {}",
+            String::from_utf8_lossy(&denied.stderr)
+        );
+    }
+}
+#[test]
 fn e2e_daemon_unavailable_fail_open() {
     let tmp = TempDir::new().expect("tempdir");
     let dead_sock = tmp.path().join("missing/sock");

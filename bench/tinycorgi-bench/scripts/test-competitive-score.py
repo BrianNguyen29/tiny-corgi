@@ -274,6 +274,23 @@ class CompetitiveScoreTest(unittest.TestCase):
         self.assertEqual(report["status"], "INCOMPLETE")
         self.assertTrue(any("scheduled" in reason for reason in report["reasons"]), report["reasons"])
 
+    def test_probe_quality_helper_keeps_minimum_and_missed_bounds(self):
+        self.assertEqual(SCORER.probe_quality_problems(make_probe()), [])
+        self.assertEqual(SCORER.probe_quality_problems(make_probe(), 10), [])
+        problems = SCORER.probe_quality_problems(
+            {"samples": 30, "scheduled": 49, "missed": 19}
+        )
+        self.assertIn("insufficient_samples: 30 < 40", problems)
+        self.assertIn("probe_missed_over_10pct: 19/49", problems)
+        self.assertEqual(
+            SCORER.probe_quality_problems(make_probe(), 50),
+            ["insufficient_samples: 40 < 50"],
+        )
+        self.assertEqual(
+            SCORER.probe_quality_problems({"samples": 1, "scheduled": 1, "missed": 0}),
+            ["insufficient_samples: 1 < 40"],
+        )
+
     def test_probe_p99_must_be_at_least_p95(self):
         rounds = complete_rounds(5, {
             "managed": {"probe": {"p95_ms": 100.0, "p99_ms": 99.0}},

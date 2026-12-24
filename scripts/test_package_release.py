@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -185,9 +186,9 @@ class PackageReleaseTest(unittest.TestCase):
             "--target",
             target,
             "--ref",
-            REF,
+            str(fixture.get("ref", REF)),
             "--tree",
-            TREE,
+            str(fixture.get("tree", TREE)),
             "--toolchain",
             TOOLCHAIN,
             "--output-dir",
@@ -737,6 +738,699 @@ class PackageReleaseTest(unittest.TestCase):
             temporary.replace(symlink_archive)
             rewrite_checksum(symlink_archive)
             self.assert_failed(self.verify(symlink_fixture))
+
+
+
+def init_git_source(root: Path, version: str = VERSION, tag: str | None = None) -> tuple[str, str]:
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.email", "release@example.invalid"], check=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.name", "Release Test"], check=True)
+    manifest = root / "Cargo.toml"
+    manifest.write_text(
+        "[workspace]\n"
+        'members = ["crates/tinycorgi"]\n'
+        "\n"
+        "[workspace.package]\n"
+        f'version = "{version}"\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "release fixture"], check=True)
+    if tag is not None:
+        subprocess.run(["git", "-C", str(root), "tag", tag], check=True)
+    ref = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "HEAD"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    tree = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "HEAD^{tree}"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    return ref, tree
+
+
+def archive_metadata(archive: Path) -> dict[str, object]:
+    if archive.suffix == ".zip":
+        with zipfile.ZipFile(archive) as bundle:
+            member = next(name for name in bundle.namelist() if name.endswith("/release-metadata.json"))
+            return json.loads(bundle.read(member))
+    with tarfile.open(archive, "r:gz") as bundle:
+        member = next(item for item in bundle.getmembers() if item.name.endswith("/release-metadata.json"))
+        return json.loads(read_tar_member(bundle, member))
+
+
+def write_native_receipt(
+    path: Path,
+    *,
+    platform: str,
+    metadata: dict[str, object],
+    previous_version: str = "0.3.0-beta",
+    previous_sha: str = "c" * 64,
+    checks: dict[str, bool] | None = None,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "schema": "tinycorgi.native-verification",
+        "native": True,
+        "platform": platform,
+        "version": metadata["version"],
+        "ref": metadata["ref"],
+        "tree": metadata["tree"],
+        "tag": metadata["tag"],
+        "channel": metadata["channel"],
+        "run_id": metadata["run_id"],
+        "run_attempt": metadata["run_attempt"],
+        "binary_sha256": metadata["binary_sha256"],
+        "previous_sha256": previous_sha,
+        "previous_version": previous_version,
+        "checks": checks or {
+            "cancel": True,
+            "reclaim_after_client_loss": True,
+            "lock_release": True,
+            "preset_profiles": True,
+            "working_directory": True,
+            "upgrade_compat": True,
+        },
+        "cleanup": {
+            "daemons_stopped": True,
+            "temp_removed": True,
+            "residual_work": False,
+        },
+    }
+    path.write_text(json.dumps(record), encoding="utf-8")
+
+
+def write_matrix(path: Path, metadata: dict[str, object], receipts_dir: Path) -> None:
+    platforms = []
+    for platform in ("linux", "windows", "macos"):
+        receipt_path = receipts_dir / platform / "native.json"
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        platforms.append({
+            "platform": platform,
+            "version": receipt["version"],
+            "ref": receipt["ref"],
+            "tree": receipt["tree"],
+            "binary_sha256": receipt["binary_sha256"],
+            "previous_sha256": receipt["previous_sha256"],
+            "receipt_sha256": sha256_path(receipt_path),
+            "checks": receipt["checks"],
+            "cleanup": receipt["cleanup"],
+        })
+    matrix = {
+        "schema": "tinycorgi.native-lifecycle-matrix",
+        "schema_version": 1,
+        "status": "COMPLETE",
+        "source": {
+            "version": metadata["version"],
+            "ref": metadata["ref"],
+            "tree": metadata["tree"],
+        },
+        "platforms": platforms,
+        "release_gate": "BLOCKED_ON_H09",
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(matrix), encoding="utf-8")
+
+
+def write_stable_gate_fixture(
+    directory: Path,
+    *,
+    metadata: dict[str, object],
+    packages: list[Path],
+) -> tuple[Path, Path]:
+    directory.mkdir(parents=True, exist_ok=True)
+    platform_sha = {}
+    for archive in packages:
+        meta = archive_metadata(archive)
+        platform_sha[str(meta["target"]).replace("x86_64-unknown-linux-gnu", "linux")
+                     .replace("x86_64-pc-windows-msvc", "windows")
+                     .replace("aarch64-apple-darwin", "macos")] = meta["binary_sha256"]
+    evidence = {
+        "schema": "tinycorgi.rc-evidence",
+        "schema_version": 1,
+        "source": {
+            "version": metadata["version"],
+            "ref": metadata["ref"],
+            "tree": metadata["tree"],
+            "platform_sha256": platform_sha,
+        },
+        "native_platforms": [
+            {
+                "platform": platform,
+                "native": True,
+                "version": metadata["version"],
+                "ref": metadata["ref"],
+                "tree": metadata["tree"],
+                "binary_sha256": platform_sha[platform],
+                "checks": {
+                    "cancel": True,
+                    "reclaim_after_client_loss": True,
+                    "lock_release": True,
+                    "upgrade_compat": True,
+                },
+            }
+            for platform in ("linux", "windows", "macos")
+        ],
+        "soak": {
+            "binary_sha256": platform_sha["linux"],
+            "cycles": 3,
+            "oom_kills": 0,
+            "residual_work": False,
+        },
+    }
+    rc_path = directory / "rc-evidence.json"
+    rc_path.write_text(json.dumps(evidence), encoding="utf-8")
+    gate = {
+        "schema": "tinycorgi.stable-gate",
+        "schema_version": 1,
+        "status": "COMPLETE",
+        "channel": "stable",
+        "source": {
+            "version": metadata["version"],
+            "ref": metadata["ref"],
+            "tree": metadata["tree"],
+        },
+        "tag": metadata["tag"],
+        "platform_sha256": platform_sha,
+        "rc_evidence_sha256": sha256_path(rc_path),
+        "soak_run_id": "9001",
+        "verifier": {"status": "COMPLETE"},
+    }
+    gate_path = directory / "stable-gate.json"
+    gate_path.write_text(json.dumps(gate), encoding="utf-8")
+    return gate_path, rc_path
+
+
+
+def write_soak_run(
+    directory: Path,
+    rows: list[dict[str, object]],
+    *,
+    requested: int,
+    elapsed: float,
+    digest: str,
+    previous: bool,
+) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "cycles.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+    )
+    statuses = sorted(float(row["status_ms"]) for row in rows)
+    rank = (95 * len(statuses) + 99) // 100
+    p95 = statuses[max(1, rank) - 1]
+    (directory / "summary.json").write_text(json.dumps({
+        "cycles": len(rows),
+        "elapsed_s": elapsed,
+        "clock_ticks_per_sec": 100,
+        "status_cli_p95_ms": p95,
+        "previous_binary_checked": previous,
+        "requested_seconds": requested,
+        "binary_sha256": digest,
+        "guarded": True,
+    }), encoding="utf-8")
+    (directory / "start.json").write_text(json.dumps({
+        "binary_sha256": digest,
+        "requested_seconds": requested,
+        "guarded": True,
+    }), encoding="utf-8")
+
+
+def soak_rows(count: int, *, elapsed_end: float) -> list[dict[str, object]]:
+    start = elapsed_end - (count - 1)
+    return [
+        {
+            "cycle": index + 1,
+            "pid": 100 + index // 3,
+            "client": "tinycorgi",
+            "server": "tinycorgi",
+            "elapsed_s": float(start + index),
+            "lease": f"tc_release_{index + 1:06x}",
+            "status_ms": float(count - index),
+            "rss_kib": 4000 + index * 10,
+            "fds": 12 + index % 4,
+        }
+        for index in range(count)
+    ]
+
+
+class ReleaseProvenanceTest(PackageReleaseTest):
+    def make_release_repo(
+        self, base: Path, *, version: str = VERSION, tag: str = f"v{VERSION}"
+    ) -> dict[str, object]:
+        fixture = build_fixture(base, version=version)
+        ref, tree = init_git_source(fixture["root"], version=version, tag=tag)
+        return {**fixture, "ref": ref, "tree": tree, "tag": tag, "version": version}
+
+    def build_release_targets(
+        self, fixture: dict[str, object], *, run_id: str = "12345", run_attempt: str = "1"
+    ) -> list[Path]:
+        output = Path(str(fixture["base"])) / "packages"
+        packages: list[Path] = []
+        version = str(fixture.get("version", VERSION))
+        for target in (
+            TARGET_LINUX,
+            TARGET_WINDOWS,
+            TARGET_MACOS,
+        ):
+            binary = fixture["binary"]
+            binary.write_text(
+                "#!/usr/bin/env python3\n"
+                f"# {target}\n"
+                f"print({f'tinycorgi {version}'!r})\n",
+                encoding="utf-8",
+            )
+            binary.chmod(0o755)
+            result = self.build(
+                fixture,
+                target=target,
+                extra=[
+                    "--tag", str(fixture["tag"]),
+                    "--run-id", run_id,
+                    "--run-attempt", run_attempt,
+                    "--output-dir", str(output),
+                ],
+            )
+            self.assert_ok(result)
+            packages.append(
+                output / f"tinycorgi-v{version}-{target}.{'zip' if 'windows' in target else 'tar.gz'}"
+            )
+        return packages
+
+    def make_release_layout(
+        self, fixture: dict[str, object], *, run_id: str = "12345", run_attempt: str = "1"
+    ) -> dict[str, Path]:
+        base = Path(str(fixture["base"]))
+        packages = self.build_release_targets(fixture, run_id=run_id, run_attempt=run_attempt)
+        receipts = base / "receipts"
+        metadata_by_platform = {}
+        for archive in packages:
+            metadata = archive_metadata(archive)
+            platform = {
+                TARGET_LINUX: "linux",
+                TARGET_WINDOWS: "windows",
+                TARGET_MACOS: "macos",
+            }[str(metadata["target"])]
+            metadata_by_platform[platform] = metadata
+            write_native_receipt(
+                receipts / platform / "native.json",
+                platform=platform,
+                metadata=metadata,
+            )
+        matrix_dir = base / "matrix"
+        write_matrix(matrix_dir / "native-lifecycle-matrix.json", metadata_by_platform["linux"], receipts)
+        run_dir = base / "run"
+        shutil.copytree(base / "packages", run_dir / "packages")
+        shutil.copytree(receipts, run_dir / "receipts")
+        shutil.copytree(matrix_dir, run_dir / "matrix")
+        return {
+            "base": base,
+            "packages": base / "packages",
+            "receipts": receipts,
+            "matrix_dir": matrix_dir,
+            "run": run_dir,
+            "metadata": metadata_by_platform["linux"],
+        }
+
+    def test_tag_channel_and_checked_source_gate(self) -> None:
+        self.assertEqual(package_release.parse_release_tag("v0.3.1"), "0.3.1")
+        self.assertEqual(package_release.parse_release_tag("v0.3.1-beta.2"), "0.3.1-beta.2")
+        self.assertEqual(package_release.release_channel("0.3.1"), "stable")
+        self.assertEqual(package_release.release_channel("0.3.1-beta.2"), "beta")
+        self.assertEqual(package_release.release_channel("0.3.1-rc.1"), "prerelease")
+        for bad in ("0.3.1", "V0.3.1", "v01.0.0", "v0.3.1/..", "v", "v0.3"):
+            with self.subTest(tag=bad):
+                with self.assertRaises(package_release.PackagingError):
+                    package_release.parse_release_tag(bad)
+
+        with tempfile.TemporaryDirectory() as scratch:
+            fixture = self.make_release_repo(Path(scratch))
+            result = self.invoke(
+                ["check-source", "--root", str(fixture["root"]), "--tag", "v0.3.1"],
+                cwd=fixture["root"],
+            )
+            self.assert_ok(result)
+            source = json.loads(result.stdout)
+            self.assertEqual(source["version"], VERSION)
+            self.assertEqual(source["channel"], "stable")
+            self.assertEqual(source["ref"], fixture["ref"])
+            self.assertEqual(source["tree"], fixture["tree"])
+
+            lock_path = fixture["root"] / "Cargo.lock"
+            original_lock = lock_path.read_bytes()
+            lock_path.write_text("dirty\n", encoding="utf-8")
+            self.assert_failed(self.invoke(
+                ["check-source", "--root", str(fixture["root"]), "--tag", "v0.3.1"],
+                cwd=fixture["root"],
+            ))
+            self.assert_failed(self.invoke(
+                ["check-source", "--root", str(fixture["root"]), "--tag", "v0.3.1", "--allow-dirty"],
+                cwd=fixture["root"],
+            ))
+            lock_path.write_bytes(original_lock)
+            (fixture["root"] / "README.md").write_text("dirty notes\n", encoding="utf-8")
+            self.assert_failed(self.invoke(
+                ["check-source", "--root", str(fixture["root"]), "--tag", "v0.3.1"],
+                cwd=fixture["root"],
+            ))
+            self.assert_ok(self.invoke(
+                ["check-source", "--root", str(fixture["root"]), "--tag", "v0.3.1", "--allow-dirty"],
+                cwd=fixture["root"],
+            ))
+
+        with tempfile.TemporaryDirectory() as scratch:
+            fixture = self.make_release_repo(Path(scratch))
+            self.assert_failed(self.invoke(
+                ["check-source", "--root", str(fixture["root"]), "--tag", "v0.3.2"],
+                cwd=fixture["root"],
+            ))
+            self.assert_failed(self.invoke(
+                ["check-source", "--root", str(fixture["root"]), "--tag", "v0.3.1",
+                 "--ref", "0" * 40],
+                cwd=fixture["root"],
+            ))
+
+    def test_package_metadata_binds_tag_and_run_and_verify_rejects_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            fixture = self.make_release_repo(Path(scratch))
+            built = self.build(
+                fixture,
+                extra=[
+                    "--tag", "v0.3.1", "--run-id", "555", "--run-attempt", "2",
+                    "--output-dir", str(fixture["out"]),
+                ],
+            )
+            self.assert_ok(built)
+            archive = archive_path(fixture, TARGET_LINUX)
+            metadata = archive_metadata(archive)
+            self.assertEqual(metadata["tag"], "v0.3.1")
+            self.assertEqual(metadata["channel"], "stable")
+            self.assertEqual(metadata["run_id"], "555")
+            self.assertEqual(metadata["run_attempt"], "2")
+
+            self.assert_ok(self.verify(
+                fixture,
+                extra=["--tag", "v0.3.1", "--run-id", "555", "--run-attempt", "2"],
+            ))
+            self.assert_ok(self.verify(fixture))
+            self.assert_failed(self.verify(
+                fixture,
+                extra=["--tag", "v0.3.1", "--run-id", "556", "--run-attempt", "2"],
+            ))
+            self.assert_failed(self.verify(
+                fixture,
+                extra=["--tag", "v0.3.2", "--run-id", "555", "--run-attempt", "2"],
+            ))
+            tampered = build_fixture(Path(scratch) / "tampered")
+            shutil.copytree(fixture["root"], tampered["root"], dirs_exist_ok=True)
+            self.assert_failed(self.build(
+                tampered,
+                extra=["--tag", "v0.3.2", "--run-id", "555", "--run-attempt", "2"],
+            ))
+
+    def test_stable_provenance_and_publish_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            fixture = self.make_release_repo(Path(scratch))
+            layout = self.make_release_layout(fixture)
+            packages = sorted((layout["packages"]).iterdir())
+            archives = [path for path in packages if path.name.endswith((".tar.gz", ".zip"))]
+            gate_path, rc_path = write_stable_gate_fixture(
+                Path(scratch) / "gate", metadata=layout["metadata"], packages=archives
+            )
+            shutil.copytree(gate_path.parent, layout["run"] / "gate")
+            assets = Path(scratch) / "assets"
+            result = self.invoke(
+                [
+                    "provenance", "--root", str(fixture["root"]), "--tag", "v0.3.1",
+                    "--run-id", "12345", "--run-attempt", "1",
+                    "--packages-dir", str(layout["packages"]),
+                    "--receipts-dir", str(layout["receipts"]),
+                    "--matrix-dir", str(layout["matrix_dir"]),
+                    "--stable-gate", str(gate_path), "--rc-evidence", str(rc_path),
+                    "--assets-dir", str(assets),
+                ],
+                cwd=fixture["root"],
+            )
+            self.assert_ok(result)
+            provenance = json.loads(result.stdout)
+            self.assertEqual(provenance["channel"], "stable")
+            self.assertTrue(provenance["stable_gate"]["required"])
+            self.assertEqual(provenance["stable_gate"]["status"], "COMPLETE")
+            self.assertTrue((assets / "SHA256SUMS").is_file())
+            publish = self.invoke(
+                [
+                    "verify-publish", "--root", str(fixture["root"]), "--tag", "v0.3.1",
+                    "--run-id", "12345", "--run-attempt", "1",
+                    "--bundle-dir", str(assets), "--run-dir", str(layout["run"]),
+                ],
+                cwd=fixture["root"],
+            )
+            self.assert_ok(publish)
+            report = json.loads(publish.stdout)
+            self.assertEqual(report["status"], "COMPLETE")
+            self.assertFalse(report["prerelease"])
+
+            wrong_run = self.invoke(
+                [
+                    "verify-publish", "--root", str(fixture["root"]), "--tag", "v0.3.1",
+                    "--run-id", "12346", "--run-attempt", "1",
+                    "--bundle-dir", str(assets), "--run-dir", str(layout["run"]),
+                ],
+                cwd=fixture["root"],
+            )
+            self.assert_failed(wrong_run)
+
+            tampered = Path(scratch) / "bundle-tampered"
+            shutil.copytree(assets, tampered)
+            target = tampered / archive_path({"out": assets}, TARGET_LINUX).name
+            target.write_bytes(target.read_bytes() + b"tamper")
+            self.assert_failed(self.invoke(
+                [
+                    "verify-publish", "--root", str(fixture["root"]), "--tag", "v0.3.1",
+                    "--run-id", "12345", "--run-attempt", "1",
+                    "--bundle-dir", str(tampered), "--run-dir", str(layout["run"]),
+                ],
+                cwd=fixture["root"],
+            ))
+
+            missing_receipt = Path(scratch) / "run-missing"
+            shutil.copytree(layout["run"], missing_receipt)
+            for path in missing_receipt.rglob("native.json"):
+                if '"platform": "windows"' in path.read_text(encoding="utf-8"):
+                    path.unlink()
+            self.assert_failed(self.invoke(
+                [
+                    "verify-publish", "--root", str(fixture["root"]), "--tag", "v0.3.1",
+                    "--run-id", "12345", "--run-attempt", "1",
+                    "--bundle-dir", str(assets), "--run-dir", str(missing_receipt),
+                ],
+                cwd=fixture["root"],
+            ))
+
+    def test_beta_provenance_skips_stable_gate_and_stable_requires_it(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            fixture = self.make_release_repo(
+                Path(scratch), version="0.3.1-beta.1", tag="v0.3.1-beta.1"
+            )
+            layout = self.make_release_layout(fixture)
+            assets = Path(scratch) / "assets"
+            result = self.invoke(
+                [
+                    "provenance", "--root", str(fixture["root"]), "--tag", "v0.3.1-beta.1",
+                    "--run-id", "12345", "--run-attempt", "1",
+                    "--packages-dir", str(layout["packages"]),
+                    "--receipts-dir", str(layout["receipts"]),
+                    "--matrix-dir", str(layout["matrix_dir"]),
+                    "--assets-dir", str(assets),
+                ],
+                cwd=fixture["root"],
+            )
+            self.assert_ok(result)
+            provenance = json.loads(result.stdout)
+            self.assertEqual(provenance["channel"], "beta")
+            self.assertTrue(provenance["prerelease"])
+            self.assertFalse(provenance["stable_gate"]["required"])
+            self.assertEqual(provenance["stable_gate"]["status"], "NOT_REQUIRED")
+            self.assertFalse((assets / "stable-gate.json").exists())
+            publish = self.invoke(
+                [
+                    "verify-publish", "--root", str(fixture["root"]), "--tag", "v0.3.1-beta.1",
+                    "--run-id", "12345", "--run-attempt", "1",
+                    "--bundle-dir", str(assets), "--run-dir", str(layout["run"]),
+                ],
+                cwd=fixture["root"],
+            )
+            self.assert_ok(publish)
+            self.assertTrue(json.loads(publish.stdout)["prerelease"])
+
+        with tempfile.TemporaryDirectory() as scratch:
+            fixture = self.make_release_repo(Path(scratch))
+            layout = self.make_release_layout(fixture)
+            packages = sorted((layout["packages"]).iterdir())
+            archives = [path for path in packages if path.name.endswith((".tar.gz", ".zip"))]
+            gate_path, rc_path = write_stable_gate_fixture(
+                Path(scratch) / "gate", metadata=layout["metadata"], packages=archives
+            )
+            result = self.invoke(
+                [
+                    "provenance", "--root", str(fixture["root"]), "--tag", "v0.3.1",
+                    "--run-id", "12345", "--run-attempt", "1",
+                    "--packages-dir", str(layout["packages"]),
+                    "--receipts-dir", str(layout["receipts"]),
+                    "--matrix-dir", str(layout["matrix_dir"]),
+                    "--assets-dir", str(Path(scratch) / "stable-missing-gate"),
+                ],
+                cwd=fixture["root"],
+            )
+            self.assert_failed(result)
+            self.assertFalse((Path(scratch) / "stable-missing-gate").exists() and
+                             any((Path(scratch) / "stable-missing-gate").iterdir()))
+
+
+    def test_stable_gate_verifies_h09_soak_against_packages(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            fixture = self.make_release_repo(Path(scratch))
+            layout = self.make_release_layout(fixture)
+            metadata = layout["metadata"]
+            linux_sha = str(metadata["binary_sha256"])
+            platform_sha = {}
+            for archive in sorted(layout["packages"].glob("tinycorgi-*")):
+                if archive.name.endswith(".sha256"):
+                    continue
+                meta = archive_metadata(archive)
+                platform = {
+                    TARGET_LINUX: "linux",
+                    TARGET_WINDOWS: "windows",
+                    TARGET_MACOS: "macos",
+                }[str(meta["target"])]
+                platform_sha[platform] = str(meta["binary_sha256"])
+            soak = Path(scratch) / "soak-artifact"
+            rows = soak_rows(3, elapsed_end=28800)
+            write_soak_run(
+                soak / "soak" / "stage-28800", rows,
+                requested=28800, elapsed=28800.5, digest=linux_sha, previous=False,
+            )
+            write_soak_run(
+                soak / "soak" / "compat", soak_rows(3, elapsed_end=20),
+                requested=20, elapsed=20.5, digest=linux_sha, previous=True,
+            )
+            evidence = {
+                "schema": "tinycorgi.rc-evidence",
+                "schema_version": 1,
+                "source": {
+                    "version": metadata["version"],
+                    "ref": metadata["ref"],
+                    "tree": metadata["tree"],
+                    "platform_sha256": platform_sha,
+                },
+                "native_platforms": [
+                    {
+                        "platform": platform,
+                        "native": True,
+                        "version": metadata["version"],
+                        "ref": metadata["ref"],
+                        "tree": metadata["tree"],
+                        "binary_sha256": platform_sha[platform],
+                        "checks": {
+                            "cancel": True,
+                            "reclaim_after_client_loss": True,
+                            "lock_release": True,
+                            "upgrade_compat": True,
+                        },
+                    }
+                    for platform in ("linux", "windows", "macos")
+                ],
+                "soak": {
+                    "binary_sha256": linux_sha,
+                    "cycles": len(rows),
+                    "oom_kills": 0,
+                    "residual_work": False,
+                },
+            }
+            (soak / "rc-evidence.json").write_text(json.dumps(evidence), encoding="utf-8")
+            gate_dir = Path(scratch) / "gate"
+            result = self.invoke(
+                [
+                    "stable-gate", "--root", str(fixture["root"]),
+                    "--tag", "v0.3.1", "--ref", str(fixture["ref"]),
+                    "--tree", str(fixture["tree"]),
+                    "--packages-dir", str(layout["packages"]),
+                    "--soak-dir", str(soak),
+                    "--soak-run-id", "9001",
+                    "--run-id", "12345", "--run-attempt", "1",
+                    "--out-dir", str(gate_dir),
+                ],
+                cwd=fixture["root"],
+            )
+            self.assert_ok(result)
+            gate = json.loads(result.stdout)
+            self.assertEqual(gate["status"], "COMPLETE")
+            self.assertEqual(gate["platform_sha256"], platform_sha)
+            self.assertEqual(gate["soak_run_id"], "9001")
+            self.assertTrue((gate_dir / "stable-gate.json").is_file())
+            self.assertTrue((gate_dir / "rc-evidence.json").is_file())
+
+            evidence["soak"]["cycles"] = 99
+            (soak / "rc-evidence.json").write_text(json.dumps(evidence), encoding="utf-8")
+            failed = self.invoke(
+                [
+                    "stable-gate", "--root", str(fixture["root"]),
+                    "--tag", "v0.3.1", "--ref", str(fixture["ref"]),
+                    "--tree", str(fixture["tree"]),
+                    "--packages-dir", str(layout["packages"]),
+                    "--soak-dir", str(soak),
+                    "--soak-run-id", "9001",
+                    "--run-id", "12345", "--run-attempt", "1",
+                    "--out-dir", str(Path(scratch) / "gate-failed"),
+                ],
+                cwd=fixture["root"],
+            )
+            self.assert_failed(failed)
+
+    def test_native_verification_rejects_same_previous_version(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            fixture = build_fixture(Path(scratch))
+            previous = Path(scratch) / "old"
+            previous.write_bytes(b"previous version")
+            receipt = Path(scratch) / "result.json"
+            self.assert_ok(self.build(fixture))
+            args = package_release.build_parser().parse_args([
+                "verify", "--root", str(fixture["root"]), "--target", TARGET_LINUX,
+                "--output-dir", str(fixture["out"]), "--previous", str(previous),
+                "--receipt", str(receipt),
+            ])
+            digest = sha256_path(fixture["binary"])
+            native = {
+                "binary_sha256": digest,
+                "previous_sha256": sha256_path(previous),
+                "previous_version": VERSION,
+                "cleanup": dict(daemons_stopped=True, temp_removed=True, residual_work=False),
+                "version": VERSION,
+                "native": True,
+                "platform": "linux",
+                "checks": {
+                    "cancel": True,
+                    "reclaim_after_client_loss": True,
+                    "lock_release": True,
+                    "preset_profiles": True,
+                    "working_directory": True,
+                    "upgrade_compat": True,
+                },
+            }
+            real_run = subprocess.run
+
+            def run(command, **kwargs):
+                if "--receipt" not in command:
+                    return real_run(command, **kwargs)
+                Path(command[-1]).write_text(json.dumps(native), encoding="utf-8")
+
+            with (
+                patch.object(package_release, "detect_target", return_value=TARGET_LINUX),
+                patch.object(package_release.platform, "system", return_value="Linux"),
+                patch.object(subprocess, "run", side_effect=run),
+            ):
+                with self.assertRaises(package_release.PackagingError):
+                    package_release.verify_package(args)
+            self.assertFalse(receipt.exists())
 
 
 if __name__ == "__main__":

@@ -198,6 +198,8 @@ fn spawn_runner(
         .env("TINYCORGI_SESSION", session.as_str())
         .env("TINYCORGI_SESSION_ID", session.as_str())
         .env_remove("TINYCORGI_LEASE")
+        .env_remove("TINYCORGI_LEASE_OWNER_PID")
+        .env_remove("TINYCORGI_LEASE_OWNER_START")
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(stderr));

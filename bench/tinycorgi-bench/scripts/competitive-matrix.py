@@ -52,6 +52,28 @@ REQUIRED_JOBS = 2
 HISTORIES = ("cold", "warm")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
+INTERNAL_KEYS = frozenset({
+    "root", "cwd", "argv", "path", "host", "fixture_root", "binary_path",
+    "ticks_file", "stdout_path", "stderr_path", "repository_path",
+})
+PUBLIC_TOP_FIELDS = (
+    "schema_version", "status", "reasons", "minimum_rounds", "maximum_rounds",
+    "expected_rounds", "arms", "primary_arms", "reference_systems",
+    "pinned_binary_sha256",
+)
+PUBLIC_HISTORY_FIELDS = (
+    "history", "status", "reasons", "rounds", "requested_rounds", "replay",
+    "aa_gate", "paired", "arm_metrics", "latency_ms", "observations",
+    "queue_percentiles_ms", "fairness", "paired_per_job_gaps_ms",
+    "missing_telemetry", "binary_sha256", "coreslot_sha256", "scenario",
+    "fixture_digest", "sampling",
+)
+PATH_PATTERNS = (
+    re.compile(r"file://[^\s\"']+"),
+    re.compile(r"[A-Za-z]:\\[^\s\"']+"),
+    re.compile(r"\\\\[^\s\"']+"),
+    re.compile(r"(?<![A-Za-z0-9_:/])/(?:[A-Za-z0-9_.@+-]+/)*[A-Za-z0-9_.@+-]+"),
+)
 
 # Agent-queue is listed for scope visibility only.  It needs a systemd-managed
 # service and Linux cgroup delegation outside the hosted runner's unprivileged
@@ -78,6 +100,14 @@ def _is_number(value):
     if isinstance(value, float):
         return math.isfinite(value)
     return False
+
+
+def _number(value, minimum=0):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or value < minimum:
+        return None
+    return float(value)
 
 
 def _percentile(ordered, fraction):
@@ -242,6 +272,8 @@ def _telemetry(report, history, reasons, missing):
     scheduler_values = []
     fairness = {}
     missing_required = False
+    arm_metrics = {}
+    latency_metrics = {}
 
     for arm in arms:
         dispatch_values = []
@@ -350,6 +382,55 @@ def _telemetry(report, history, reasons, missing):
             "per_job": per_job,
             "job_duration_gap_ms": gap_summary,
             "finish_gap_ms": finish_gap_summary,
+        }
+
+        makespans = []
+        probe_fields = {
+            "p95_ms": [],
+            "p99_ms": [],
+            "service_p95_ms": [],
+            "lateness_p95_ms": [],
+            "max_ms": [],
+            "samples": [],
+            "scheduled": [],
+            "missed": [],
+        }
+        interactive = []
+        for entry in rounds:
+            row = entry.get("arms") if isinstance(entry, dict) else None
+            arm_record = row.get(arm) if isinstance(row, dict) else None
+            if not isinstance(arm_record, dict):
+                makespans.append(None)
+                interactive.append(None)
+                for values in probe_fields.values():
+                    values.append(None)
+                continue
+            makespans.append(_number(arm_record.get("makespan_ms")))
+            probe = arm_record.get("probe")
+            if not isinstance(probe, dict):
+                probe = {}
+            for field, values in probe_fields.items():
+                values.append(_number(probe.get(field)))
+            interactive.append(_number(arm_record.get("interactive_latency_ms")))
+        probe_summaries = {
+            field: _summary(values, f"arm.probe.{field}")
+            for field, values in probe_fields.items()
+        }
+        arm_metrics[arm] = {
+            "makespan_ms": _summary(makespans, "arm.makespan_ms"),
+            "probe": probe_summaries,
+            "interactive_latency_ms": _summary(
+                interactive, "arm.interactive_latency_ms"
+            ),
+        }
+        latency_metrics[arm] = {
+            "interactive_latency_p95_ms": probe_summaries["p95_ms"],
+            "probe_response_p95_ms": probe_summaries["p95_ms"],
+            "probe_response_p99_ms": probe_summaries["p99_ms"],
+            "probe_service_p95_ms": probe_summaries["service_p95_ms"],
+            "probe_lateness_p95_ms": probe_summaries["lateness_p95_ms"],
+            "probe_max_ms": probe_summaries["max_ms"],
+            "interactive_latency_ms": arm_metrics[arm]["interactive_latency_ms"],
         }
 
         if arm == "managed":
@@ -473,6 +554,11 @@ def _telemetry(report, history, reasons, missing):
                 )
         paired_per_job[other] = by_job
 
+    rows = [entry.get("arms") for entry in rounds if isinstance(entry, dict)]
+    try:
+        observations = competitive_score.observations(rows, arms)
+    except (KeyError, TypeError, ValueError):
+        observations = None
     return {
         "queue_percentiles_ms": {
             "managed_scheduler_request_to_grant": managed_scheduler,
@@ -481,6 +567,9 @@ def _telemetry(report, history, reasons, missing):
         },
         "fairness": fairness,
         "paired_per_job_gaps_ms": paired_per_job,
+        "arm_metrics": arm_metrics,
+        "latency_ms": latency_metrics,
+        "observations": observations,
     }, missing_required
 
 
@@ -526,6 +615,10 @@ def _validate_history(report, history, expected_rounds, expected_binary,
     status = report.get("status")
     if status not in ("COMPLETE", "INCOMPLETE"):
         _add_reason(reasons, f"invalid report status: {status!r}")
+        valid = False
+    interval = report.get("interval_ms")
+    if isinstance(interval, bool) or not isinstance(interval, int) or not 25 <= interval <= 1000:
+        _add_reason(reasons, f"invalid interval_ms: {interval!r}")
         valid = False
     if not isinstance(report.get("fixture"), dict):
         _add_reason(reasons, "missing fixture metadata")
@@ -574,6 +667,10 @@ def _summarize_history(history, directory, expected_rounds, expected_binary,
         "queue_percentiles_ms": None,
         "fairness": None,
         "paired_per_job_gaps_ms": None,
+        "arm_metrics": None,
+        "latency_ms": None,
+        "observations": None,
+        "sampling": None,
         "missing_telemetry": missing,
         "binary_sha256": None,
         "coreslot_sha256": None,
@@ -598,6 +695,13 @@ def _summarize_history(history, directory, expected_rounds, expected_binary,
     fixture = report.get("fixture")
     if isinstance(fixture, dict):
         summary["fixture_digest"] = fixture.get("digest")
+    summary["sampling"] = {
+        "interval_ms": report.get("interval_ms"),
+        "iterations": fixture.get("iterations") if isinstance(fixture, dict) else None,
+        "work_ms": fixture.get("work_ms") if isinstance(fixture, dict) else None,
+        "minimum_samples": competitive_score.MIN_SAMPLES,
+        "max_missed_fraction": 1 / competitive_score.MAX_MISSED_DIVISOR,
+    }
 
     validation_ok = _validate_history(
         report, history, expected_rounds, expected_binary, expected_coreslot,
@@ -844,6 +948,56 @@ def write_summary(path, summary):
         raise
 
 
+def _redact_paths(text):
+    redacted = text
+    for pattern in PATH_PATTERNS:
+        redacted = pattern.sub("<redacted-path>", redacted)
+    return redacted
+
+
+def _public_value(value):
+    if isinstance(value, dict):
+        return {
+            key: _public_value(item)
+            for key, item in value.items()
+            if key not in INTERNAL_KEYS
+        }
+    if isinstance(value, list):
+        return [_public_value(item) for item in value]
+    if isinstance(value, str):
+        return _redact_paths(value)
+    return value
+
+
+def public_summary(summary):
+    """Return an allowlisted, path-redacted view of a matrix summary."""
+    if not isinstance(summary, dict):
+        raise ValueError("summary must be a JSON object")
+    public = {
+        key: _public_value(summary[key])
+        for key in PUBLIC_TOP_FIELDS
+        if key in summary
+    }
+    public["anonymized"] = True
+    histories = {}
+    raw_histories = summary.get("histories")
+    if isinstance(raw_histories, dict):
+        for history in HISTORIES:
+            raw = raw_histories.get(history)
+            if not isinstance(raw, dict):
+                continue
+            entry = {
+                key: _public_value(raw[key])
+                for key in PUBLIC_HISTORY_FIELDS
+                if key in raw
+            }
+            histories[history] = entry
+    public["histories"] = histories
+    if "missing_telemetry" in summary:
+        public["missing_telemetry"] = _public_value(summary["missing_telemetry"])
+    return public
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -853,6 +1007,11 @@ def build_parser():
     summarize_parser.add_argument("--cold", type=Path, required=True)
     summarize_parser.add_argument("--warm", type=Path, required=True)
     summarize_parser.add_argument("--out", type=Path, required=True)
+    summarize_parser.add_argument(
+        "--public-out",
+        type=Path,
+        help="optional allowlisted, path-redacted summary output",
+    )
     summarize_parser.add_argument("--expected-rounds", type=int, required=True)
     summarize_parser.add_argument("--binary-sha256", required=True)
     summarize_parser.add_argument("--coreslot-sha256", required=True)
@@ -878,6 +1037,8 @@ def main(argv=None):
     )
     try:
         write_summary(args.out, summary)
+        if args.public_out is not None:
+            write_summary(args.public_out, public_summary(summary))
     except (OSError, ValueError) as error:
         print(f"INCOMPLETE {[str(error)[:MAX_REASON_CHARS]]}")
         return 3 if summary.get("status") != "COMPLETE" else 1

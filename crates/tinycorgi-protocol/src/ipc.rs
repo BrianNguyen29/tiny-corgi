@@ -163,6 +163,12 @@ pub enum ClientMsg {
         /// Peak read from cgroup v2 `memory.peak`, when available independently of fallback telemetry.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cgroup_peak_mb: Option<u64>,
+        /// Cumulative CPU time of the measured scope, in microseconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cpu_usage_usec: Option<u64>,
+        /// Whether the client confirmed cleanup of the tracked processes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reclaim_confirmed: Option<bool>,
         /// The client failed to establish the contained command after receiving a lease.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         launch_failed: bool,
@@ -212,6 +218,17 @@ pub enum ClientMsg {
     },
 }
 
+/// A request that cannot fit even when the managed pool is idle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdmissionBudget {
+    /// Minimum reservation respecting explicit concurrency.
+    pub needed_mb: u64,
+    /// Maximum achievable headroom under the host policy.
+    pub ceiling_mb: u64,
+    /// Largest feasible lower worker count, when one exists.
+    pub suggested_workers: Option<u32>,
+}
+
 /// Messages sent from `tinycorgi daemon` back to client executors/CLI/MCP.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -254,11 +271,14 @@ pub enum DaemonMsg {
         /// `true` if granted under emergency `W=1` bounded-wait degradation.
         degraded_mode: bool,
     },
-    /// Request rejected after exceeding bounded agent queue wait.
+    /// Request exceeded the queue deadline or cannot fit the host budget.
     Rejected {
+        /// Present only for infeasible reservations.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        budget: Option<AdmissionBudget>,
         /// Reason for rejection.
         reason: String,
-        /// Suggested exit code (`75` / `EX_TEMPFAIL`).
+        /// Suggested exit code (75 for a timeout, 78 for an infeasible budget).
         exit_code_suggestion: i32,
         /// Structured guidance for the caller or coding agent.
         agent_hint: String,

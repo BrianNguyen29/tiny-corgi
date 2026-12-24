@@ -4,6 +4,10 @@ name: Native staged soak
 on:
   workflow_dispatch:
     inputs:
+      ref:
+        description: Exact candidate commit SHA or tag ref to soak
+        required: true
+        type: string
       run_id:
         description: Release packaging run ID
         required: true
@@ -65,12 +69,14 @@ jobs:
       }}
     env:
       THROUGH: ${{ inputs.through }}
+      REF: ${{ inputs.ref }}
       BASELINE_REF: c41735d70fa22c47c1a1cf0f8a5fb90558abef77
       TC_BENCH_GUARD: '1'
       RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
+          ref: ${{ inputs.ref }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -136,15 +142,12 @@ jobs:
           BINARY_SHA: ${{ inputs.binary_sha256 }}
         run: |
           set -euo pipefail
-          test "${GITHUB_REF:-}" = "refs/heads/main"
-          test "${GITHUB_REF_TYPE:-}" = "branch"
+          test "$(git rev-parse --verify HEAD)" = "${REF:?}"
           [[ "$RUN_ID" =~ ^[0-9]+$ ]]
           [[ "$ARCHIVE_SHA" =~ ^[a-f0-9]{64}$ ]]
           [[ "$BINARY_SHA" =~ ^[a-f0-9]{64}$ ]]
-          sha="${GITHUB_SHA:?}"
+          sha="${REF:?}"
           test "$(git rev-parse --verify HEAD)" = "$sha"
-          origin_main="$(git rev-parse --verify refs/remotes/origin/main)"
-          test "$origin_main" = "$sha"
           run_path='.github/workflows/release.yml'
           jq_filter="select(.path == \"$run_path\""
           jq_filter+=' and .conclusion == "success") | .head_sha'
@@ -178,7 +181,7 @@ jobs:
           with open(sys.argv[1], encoding="utf-8") as stream:
               metadata = json.load(stream)
           if metadata.get("ref") != sys.argv[2]:
-              raise SystemExit("metadata ref does not match main SHA")
+              raise SystemExit("metadata ref does not match candidate SHA")
           if metadata.get("binary_sha256") != sys.argv[3]:
               raise SystemExit("metadata binary sha256 mismatch")
           if metadata.get("target") != "x86_64-unknown-linux-gnu":
@@ -192,7 +195,7 @@ jobs:
           version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
           python3 -B bench/tinycorgi-bench/scripts/release-evidence.py manifest \
             --binary "$CANDIDATE_BINARY" --platform linux --version "$version" \
-            --ref "$GITHUB_SHA" --tree "$(git rev-parse 'HEAD^{tree}')" \
+            --ref "$REF" --tree "$(git rev-parse 'HEAD^{tree}')" \
             --out evidence/benchmark-manifest.json
 
       - name: Build isolated baseline binary and run staged soak
@@ -249,7 +252,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: tinycorgi-native-soak-${{ github.sha }}-${{ inputs.through }}
+          name: tinycorgi-native-soak-${{ inputs.ref }}-${{ inputs.through }}
           path: |
             evidence/benchmark-manifest.json
             evidence/rc-evidence.json

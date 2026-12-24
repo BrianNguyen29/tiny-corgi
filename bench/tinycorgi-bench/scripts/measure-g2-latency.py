@@ -11,6 +11,54 @@ import subprocess
 import sys
 from pathlib import Path
 
+EXPECTED_RUNNERS = ('cargo', 'make', 'npm', 'uv')
+EXPECTED_PAIRS = 100
+
+
+def evaluate_report(report, verifier_returncode, expected_runners=EXPECTED_RUNNERS,
+                    expected_pairs=EXPECTED_PAIRS, launcher_requested=False):
+    rows = report.get('command_parity') if isinstance(report, dict) else None
+    rows = rows if isinstance(rows, list) else []
+    runners = [row.get('runner') for row in rows if isinstance(row, dict)]
+    launcher_status = (report.get('launcher_microbenchmark', {}).get('status')
+                       if isinstance(report, dict) else None)
+    coverage_complete = (
+        isinstance(report, dict)
+        and report.get('scope') == 'g2'
+        and len(rows) == len(expected_runners)
+        and sorted(runners) == sorted(expected_runners)
+        and len(set(runners)) == len(expected_runners)
+        and all(row.get('pairs') == expected_pairs for row in rows)
+        and (not launcher_requested or launcher_status == 'PASS')
+    )
+    complete = (
+        coverage_complete
+        and verifier_returncode == 0
+        and report.get('command_parity_status') == 'PASS'
+        and report.get('completeness', {}).get('status') == 'COMPLETE'
+        and report.get('behavior_status') == 'PASS'
+        and report.get('overhead_status') == 'PASS'
+        and report.get('full_matrix_status') == 'INCOMPLETE'
+        and all(
+            row.get('status') == 'PASS'
+            and row.get('behavior', {}).get('status') == 'PASS'
+            and row.get('overhead', {}).get('status') == 'PASS'
+            for row in rows
+        )
+    )
+    below_limit = complete and all(
+        row.get('behavior', {}).get('status') == 'PASS'
+        and row.get('overhead', {}).get('status') == 'PASS'
+        for row in rows
+    )
+    return {
+        'scope': report.get('scope') if isinstance(report, dict) else None,
+        'command_parity_status': report.get('command_parity_status') if isinstance(report, dict) else None,
+        'full_matrix_status': report.get('full_matrix_status') if isinstance(report, dict) else None,
+        'parity_and_samples_complete': complete,
+        'below_10ms': below_limit,
+    }
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -57,18 +105,21 @@ def main():
     subprocess.run([cli, 'shim', 'install', '--dir', shims], env=env, check=True)
     report = out / 'report.json'
     command = [sys.executable, Path(__file__).with_name('verify-shim-transparency.py'), manifest,
-               '--shims', shims, '--missing-socket', out / 'unused.sock', '--out', report, '--timeout', '30']
+               '--shims', shims, '--missing-socket', out / 'unused.sock', '--out', report,
+               '--timeout', '30', '--scope', 'g2']
     if args.windows_launcher:
         command.extend(['--windows-launcher', args.windows_launcher.resolve(strict=True)])
     measured = subprocess.run(command, env=env, check=False)
     try:
-        rows = json.loads(report.read_text(encoding='utf-8'))['command_parity']
-    except (OSError, ValueError, KeyError) as error:
+        report_data = json.loads(report.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as error:
         parser.exit(1, f'cannot read latency report (harness exit {measured.returncode}): {error}\n')
-    complete = len(rows) == 4 and all(row.get('pairs') == 100 for row in rows)
-    below_limit = complete and all(row['status'] == 'PASS' for row in rows)
-    print(json.dumps({'parity_and_samples_complete': complete, 'below_10ms': below_limit}))
-    return int(not complete or (os.name != 'nt' and not below_limit))
+    evaluation = evaluate_report(
+        report_data, measured.returncode, tuple(commands), 100, bool(args.windows_launcher))
+    print(json.dumps(evaluation))
+    if measured.returncode != 0:
+        return measured.returncode
+    return 0 if evaluation['parity_and_samples_complete'] and evaluation['below_10ms'] else 1
 
 
 if __name__ == '__main__':

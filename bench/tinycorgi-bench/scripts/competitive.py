@@ -396,9 +396,14 @@ def execute(args, report):
             arm = measure(name, ctx, args)
             row['arms'][name] = arm
             low.write_report(out, report)
+            probe_problems = competitive_score.probe_quality_problems(
+                arm.get('probe'), competitive_score.MIN_SAMPLES)
             if (not arm['verified'] or arm['residual'] or arm['oom_kills']
-                    or arm['success_count'] != low.JOB_COUNT or arm['timeouts']):
-                raise low.HarnessError(f'{name} failed safety or execution checks')
+                    or arm['success_count'] != low.JOB_COUNT or arm['timeouts']
+                    or probe_problems):
+                detail = f": {'; '.join(probe_problems)}" if probe_problems else ''
+                raise low.HarnessError(
+                    f'{name} failed safety or execution checks{detail}')
             bench_limits.check_host()
         if args.scenario == 'W4':
             direct = row['arms']['direct']['makespan_ms']
@@ -418,7 +423,7 @@ def build_parser():
                         help='W10 foreground workload (default true)')
     parser.add_argument('--trace-grants', action='store_true',
                         help='W9 record scheduler inputs at the second measured grant')
-    parser.add_argument('--iterations', type=int, default=10000000)
+    parser.add_argument('--iterations', type=int, default=200000000)
     parser.add_argument('--interval-ms', type=int, default=100)
     parser.add_argument('--settle-secs', type=int, default=3,
                         help='maximum time to wait for quiet memory and swap between arms')

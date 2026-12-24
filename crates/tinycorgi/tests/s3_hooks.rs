@@ -328,6 +328,10 @@ fn shell_hooks_report_a_shadowed_runner_but_allow_managed_and_lightweight_calls(
     let shadowed = std::env::join_paths([&real_dir, &shims]).expect("valid PATH");
     let managed = std::env::join_paths([&absent_runner, &shims, &real_dir]).expect("valid PATH");
     let socket = root.join("unavailable.sock");
+    let owner_pid = std::process::id().to_string();
+    let owner_start = tinycorgi_core::platform::process_start_time(std::process::id())
+        .expect("test start time")
+        .to_string();
 
     for (path, lease, command, warns) in [
         (&shadowed, "", "cargo test", true),
@@ -336,12 +340,16 @@ fn shell_hooks_report_a_shadowed_runner_but_allow_managed_and_lightweight_calls(
         (&shadowed, "", "cargo --version", false),
         (&shadowed, "", "echo cargo test", false),
     ] {
-        let env = [
+        let mut env = vec![
             ("HOME", root.as_os_str()),
             ("PATH", path.as_os_str()),
             ("TINYCORGI_LEASE", OsStr::new(lease)),
             ("TINYCORGI_SOCKET", socket.as_os_str()),
         ];
+        if !lease.is_empty() {
+            env.push(("TINYCORGI_LEASE_OWNER_PID", OsStr::new(&owner_pid)));
+            env.push(("TINYCORGI_LEASE_OWNER_START", OsStr::new(&owner_start)));
+        }
         let codex_payload =
             json!({"tool_name":"Bash", "tool_input":{"command":command}}).to_string();
         let codex = invoke(["hook", "codex-pre-tool-use"], Some(&codex_payload), &env);

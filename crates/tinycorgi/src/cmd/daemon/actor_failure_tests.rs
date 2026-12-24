@@ -320,6 +320,8 @@ fn pass_report(lease_id: LeaseId) -> ClientMsg {
         signal: None,
         peak_mb: None,
         cgroup_peak_mb: None,
+        cpu_usage_usec: None,
+        reclaim_confirmed: None,
         launch_failed: false,
         client_cancelled: false,
         deadline_cpu: None,

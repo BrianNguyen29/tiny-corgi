@@ -28,6 +28,16 @@ fn executable(path: &Path, script: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod fixture");
 }
 
+/// Marks this test process as the live managing ancestor for a nested shim command.
+fn inherit_lease(command: &mut Command, lease: &str) {
+    let pid = std::process::id();
+    let start = tinycorgi_core::platform::process_start_time(pid).expect("test start time");
+    command
+        .env("TINYCORGI_LEASE", lease)
+        .env("TINYCORGI_LEASE_OWNER_PID", pid.to_string())
+        .env("TINYCORGI_LEASE_OWNER_START", start.to_string());
+}
+
 #[test]
 fn shim_nested_lease_never_double_requests_daemon() {
     let sandbox = tempfile::TempDir::new().expect("sandbox");
@@ -40,17 +50,17 @@ fn shim_nested_lease_never_double_requests_daemon() {
         &real.join("cargo"),
         "#!/bin/sh\nprintf '%s:%s' \"$TINYCORGI_LEASE\" \"$2\"\nexit 42\n",
     );
-    let output = Command::new(shims.join("cargo"))
+    let mut command = Command::new(shims.join("cargo"));
+    command
         .args(["test", "argument with spaces"])
         .env(
             "PATH",
             std::env::join_paths([shims.clone(), real]).expect("fixture PATH"),
         )
         .env("TINYCORGI_SOCKET", root.join("missing.sock"))
-        .env("TINYCORGI_LEASE", "tc_parent")
-        .env_remove("TINYCORGI_SHIM_DEPTH")
-        .output()
-        .expect("run linked cargo");
+        .env_remove("TINYCORGI_SHIM_DEPTH");
+    inherit_lease(&mut command, "tc_parent");
+    let output = command.output().expect("run linked cargo");
     assert_eq!(output.status.code(), Some(42));
     assert_eq!(output.stdout, b"tc_parent:argument with spaces");
     assert_eq!(output.stderr, b"");
@@ -79,19 +89,19 @@ fn nested_direct_runner_inherits_workers_without_overriding_explicit_flags() {
         ),
         (vec!["version"], "tc_parent\nversion\n"),
     ] {
-        let output = Command::new(shims.join("go"))
+        let mut command = Command::new(shims.join("go"));
+        command
             .args(args)
             .env(
                 "PATH",
                 std::env::join_paths([&shims, &real]).expect("fixture PATH"),
             )
             .env("TINYCORGI_SOCKET", root.join("missing.sock"))
-            .env("TINYCORGI_LEASE", "tc_parent")
             .env("TINYCORGI_WORKERS", "3")
             .env_remove("TINYCORGI_SHIM_DEPTH")
-            .env_remove("GOFLAGS")
-            .output()
-            .expect("run nested Go shim");
+            .env_remove("GOFLAGS");
+        inherit_lease(&mut command, "tc_parent");
+        let output = command.output().expect("run nested Go shim");
         assert_eq!(output.status.code(), Some(42));
         assert_eq!(output.stdout, expected.as_bytes());
         assert_eq!(output.stderr, b"");
@@ -114,19 +124,19 @@ fn nested_pytest_bounds_explicit_auto_without_injecting_xdist() {
         (vec!["tests"], "unset\ntests\n"),
         (vec!["-n", "auto", "tests"], "3\n-n\nauto\ntests\n"),
     ] {
-        let output = Command::new(shims.join("pytest"))
+        let mut command = Command::new(shims.join("pytest"));
+        command
             .args(args)
             .env(
                 "PATH",
                 std::env::join_paths([&shims, &real]).expect("fixture PATH"),
             )
             .env("TINYCORGI_SOCKET", root.join("missing.sock"))
-            .env("TINYCORGI_LEASE", "tc_parent")
             .env("TINYCORGI_WORKERS", "3")
             .env_remove("TINYCORGI_SHIM_DEPTH")
-            .env_remove("PYTEST_XDIST_AUTO_NUM_WORKERS")
-            .output()
-            .expect("run nested Pytest shim");
+            .env_remove("PYTEST_XDIST_AUTO_NUM_WORKERS");
+        inherit_lease(&mut command, "tc_parent");
+        let output = command.output().expect("run nested Pytest shim");
         assert!(output.status.success());
         assert_eq!(output.stdout, expected.as_bytes());
         assert_eq!(output.stderr, b"");
@@ -149,7 +159,8 @@ fn entrypoint_shim_passes_through_queries_and_nested_commands() {
         (["install", "package"], "", ":install:package"),
         (["run", "test"], "tc_parent", "tc_parent:run:test"),
     ] {
-        let output = Command::new(shims.join("npm"))
+        let mut command = Command::new(shims.join("npm"));
+        command
             .args(args)
             .env(
                 "PATH",
@@ -157,16 +168,63 @@ fn entrypoint_shim_passes_through_queries_and_nested_commands() {
             )
             .env("TINYCORGI_SOCKET", sandbox.path().join("missing.sock"))
             .env("TINYCORGI_DISABLE_AUTOSTART", "1")
-            .env("TINYCORGI_LEASE", lease)
-            .env_remove("TINYCORGI_SHIM_DEPTH")
-            .output()
-            .expect("invoke npm shim");
+            .env_remove("TINYCORGI_SHIM_DEPTH");
+        inherit_lease(&mut command, lease);
+        let output = command.output().expect("invoke npm shim");
         assert_eq!(output.status.code(), Some(19));
         assert_eq!(output.stdout, expected.as_bytes());
         assert_eq!(output.stderr, b"");
     }
 }
 
+#[test]
+fn stale_inherited_lease_does_not_bypass_shim_scheduling() {
+    let sandbox = tempfile::TempDir::new().expect("sandbox");
+    let root = sandbox.path();
+    let shims = root.join("shims");
+    let real = root.join("real");
+    fs::create_dir(&real).expect("real runner directory");
+    install(&shims);
+    executable(
+        &real.join("cargo"),
+        "#!/bin/sh\nprintf '%s' \"$TINYCORGI_LEASE\"\nexit 42\n",
+    );
+    let config = root.join("config");
+    fs::create_dir_all(config.join("tinycorgi")).expect("config directory");
+    fs::write(
+        config.join("tinycorgi/config.toml"),
+        "[policy]\non_daemon_unavailable = 'fail'\n",
+    )
+    .expect("fail-closed config");
+    let output = Command::new(shims.join("cargo"))
+        .args(["test"])
+        .env(
+            "PATH",
+            std::env::join_paths([shims.clone(), real]).expect("fixture PATH"),
+        )
+        .env("TINYCORGI_SOCKET", root.join("missing.sock"))
+        .env("TINYCORGI_DISABLE_AUTOSTART", "1")
+        .env("XDG_CONFIG_HOME", &config)
+        .env("HOME", root)
+        .env("TINYCORGI_LEASE", "tc_stale_env")
+        .env_remove("TINYCORGI_LEASE_OWNER_PID")
+        .env_remove("TINYCORGI_LEASE_OWNER_START")
+        .env_remove("TINYCORGI_SHIM_DEPTH")
+        .output()
+        .expect("run stale shim");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stale env must not bypass scheduling: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("fail-closed"),
+        "missing fail-closed diagnostic: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
 #[test]
 fn host_config_controls_python_shim_installation() {
     let sandbox = tempfile::TempDir::new().expect("sandbox");

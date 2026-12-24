@@ -13,7 +13,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tinycorgi_core::ipc::send_and_recv;
 use tinycorgi_core::platform::current_backend;
-use tinycorgi_protocol::{ClientMsg, DaemonMsg, HostConfig, LeaseId};
+use tinycorgi_protocol::{ClientMsg, DaemonMsg, HostConfig};
 
 #[cfg(any(unix, windows))]
 use crate::cmd::shim::{first_runner_on_path, managed_origin, owned_shim};
@@ -248,14 +248,9 @@ fn unmanaged_runner(
     })
 }
 
-/// Whether an inherited lease id marks the shell command as already managed by an outer run.
-fn inherited_managed_lease(raw: Option<&str>) -> bool {
-    raw.and_then(|id| LeaseId::try_new(id).ok()).is_some()
-}
-
-/// Whether the current hook inherits a syntactically valid outer lease, as shims do.
+/// Whether the current hook inherits a validated outer lease, as shims do.
 fn host_inherited_managed_lease() -> bool {
-    inherited_managed_lease(std::env::var("TINYCORGI_LEASE").ok().as_deref())
+    crate::executor::inherited_lease::inherited_lease().is_some()
 }
 
 /// Check the inherited PATH when its entries resolve independently of the tool's cwd.
@@ -578,11 +573,12 @@ mod tests {
     }
 
     #[test]
-    fn an_inherited_valid_lease_marks_the_shell_command_as_managed() {
-        assert!(inherited_managed_lease(Some("tc_01J8Z9K4M2")));
-        assert!(!inherited_managed_lease(Some("not a lease")));
-        assert!(!inherited_managed_lease(Some("")));
-        assert!(!inherited_managed_lease(None));
+    fn inherited_lease_validation_is_shared_with_the_executor() {
+        let parse = crate::executor::inherited_lease::lease_id_from_value;
+        assert!(parse(Some("tc_01J8Z9K4M2")).is_some());
+        assert!(parse(Some("not a lease")).is_none());
+        assert!(parse(Some("")).is_none());
+        assert!(parse(None).is_none());
     }
 
     #[test]

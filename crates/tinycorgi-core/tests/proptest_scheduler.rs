@@ -420,3 +420,158 @@ proptest! {
         prop_assert!(heavy_granted, "feasible heavy job starved");
     }
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 512,
+        ..ProptestConfig::default()
+    })]
+
+    /// Impossible heads are rejected with structured budget before drain, removed from their
+    /// session queue, and let both same-session and other-session followers progress.
+    #[test]
+    fn prop_impossible_head_rejected_before_drain_and_followers_progress(
+        total_mb in prop::sample::select(vec![4096u64, 8192, 16_384, 32_768]),
+        bounded in any::<bool>(),
+        explicit in prop::option::of(1u32..=4),
+    ) {
+        let cfg = HostConfig::default();
+        let mut state = SchedulerState::new(HostPressureSample {
+            mem_total_mb: total_mb,
+            mem_available_mb: total_mb,
+            logical_cores: 8,
+            psi_memory_some_avg10: Some(0.5),
+            psi_memory_full_avg10: Some(0.0),
+            windows_commit_pct: None,
+            mac_pressure_level: None,
+        });
+        let origin = if bounded {
+            IngressOrigin::DirectShim
+        } else {
+            IngressOrigin::CliRun
+        };
+        let request = |request_id: u64, session: &str, base_mb: f64, explicit_workers| {
+            QueuedRequest {
+                request_id,
+                session_id: SessionId::try_new(session).expect("sid"),
+                fingerprint: Fingerprint {
+                    repo_id: "repo".into(),
+                    runner: "cargo".into(),
+                    subcommand: "test".into(),
+                    normalized_target: "all".into(),
+                },
+                priority: Priority::Normal,
+                explicit_workers,
+                max_workers_cap: 4,
+                memory_model: MemoryModel {
+                    base_mb,
+                    per_worker_mb: 0.0,
+                    is_cold_start: false,
+                    is_generic_cold_start: false,
+                    sample_count: 5,
+                },
+                locks: Vec::new(),
+                origin,
+                deadline_sec: 900,
+                enqueued_at: Duration::ZERO,
+                generic_probe_match: false,
+                last_wait_reason: None,
+            }
+        };
+        state.enqueue(request(1, "blocked", total_mb as f64, explicit));
+        state.enqueue(request(2, "blocked", 64.0, Some(1)));
+        state.enqueue(request(3, "other", 64.0, Some(1)));
+
+        let decisions = decide(&mut state, &cfg, Duration::ZERO);
+        let mut rejected_budget = None;
+        let mut granted = HashSet::new();
+        for decision in &decisions {
+            match decision {
+                ScheduleDecision::Reject {
+                    request_id,
+                    reason,
+                    budget,
+                    ..
+                } => {
+                    prop_assert_eq!(*request_id, 1, "only the impossible head may be rejected");
+                    prop_assert!(reason.starts_with("code=infeasible_memory;"));
+                    let budget = budget
+                        .as_ref()
+                        .expect("impossible rejection carries a structured budget");
+                    prop_assert!(budget.needed_mb > budget.ceiling_mb);
+                    rejected_budget = Some(*budget);
+                }
+                ScheduleDecision::Grant { request_id, .. } => {
+                    granted.insert(*request_id);
+                }
+                ScheduleDecision::UpdateWait { .. } => {}
+            }
+        }
+        prop_assert!(rejected_budget.is_some());
+        prop_assert_eq!(state.drain_target, None);
+        prop_assert!(
+            !state
+                .session_queues
+                .values()
+                .any(|queue| queue.iter().any(|req| req.request_id == 1))
+        );
+        prop_assert!(granted.contains(&2), "same-session follower must progress");
+        prop_assert!(granted.contains(&3), "other session must progress");
+    }
+
+    /// Unknown host memory and temporarily low available RAM never trigger an immediate
+    /// impossibility rejection for a request that fits the known host ceiling.
+    #[test]
+    fn prop_unknown_host_and_low_ram_never_false_reject(
+        total_zero in any::<bool>(),
+        avail_mb in 0u64..=16_384,
+        base_mb in 64u64..=8000,
+        explicit in prop::option::of(1u32..=4),
+    ) {
+        let cfg = HostConfig::default();
+        let total_mb = if total_zero { 0 } else { 16_384 };
+        let mut state = SchedulerState::new(HostPressureSample {
+            mem_total_mb: total_mb,
+            mem_available_mb: avail_mb,
+            logical_cores: 8,
+            psi_memory_some_avg10: Some(0.5),
+            psi_memory_full_avg10: Some(0.0),
+            windows_commit_pct: None,
+            mac_pressure_level: None,
+        });
+        state.enqueue(QueuedRequest {
+            request_id: 1,
+            session_id: SessionId::try_new("low-ram").expect("sid"),
+            fingerprint: Fingerprint {
+                repo_id: "repo".into(),
+                runner: "pytest".into(),
+                subcommand: "run".into(),
+                normalized_target: "all".into(),
+            },
+            priority: Priority::Normal,
+            explicit_workers: explicit,
+            max_workers_cap: 8,
+            memory_model: MemoryModel {
+                base_mb: base_mb as f64,
+                per_worker_mb: 0.0,
+                is_cold_start: false,
+                is_generic_cold_start: false,
+                sample_count: 5,
+            },
+            locks: Vec::new(),
+            origin: IngressOrigin::DirectShim,
+            deadline_sec: 900,
+            enqueued_at: Duration::ZERO,
+            generic_probe_match: false,
+            last_wait_reason: None,
+        });
+        let decisions = decide(&mut state, &cfg, Duration::ZERO);
+        prop_assert!(
+            decisions.iter().all(|decision| !matches!(
+                decision,
+                ScheduleDecision::Reject { request_id: 1, .. }
+            )),
+            "unexpected false reject: {decisions:?}"
+        );
+    }
+}

@@ -2,7 +2,7 @@
 """Measure the low-core admission trade-off between presets and a private daemon.
 
 Five arms run the same two commands. The default uses two generated Cargo fixtures.
-The workspace and mixed modes also use tests from this checkout.
+Workspace mode uses checkout tests. Mixed modes pair Cargo with generated Python or Go tests.
 
   direct           runner defaults, both commands released together (unmanaged baseline)
   preset           worker count and command slots taken from `tinycorgi preset --json`
@@ -152,6 +152,23 @@ default_max_workers = 2
 [policy]
 on_daemon_unavailable = "fail"
 """
+
+
+def _python_fixture_test(iterations):
+    """Builds a deterministic Python checksum test for the mixed workload."""
+    units = max(10_000, min(1_000_000, (iterations or 10_000_000) // 100))
+    state = 1
+    mask = (1 << 64) - 1
+    for _ in range(units):
+        state = (state * 6364136223846793005 + 1442695040888963407) & mask
+    return f"""def test_checksum():
+    state = 1
+    mask = (1 << 64) - 1
+    for _ in range({units}):
+        state = (state * 6364136223846793005 + 1442695040888963407) & mask
+    assert state == {state}
+"""
+
 
 TEST_RESULT = re.compile(r"test result: (ok|FAILED)\. (\d+) passed; (\d+) failed")
 
@@ -873,8 +890,13 @@ func TestChecksum(t *testing.T) {
 """)
         crates.append({'name': 'go-checksum', 'cwd': str(module), 'runner': 'go'})
     if mixed:
-        crates.append({"name": "audit-docs", "cwd": str(Path(__file__).resolve().parents[3]),
-                       "runner": "pytest"})
+        module = fixture / "python"
+        module.mkdir()
+        (module / "test_checksum.py").write_text(
+            _python_fixture_test(iterations), encoding="utf-8"
+        )
+        crates.append({"name": "python-checksum", "cwd": str(module),
+                       "runner": "pytest", "args": ["test_checksum.py"]})
     return {"root": str(fixture), "work_ms": work_ms,
             "digest": fixture_digest(fixture), "iterations": iterations, "crates": crates}
 
@@ -947,7 +969,7 @@ def job_commands(fixture, workers):
         if crate.get("runner") == "pytest":
             commands.append({"label": crate["name"], "cwd": crate["cwd"],
                              "argv": ["pytest", "-q", "-p", "no:cacheprovider",
-                                      "--color=no", "scripts/test_audit_docs.py"]})
+                                      "--color=no", *crate.get("args", [])]})
             continue
         argv = ["cargo", "test", *crate.get("args", [])]
         if workers:
@@ -2368,7 +2390,7 @@ def build_parser():
     workloads = parser.add_mutually_exclusive_group()
     workloads.add_argument('--mixed-go', action='store_true', help='run Cargo alongside an offline Go checksum test')
     workloads.add_argument("--workspace-tests", action="store_true", help="run two real TinyCorgi test suites")
-    workloads.add_argument("--mixed", action="store_true", help="run Cargo alongside pytest on the docs audit suite")
+    workloads.add_argument("--mixed", action="store_true", help="run Cargo alongside a generated deterministic pytest checksum")
     parser.add_argument("--dry-run", action="store_true",
                         help="write the fixture and plan without launching jobs")
     return parser

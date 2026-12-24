@@ -10,7 +10,6 @@ use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::Context;
 use tinycorgi_core::adapters::{
     AdapterCapabilities, InspectedCommand, RunnerKind, inspect_command,
     probe_pytest_xdist_available, shape_command,
@@ -19,9 +18,7 @@ use tinycorgi_core::config_loader::{RepoHintsLoad, load_repo_hints, select_clamp
 use tinycorgi_core::fingerprint::{
     build_fingerprint, git_worktree_is_clean, resolve_git_tree_hash, resolve_repo_id,
 };
-use tinycorgi_core::ipc::{
-    IpcError, LocalIpcStream, connect_local_verified, read_frame, send_and_recv, write_frame,
-};
+use tinycorgi_core::ipc::{IpcError, LocalIpcStream, connect_local_verified, write_frame};
 use tinycorgi_core::locks::normalize_lock_keys;
 #[cfg(target_os = "macos")]
 use tinycorgi_core::platform::PlatformError;
@@ -31,9 +28,9 @@ use tinycorgi_core::platform::{
 };
 use tinycorgi_core::session::resolve_session;
 use tinycorgi_protocol::{
-    ClampedProfileHints, ClientMsg, ContainmentHandle, DaemonMsg, DeadlineCpuWindow,
-    DiagnosisPayload, Fingerprint, HostConfig, IngressOrigin, LeaseId, LockKey, Priority,
-    SessionId, UnavailablePolicy,
+    ClampedProfileHints, ClientMsg, ContainmentHandle, DeadlineCpuWindow, DiagnosisPayload,
+    Fingerprint, HostConfig, IngressOrigin, LeaseId, LockKey, Priority, SessionId,
+    UnavailablePolicy,
 };
 use tokio::process::Command;
 use tokio::time::timeout;
@@ -41,12 +38,18 @@ use tokio::time::timeout;
 use crate::config::{load_host_config, resolve_socket_path};
 
 mod diagnostic_capture;
+pub(crate) mod inherited_lease;
 mod job_trace;
+mod negotiation;
 mod reporting;
 mod retry;
 mod supervision;
 use diagnostic_capture::DiagnosticCapture;
+use inherited_lease::annotate_workload_env;
 use job_trace::JobTrace;
+#[cfg(test)]
+use negotiation::merge_queue_deadline;
+use negotiation::wait_for_lease_grant;
 use reporting::{report_completed_job, report_launch_failed};
 use retry::{RetryInputs, RetryPlan, plan_retry};
 use supervision::supervise_child;
@@ -100,9 +103,11 @@ pub struct ExecutionRequest {
 
 /// Executes a command under daemon scheduling and containment, failing open on outage.
 pub async fn execute_managed_command(req: ExecutionRequest) -> anyhow::Result<i32> {
-    // INV-07: Nested command already running inside a parent tinycorgi lease passes straight through.
-    if std::env::var("TINYCORGI_LEASE").is_ok_and(|id| LeaseId::try_new(id).is_ok()) {
-        return run_unmanaged(&req).await;
+    // INV-07: A valid inherited lease from a live managed ancestor or containment passes
+    // straight through. Stale or unrelated environment values keep normal scheduling and
+    // daemon fail-policy handling; detached jobs always require their own daemon lease.
+    if req.job_dir.is_none() && inherited_lease::inherited_lease().is_some() {
+        return run_unmanaged(&req, true).await;
     }
 
     let mut trace = JobTrace::path_from_env().map(JobTrace::at_path);
@@ -212,7 +217,7 @@ async fn handle_daemon_unavailable(
                 "[tinycorgi] warning: daemon unavailable within {}s; executing unmanaged fail-open",
                 AUTOSTART_DEADLINE.as_secs()
             );
-            run_unmanaged(req).await
+            run_unmanaged(req, false).await
         }
         UnavailablePolicy::Fail => {
             eprintln!("[tinycorgi] error: daemon unavailable and policy is fail-closed");
@@ -533,6 +538,7 @@ async fn resolve_attempt_grant(
             exit_code_suggestion,
             agent_hint,
             diagnosis_id,
+            ..
         }) => {
             let exit_code = print_rejection(
                 &reason,
@@ -792,8 +798,15 @@ async fn run_granted_attempt(
         trace.mark_cleanup_finished();
     }
     let tails = capture.finish(cleanup_confirmed).await;
-    let retry_diagnosis =
-        report_completed_job(active_stream, &reannounce_ctx, &summary, &stats, tails).await;
+    let retry_diagnosis = report_completed_job(
+        active_stream,
+        &reannounce_ctx,
+        &summary,
+        &stats,
+        cleanup_confirmed,
+        tails,
+    )
+    .await;
 
     let exit_code = exit_code_from_summary(&summary);
     if let Some(trace) = trace.take() {
@@ -867,6 +880,8 @@ fn build_prepared_invocation(
         }
         env_overrides
     };
+    let mut env_overrides = env_overrides;
+    annotate_workload_env(&mut env_overrides);
     let (program, args, raw_arg) = match req.launch {
         LaunchMode::Direct => (req.program.clone(), shaped.args, None),
         #[cfg(windows)]
@@ -934,159 +949,6 @@ fn print_rejection(
         trace.finish(exit_code, &ContainmentStats::default());
     }
     exit_code
-}
-
-#[allow(clippy::too_many_lines)]
-async fn wait_for_lease_grant(
-    stream: &mut LocalIpcStream,
-    request: &ClientMsg,
-    trace: &mut Option<JobTrace>,
-    queue_limit: Option<Duration>,
-) -> Result<LeaseNegotiation, NegotiationError> {
-    let requested_at = Instant::now();
-    let mut queue_deadline = queue_limit.map(|limit| requested_at + limit);
-    let first_reply = timeout(DAEMON_RESPONSE_TIMEOUT, send_and_recv(stream, request))
-        .await
-        .context("timed out waiting for the first lease reply")
-        .and_then(|reply| reply.context("requesting a lease"))
-        .map_err(NegotiationError::Unavailable)?;
-    let mut reply = first_reply;
-    let mut printed_wait = false;
-    loop {
-        match reply {
-            DaemonMsg::Queued {
-                position,
-                reason,
-                headroom_mb,
-                queue_remaining_ms,
-                ..
-            } => {
-                queue_deadline =
-                    merge_queue_deadline(queue_deadline, Instant::now(), queue_remaining_ms);
-                if !printed_wait {
-                    eprintln!(
-                        "[tinycorgi] queued at position {position} ({reason}, headroom {headroom_mb} MiB) · tinycorgi status --session"
-                    );
-                    printed_wait = true;
-                }
-                if let Some(trace) = trace.as_mut() {
-                    trace.observe_queue_reason(&reason);
-                }
-            }
-            DaemonMsg::Granted {
-                lease_id,
-                allocated_workers,
-                reservation_mb,
-                memory_high_mb,
-                memory_max_mb,
-                cpu_weight,
-                deadline_sec,
-                ..
-            } => {
-                if printed_wait {
-                    eprintln!(
-                        "[tinycorgi] granted {lease_id} after {:.1}s · {allocated_workers} workers · {reservation_mb} MiB reserved",
-                        requested_at.elapsed().as_secs_f64()
-                    );
-                }
-                if let Some(trace) = trace.as_mut() {
-                    trace.mark_granted(&lease_id, allocated_workers);
-                }
-                return Ok(LeaseNegotiation::Granted(GrantedLease {
-                    lease_id,
-                    allocated_workers,
-                    reservation_mb,
-                    memory_high_mb,
-                    memory_max_mb,
-                    cpu_weight,
-                    deadline_sec,
-                }));
-            }
-            DaemonMsg::Rejected {
-                reason,
-                exit_code_suggestion,
-                agent_hint,
-                diagnosis_id,
-            } => {
-                return Ok(LeaseNegotiation::Rejected {
-                    reason,
-                    exit_code_suggestion,
-                    agent_hint,
-                    diagnosis_id,
-                });
-            }
-            unexpected => {
-                return Err(NegotiationError::QueueDisconnected(anyhow::anyhow!(
-                    "unexpected lease reply: {unexpected:?}"
-                )));
-            }
-        }
-        let notice_wait = match queue_deadline {
-            Some(deadline) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    if let Some(rejection) = read_terminal_rejection(stream).await {
-                        return Ok(rejection);
-                    }
-                    return Err(NegotiationError::QueueDisconnected(anyhow::anyhow!(
-                        "retry queue window closed before a grant"
-                    )));
-                }
-                remaining.min(QUEUE_NOTICE_TIMEOUT)
-            }
-            None => QUEUE_NOTICE_TIMEOUT,
-        };
-        reply = match timeout(notice_wait, read_frame(stream)).await {
-            Ok(result) => result
-                .context("reading a queue update")
-                .map_err(NegotiationError::QueueDisconnected)?,
-            Err(_) if queue_deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
-                if let Some(rejection) = read_terminal_rejection(stream).await {
-                    return Ok(rejection);
-                }
-                return Err(NegotiationError::QueueDisconnected(anyhow::anyhow!(
-                    "retry queue window closed before a grant"
-                )));
-            }
-            Err(_) => {
-                return Err(NegotiationError::QueueDisconnected(anyhow::anyhow!(
-                    "timed out waiting for a queue update"
-                )));
-            }
-        };
-    }
-}
-
-async fn read_terminal_rejection(stream: &mut LocalIpcStream) -> Option<LeaseNegotiation> {
-    match timeout(QUEUE_TERMINAL_REPLY_GRACE, read_frame(stream)).await {
-        Ok(Ok(DaemonMsg::Rejected {
-            reason,
-            exit_code_suggestion,
-            agent_hint,
-            diagnosis_id,
-        })) => Some(LeaseNegotiation::Rejected {
-            reason,
-            exit_code_suggestion,
-            agent_hint,
-            diagnosis_id,
-        }),
-        _ => None,
-    }
-}
-
-fn merge_queue_deadline(
-    current: Option<Instant>,
-    received_at: Instant,
-    remaining_ms: Option<u64>,
-) -> Option<Instant> {
-    let server_deadline = remaining_ms
-        .and_then(|remaining| received_at.checked_add(Duration::from_millis(remaining)));
-    match (current, server_deadline) {
-        (Some(current), Some(server)) => Some(current.min(server)),
-        (Some(current), None) => Some(current),
-        (None, Some(server)) => Some(server),
-        (None, None) => None,
-    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1282,7 +1144,7 @@ fn spawn_detached_daemon(socket_path: &Path, config_path: Option<&Path>) -> anyh
     Ok(())
 }
 
-async fn run_unmanaged(req: &ExecutionRequest) -> anyhow::Result<i32> {
+async fn run_unmanaged(req: &ExecutionRequest, inherited_passthrough: bool) -> anyhow::Result<i32> {
     #[cfg(any(unix, windows))]
     if let Some(depth) = req.shim_depth {
         return Ok(crate::cmd::shim::exec_runner(
@@ -1292,14 +1154,24 @@ async fn run_unmanaged(req: &ExecutionRequest) -> anyhow::Result<i32> {
             depth,
         ));
     }
-    let status = Command::new(&req.program)
+    let mut command = Command::new(&req.program);
+    command
         .args(&req.raw_args)
         .current_dir(&req.cwd)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .await;
+        .stderr(Stdio::inherit());
+    if !inherited_passthrough {
+        for key in [
+            inherited_lease::LEASE_ENV,
+            inherited_lease::WORKERS_ENV,
+            inherited_lease::OWNER_PID_ENV,
+            inherited_lease::OWNER_START_ENV,
+        ] {
+            command.env_remove(key);
+        }
+    }
+    let status = command.status().await;
 
     match status {
         Ok(st) => Ok(exit_code_from_std_status(st)),

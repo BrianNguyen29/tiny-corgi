@@ -10,10 +10,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use clap::Args;
-use tinycorgi_core::diagnostics::{log_evidence, redact_secrets};
-use tinycorgi_core::estimator::{
-    HistoricalRunSample, MEMORY_SAFETY_FACTOR, MemoryModel, historical_p90_at,
-};
+use tinycorgi_core::diagnostics::redact_secrets;
+use tinycorgi_core::estimator::{HistoricalRunSample, MEMORY_SAFETY_FACTOR, MemoryModel};
 use tinycorgi_core::platform::{PlatformBackend, PlatformError, current_backend};
 use tinycorgi_core::scheduler::{
     HostPressureSample, QueuedRequest, ScheduleDecision, SchedulerState, decide,
@@ -32,6 +30,7 @@ use tokio::time::Instant;
 use crate::config::{load_host_config, resolve_socket_path};
 
 mod connection;
+mod diagnosis;
 mod persistence;
 use connection::handle_client_connection;
 mod reservation_shadow;
@@ -394,6 +393,8 @@ struct ReportPayload {
     launch_failed: bool,
     client_cancelled: bool,
     deadline_cpu: Option<tinycorgi_protocol::DeadlineCpuWindow>,
+    cpu_usage_usec: Option<u64>,
+    reclaim_confirmed: Option<bool>,
     verified_git_tree_hash: Option<String>,
     cgroup_oom_kills: u64,
     cgroup_memory_high_events: u64,
@@ -428,6 +429,7 @@ struct ActiveMeta {
     raw_command: Vec<String>,
     explicit_workers: Option<u32>,
     retried: bool,
+    granted_mb: Option<u64>,
     memory_max_mb: Option<u64>,
     handle: Option<ContainmentHandle>,
     #[cfg(target_os = "macos")]
@@ -441,6 +443,7 @@ impl ActiveMeta {
     fn granted(
         meta: PendingMeta,
         now: Duration,
+        granted_mb: u64,
         memory_max_mb: Option<u64>,
         shadow_grant: Option<ShadowGrant>,
         request_id: Option<u64>,
@@ -457,6 +460,7 @@ impl ActiveMeta {
             raw_command: meta.raw_command,
             explicit_workers: meta.explicit_workers,
             retried: meta.retried,
+            granted_mb: Some(granted_mb),
             memory_max_mb,
             handle: None,
             #[cfg(target_os = "macos")]
@@ -561,10 +565,10 @@ impl DaemonActor {
         self.next_request_id = self.next_request_id.saturating_add(1);
 
         let session_id = sanitize_session_id(&payload.session_id);
-        let history_slice: Vec<HistoricalRunSample> = self
+        let history_slice = self
             .history
-            .get(&payload.fingerprint)
-            .map(|q| q.iter().copied().collect())
+            .get_mut(&payload.fingerprint)
+            .map(VecDeque::make_contiguous)
             .unwrap_or_default();
         let capped_workers = payload
             .max_workers_cap
@@ -580,7 +584,7 @@ impl DaemonActor {
         });
         let memory_model = MemoryModel::from_history_or_prior(
             &payload.fingerprint.runner,
-            &history_slice,
+            history_slice,
             memory_mb_hint,
             payload.explicit_workers.unwrap_or(capped_workers),
             self.cfg.host.unknown_job_mb,
@@ -725,6 +729,7 @@ impl DaemonActor {
                                 ActiveMeta::granted(
                                     meta,
                                     now,
+                                    reservation_mb,
                                     memory_max_mb,
                                     shadow_grant,
                                     Some(request_id),
@@ -742,7 +747,8 @@ impl DaemonActor {
                     session_id,
                     reason,
                     agent_hint,
-                } => self.reject_admission(request_id, session_id, reason, agent_hint),
+                    budget,
+                } => self.reject_admission(request_id, session_id, reason, agent_hint, budget),
                 ScheduleDecision::UpdateWait {
                     request_id,
                     position,
@@ -1172,6 +1178,7 @@ impl DaemonActor {
                             raw_command: Vec::new(),
                             explicit_workers: None,
                             retried: announced.retried,
+                            granted_mb: None,
                             memory_max_mb: None,
                             handle: None,
                             #[cfg(target_os = "macos")]
@@ -1244,6 +1251,7 @@ impl DaemonActor {
         session_id: SessionId,
         reason: String,
         agent_hint: String,
+        budget: Option<tinycorgi_protocol::AdmissionBudget>,
     ) {
         let Some(meta) = self.pending.remove(&request_id) else {
             return;
@@ -1264,28 +1272,43 @@ impl DaemonActor {
                 allocated_workers: 0,
                 explicit_workers: meta.explicit_workers,
                 reservation_mb: 0,
+                measurements: None,
                 duration_ms: 0,
                 exit_code: None,
                 signal: None,
             },
-            classification: OutcomeClass::Timeout,
+            classification: if budget.is_some() {
+                OutcomeClass::InfraError
+            } else {
+                OutcomeClass::Timeout
+            },
             retried: meta.retried,
             flaky_candidate: false,
-            evidence: vec![Evidence::AdmissionWaitExpired {
-                queue_limit_sec: self.cfg.policy.agent_max_queue_wait_sec,
-                reason: redact_secrets(&reason),
+            evidence: vec![match budget {
+                Some(budget) => Evidence::InfeasibleMemory { budget },
+                None => Evidence::AdmissionWaitExpired {
+                    queue_limit_sec: self.cfg.policy.agent_max_queue_wait_sec,
+                    reason: redact_secrets(&reason),
+                },
             }],
             recommended_action: RecommendedAction {
-                action_type: RecommendedActionType::RetryAdmission,
-                suggested_workers: None,
+                action_type: match budget {
+                    Some(b) if b.suggested_workers.is_some() => {
+                        RecommendedActionType::RetryWithFewerWorkers
+                    }
+                    Some(_) => RecommendedActionType::RunDoctor,
+                    None => RecommendedActionType::RetryAdmission,
+                },
+                suggested_workers: budget.and_then(|b| b.suggested_workers),
                 suggested_locks: Vec::new(),
-                message: "Retry when the lock or resource becomes available.".to_owned(),
+                message: redact_secrets(&agent_hint),
             },
         };
         self.persist_diagnosis(PersistTask {
             diagnosis,
             recorded_at_unix_s: unix_timestamp_secs(),
             completion: PersistCompletion::Admission {
+                budget,
                 reply: meta.wait_tx,
                 reason,
                 agent_hint,
@@ -1306,7 +1329,13 @@ impl DaemonActor {
     fn finish_report(&mut self, report: ReportPayload) {
         let leased = self.state.release_lease(&report.lease_id);
         let mut meta = self.active.remove(&report.lease_id);
-        let diagnosis = self.build_diagnosis(&report, leased.as_ref(), meta.as_ref());
+        let diagnosis = diagnosis::build_diagnosis(
+            &self.cfg,
+            &self.history,
+            &report,
+            leased.as_ref(),
+            meta.as_ref(),
+        );
         if let Some(request_id) = meta.as_ref().and_then(|meta| meta.request_id)
             && let Some(trace) = self.telemetry.shadow_trace.as_mut()
         {
@@ -1370,154 +1399,6 @@ impl DaemonActor {
             },
         });
         self.run_scheduler_step();
-    }
-
-    fn build_diagnosis(
-        &self,
-        report: &ReportPayload,
-        lease: Option<&tinycorgi_core::scheduler::RunningLease>,
-        meta: Option<&ActiveMeta>,
-    ) -> DiagnosisPayload {
-        let allocated_workers = lease.map_or(1, |l| l.allocated_workers);
-        let reservation_mb = lease.map_or(0, |l| l.reservation_mb);
-        let session_id =
-            lease.map_or_else(|| sanitize_session_id("unknown"), |l| l.session_id.clone());
-        let fingerprint = lease.map_or_else(
-            || Fingerprint {
-                repo_id: "unknown".to_string(),
-                runner: "generic".to_string(),
-                subcommand: "exec".to_string(),
-                normalized_target: "default".to_string(),
-            },
-            |l| l.fingerprint.clone(),
-        );
-        let memory_max_mb = meta.and_then(|m| m.memory_max_mb);
-
-        let mut evidence = Vec::new();
-        if report.cgroup_oom_kills > 0 {
-            evidence.push(Evidence::CgroupOomKill {
-                count: report.cgroup_oom_kills,
-                memory_high_events: report.cgroup_memory_high_events,
-                memory_max_mb,
-            });
-        }
-        if let Some(ref sig) = report.signal {
-            evidence.push(Evidence::SignalKill {
-                signal: sig.clone(),
-                exit_code: report.exit_code,
-            });
-        }
-
-        let log_outcome = if report.exit_code == Some(0) {
-            None
-        } else {
-            let (stderr_outcome, stderr_matches) = log_evidence(&report.stderr_tail);
-            let (stdout_outcome, stdout_matches) = log_evidence(&report.stdout_tail);
-            evidence.extend(stderr_matches);
-            for item in stdout_matches {
-                if !evidence.contains(&item) {
-                    evidence.push(item);
-                }
-            }
-            if stdout_outcome == Some(OutcomeClass::PortOrLockConflict) {
-                stdout_outcome
-            } else {
-                stderr_outcome.or(stdout_outcome)
-            }
-        };
-
-        let is_oom = report.cgroup_oom_kills > 0 || report.win32_job_memory_limit_hit;
-        let classification = if is_oom {
-            if report.win32_job_memory_limit_hit
-                && let (Some(limit_mb), Some(peak_commit_mb)) = (memory_max_mb, report.peak_mb)
-            {
-                evidence.push(Evidence::Win32JobMemoryLimit {
-                    limit_mb,
-                    peak_commit_mb,
-                });
-            }
-            self.classify_reported_oom(report, &fingerprint, allocated_workers, &mut evidence)
-        } else if let Some(reason) = meta.and_then(|m| m.cancel_reason.as_ref()) {
-            if reason.contains("deadline") {
-                evidence.extend(deadline_cpu_evidence(report.deadline_cpu, meta));
-                OutcomeClass::Timeout
-            } else {
-                OutcomeClass::Cancelled
-            }
-        } else if report.client_cancelled {
-            OutcomeClass::Cancelled
-        } else if report.launch_failed && meta.is_some_and(|m| m.handle.is_none()) {
-            evidence.push(Evidence::ContainedLaunchFailed);
-            OutcomeClass::InfraError
-        } else if report.exit_code == Some(0) {
-            OutcomeClass::Passed
-        } else {
-            log_outcome.unwrap_or(OutcomeClass::TestFailure)
-        };
-
-        let recommended_action = diagnosis_action(classification, allocated_workers, &evidence);
-
-        DiagnosisPayload {
-            schema_version: 1,
-            job_id: report.lease_id.clone(),
-            session_id,
-            fingerprint,
-            execution: ExecutionSummary {
-                queue_ms: meta.and_then(|m| m.queue_ms),
-                queue_reason: meta.and_then(|m| m.queue_reason.clone()),
-                peak_mb: report.peak_mb.filter(|p| *p > 0),
-                command: meta.map_or_else(Vec::new, ActiveMeta::redacted_command),
-                cwd: meta.map_or_else(String::new, |m| m.worktree_path.clone()),
-                allocated_workers,
-                explicit_workers: meta.and_then(|m| m.explicit_workers),
-                reservation_mb,
-                duration_ms: report.duration_ms,
-                exit_code: report.exit_code,
-                signal: report.signal.clone(),
-            },
-            classification,
-            retried: meta.is_some_and(|meta| meta.retried),
-            flaky_candidate: false,
-            evidence,
-            recommended_action,
-        }
-    }
-
-    fn classify_reported_oom(
-        &self,
-        report: &ReportPayload,
-        fingerprint: &Fingerprint,
-        workers: u32,
-        evidence: &mut Vec<Evidence>,
-    ) -> OutcomeClass {
-        let host_pressure = report
-            .pressure_at_report
-            .map(|(pressure, concurrent_managed_jobs)| {
-                evidence.push(Evidence::HostPressureAtFailure {
-                    mem_available_mb: pressure.mem_available_mb,
-                    psi_memory_some_avg10: pressure.psi_memory_some_avg10,
-                    psi_memory_full_avg10: pressure.psi_memory_full_avg10,
-                    concurrent_managed_jobs,
-                });
-                pressure
-                    .triggers_high_watermark(&self.cfg.pressure, self.cfg.host.memory_reserve_mb)
-            });
-        let peak_ratio = report.peak_mb.and_then(|observed_peak_mb| {
-            let history: Vec<_> = self.history.get(fingerprint)?.iter().copied().collect();
-            let (historical_p90_mb, sample_count) = historical_p90_at(&history, workers)?;
-            if sample_count < 3 || historical_p90_mb == 0 {
-                return None;
-            }
-            let ratio_to_p90 = observed_peak_mb as f64 / historical_p90_mb as f64;
-            evidence.push(Evidence::HistoricalComparison {
-                observed_peak_mb,
-                historical_p90_mb,
-                sample_count,
-                ratio_to_p90,
-            });
-            Some(ratio_to_p90)
-        });
-        classify_oom(peak_ratio, host_pressure)
     }
 
     // Observe only. All active sessions consume budget even for a filtered status query.
@@ -1834,141 +1715,10 @@ impl DaemonActor {
                 reason: "lease not found or owned by another session (pass --force)".to_string(),
                 exit_code_suggestion: 1,
                 agent_hint: "Only owner session can cancel without --force".to_string(),
+                budget: None,
                 diagnosis_id: None,
             });
         }
-    }
-}
-
-fn deadline_cpu_evidence(
-    window: Option<tinycorgi_protocol::DeadlineCpuWindow>,
-    meta: Option<&ActiveMeta>,
-) -> Option<Evidence> {
-    let mut window = window?;
-    let handle = meta?.handle.as_ref()?;
-    // PSI accounting and userspace monotonic time can differ slightly on virtual machines.
-    // Preserve CPU usage when the PSI counter exceeds the tolerated clock difference.
-    let max_stall = window.elapsed_us.saturating_add(window.elapsed_us / 10);
-    window.stall_us = match handle {
-        ContainmentHandle::SystemdScope { .. } => {
-            window.stall_us.filter(|stall| *stall <= max_stall)
-        }
-        ContainmentHandle::Win32Job { .. } => None,
-        ContainmentHandle::ProcessGroup { .. } => return None,
-    };
-    (500_000..=10_000_000)
-        .contains(&window.elapsed_us)
-        .then_some(Evidence::DeadlineCpu { window })
-}
-
-fn diagnosis_action(
-    classification: OutcomeClass,
-    workers: u32,
-    evidence: &[Evidence],
-) -> RecommendedAction {
-    let mut action = recommend_for_outcome(classification, workers);
-    let message = evidence.iter().find_map(|item| match item {
-        Evidence::DeadlineCpu { window } => deadline_cpu_guidance(*window),
-        _ => None,
-    });
-    if let Some(message) = message {
-        message.clone_into(&mut action.message);
-    }
-    if classification == OutcomeClass::OomKilledEnvironmentalPressure
-        && evidence.iter().any(|item| {
-            matches!(item, Evidence::HistoricalComparison { ratio_to_p90, .. } if *ratio_to_p90 >= 1.5)
-        })
-    {
-        action.message.push_str(
-            " Peak memory also reached at least 1.5× historical p90. Check recent allocation changes and compare peaks at the same worker count after pressure eases.",
-        );
-    }
-    action
-}
-
-fn deadline_cpu_guidance(window: tinycorgi_protocol::DeadlineCpuWindow) -> Option<&'static str> {
-    match (window.usage_us, window.stall_us) {
-        (_, Some(stall)) if stall >= window.elapsed_us / 5 => Some(
-            "Workload exceeded its deadline and had sustained runnable CPU stalls. Check CPU quota or contention.",
-        ),
-        (usage, Some(stall))
-            if usage <= window.elapsed_us / 100 && stall <= window.elapsed_us / 100 =>
-        {
-            Some(
-                "Workload exceeded its deadline with little CPU activity or runnable CPU stall. Check blocking I/O or a hung runner.",
-            )
-        }
-        _ => None,
-    }
-}
-
-fn classify_oom(peak_ratio: Option<f64>, host_pressure_high: Option<bool>) -> OutcomeClass {
-    match (peak_ratio, host_pressure_high) {
-        (Some(ratio), _) if ratio < 1.5 => OutcomeClass::OomKilledEnvironmentalPressure,
-        (Some(_), Some(true)) => OutcomeClass::OomKilledEnvironmentalPressure,
-        (Some(_), Some(false)) => OutcomeClass::OomKilledSuspectedMemoryRegression,
-        _ => OutcomeClass::OomKilledUnknown,
-    }
-}
-
-fn recommend_for_outcome(outcome: OutcomeClass, workers: u32) -> RecommendedAction {
-    match outcome {
-        OutcomeClass::OomKilledSuspectedMemoryRegression => RecommendedAction {
-            action_type: RecommendedActionType::InspectCodeForMemoryLeak,
-            suggested_workers: Some(1),
-            suggested_locks: Vec::new(),
-            message: "Memory peak exceeded 1.5x historical p90; inspect recent memory allocations."
-                .to_string(),
-        },
-        OutcomeClass::OomKilledEnvironmentalPressure if workers <= 1 => RecommendedAction {
-            action_type: RecommendedActionType::None,
-            suggested_workers: None,
-            suggested_locks: Vec::new(),
-            message: "The workload is already at the minimum worker count. Wait for memory pressure to ease or check the effective memory limit before retrying.".into(),
-        },
-        OutcomeClass::OomKilledUnknown if workers <= 1 => RecommendedAction {
-            action_type: RecommendedActionType::None,
-            suggested_workers: None,
-            suggested_locks: Vec::new(),
-            message: "The workload is already at the minimum worker count. Review the OOM evidence and compare it with prior runs before retrying.".into(),
-        },
-        OutcomeClass::OomKilledEnvironmentalPressure | OutcomeClass::OomKilledUnknown => {
-            let reduced = workers / 2;
-            RecommendedAction {
-                action_type: RecommendedActionType::RetryWithFewerWorkers,
-                suggested_workers: Some(reduced),
-                suggested_locks: Vec::new(),
-                message: format!(
-                    "Containment recorded a memory limit event. Retry with fewer workers ({reduced})."
-                ),
-            }
-        }
-        OutcomeClass::PortOrLockConflict => RecommendedAction {
-            action_type: RecommendedActionType::AddScopedLock,
-            suggested_workers: None,
-            suggested_locks: Vec::new(),
-            message: "A port or lock conflict was reported. Identify the shared resource and use a scoped lock for it.".into(),
-        },
-        OutcomeClass::RunnerWorkerCrashHang => RecommendedAction {
-            action_type: RecommendedActionType::IsolateWorkerFailure,
-            suggested_workers: Some(1),
-            suggested_locks: Vec::new(),
-            message: "The runner reported a worker crash. Run without worker parallelism to isolate the failure.".into(),
-        },
-        OutcomeClass::Timeout => RecommendedAction {
-            action_type: RecommendedActionType::CheckDeadlockOrHang,
-            suggested_workers: None,
-            suggested_locks: Vec::new(),
-            message:
-                "Workload exceeded lease deadline; inspect for deadlocks or increase deadline."
-                    .to_string(),
-        },
-        _ => RecommendedAction {
-            action_type: RecommendedActionType::None,
-            suggested_workers: None,
-            suggested_locks: Vec::new(),
-            message: String::new(),
-        },
     }
 }
 
@@ -2068,28 +1818,7 @@ fn unix_timestamp_secs() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ActorCommand, Duration, OutcomeClass, classify_oom, deadline_cpu_guidance, mpsc, oneshot,
-        recommend_for_outcome, supervise_actor,
-    };
-    use tinycorgi_protocol::{DeadlineCpuWindow, RecommendedActionType};
-
-    #[test]
-    fn pressure_and_large_peak_prompt_both_checks() {
-        let outcome = OutcomeClass::OomKilledEnvironmentalPressure;
-        for ratio in [1.49, 1.5, 4.46] {
-            let comparison = super::Evidence::HistoricalComparison {
-                observed_peak_mb: (100.0 * ratio) as u64,
-                historical_p90_mb: 100,
-                sample_count: 3,
-                ratio_to_p90: ratio,
-            };
-            let action = super::diagnosis_action(outcome, 1, &[comparison]);
-            assert!(action.message.contains("pressure"));
-            assert_eq!(action.message.contains("allocation changes"), ratio >= 1.5);
-            assert_eq!(action.suggested_workers, None);
-        }
-    }
+    use super::{ActorCommand, Duration, mpsc, oneshot, supervise_actor};
 
     #[tokio::test]
     async fn actor_failure_interrupts_accept() -> anyhow::Result<()> {
@@ -2130,90 +1859,5 @@ mod tests {
         supervise_actor(std::future::ready(()), &tx, actor).await?;
         done_rx.try_recv()?;
         Ok(())
-    }
-
-    #[test]
-    fn timeout_guidance_requires_cpu_evidence_for_its_specific_claim() {
-        let idle = DeadlineCpuWindow {
-            elapsed_us: 2_000_000,
-            usage_us: 10_000,
-            stall_us: Some(0),
-        };
-        assert!(
-            deadline_cpu_guidance(idle)
-                .is_some_and(|message| message.contains("little CPU activity"))
-        );
-        let starved = DeadlineCpuWindow {
-            stall_us: Some(800_000),
-            ..idle
-        };
-        assert!(
-            deadline_cpu_guidance(starved)
-                .is_some_and(|message| message.contains("runnable CPU stalls"))
-        );
-        assert_eq!(
-            deadline_cpu_guidance(DeadlineCpuWindow {
-                stall_us: None,
-                ..idle
-            }),
-            None
-        );
-        assert_eq!(
-            deadline_cpu_guidance(DeadlineCpuWindow {
-                usage_us: 1_900_000,
-                ..idle
-            }),
-            None
-        );
-    }
-
-    #[test]
-    fn oom_worker_recommendation_requires_a_smaller_allocation() {
-        for (outcome, guidance) in [
-            (
-                OutcomeClass::OomKilledEnvironmentalPressure,
-                "effective memory limit",
-            ),
-            (OutcomeClass::OomKilledUnknown, "OOM evidence"),
-        ] {
-            for workers in [0, 1] {
-                let action = recommend_for_outcome(outcome, workers);
-                assert_eq!(action.action_type, RecommendedActionType::None);
-                assert_eq!(action.suggested_workers, None);
-                assert!(action.message.contains(guidance));
-            }
-            for workers in [2, 3, 4, u32::MAX] {
-                let action = recommend_for_outcome(outcome, workers);
-                assert_eq!(
-                    action.action_type,
-                    RecommendedActionType::RetryWithFewerWorkers
-                );
-                assert_eq!(action.suggested_workers, Some(workers / 2));
-            }
-        }
-    }
-
-    #[test]
-    fn oom_regression_requires_baseline_and_normal_host_pressure() {
-        assert_eq!(
-            classify_oom(Some(1.5), Some(false)),
-            OutcomeClass::OomKilledSuspectedMemoryRegression
-        );
-        assert_eq!(
-            classify_oom(Some(2.0), Some(true)),
-            OutcomeClass::OomKilledEnvironmentalPressure
-        );
-        assert_eq!(
-            classify_oom(Some(1.2), Some(false)),
-            OutcomeClass::OomKilledEnvironmentalPressure
-        );
-        assert_eq!(
-            classify_oom(Some(2.0), None),
-            OutcomeClass::OomKilledUnknown
-        );
-        assert_eq!(
-            classify_oom(None, Some(false)),
-            OutcomeClass::OomKilledUnknown
-        );
     }
 }

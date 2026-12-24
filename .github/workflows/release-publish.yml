@@ -1,0 +1,148 @@
+name: Publish release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag v<version> to publish
+        required: true
+        type: string
+      run_id:
+        description: Successful Release packaging rehearsal run ID for that exact tag commit
+        required: true
+        type: string
+      confirm:
+        description: Explicitly publish the verified release assets
+        required: true
+        type: choice
+        options:
+          - 'no'
+          - 'publish'
+        default: 'no'
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: release-publish-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    # Publication is never tag-triggered; it requires the explicit confirm input.
+    if: inputs.confirm == 'publish'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release
+    env:
+      TAG: ${{ inputs.tag }}
+      RUN_ID: ${{ inputs.run_id }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify manual publish preconditions and exact source tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          git fetch --force --tags origin
+          head="$(git rev-parse --verify HEAD)"
+          tag_ref="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+          test "$tag_ref" = "$head"
+          local_object="$(git rev-parse --verify "refs/tags/${TAG}")"
+          remote_object="$(git ls-remote --tags --refs origin "refs/tags/${TAG}" | awk 'NR == 1 {print $1}')"
+          test -n "$remote_object"
+          test "$remote_object" = "$local_object"
+          python3 -B scripts/package_release.py check-source \
+            --root . --tag "$TAG" --ref "$head" > source.json
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/${RUN_ID}" > run.json
+          python3 -B - run.json "$RUN_ID" "$head" "$GITHUB_REPOSITORY" > run_attempt.txt <<'PY'
+          import json
+          import sys
+          with open(sys.argv[1], encoding="utf-8") as stream:
+              run = json.load(stream)
+          if str(run.get("id")) != sys.argv[2]:
+              raise SystemExit("workflow run id mismatch")
+          if run.get("path") != ".github/workflows/release.yml":
+              raise SystemExit("publish source must be the release packaging workflow")
+          if run.get("conclusion") != "success":
+              raise SystemExit("packaging run did not succeed")
+          if run.get("head_sha") != sys.argv[3]:
+              raise SystemExit("packaging run commit does not match the tag")
+          if (run.get("head_repository") or {}).get("full_name") != sys.argv[4]:
+              raise SystemExit("packaging run belongs to another repository")
+          if run.get("event") not in ("push", "workflow_dispatch"):
+              raise SystemExit("packaging run has an unsupported event")
+          print(run["run_attempt"])
+          PY
+          python3 -B - <<'PY' >> "$GITHUB_ENV"
+          import json
+          from pathlib import Path
+          source = json.loads(Path('source.json').read_text(encoding='utf-8'))
+          attempt = Path('run_attempt.txt').read_text(encoding='utf-8').strip()
+          print(f"VERSION={source['version']}")
+          print(f"CHANNEL={source['channel']}")
+          print(f"PRERELEASE={'true' if source['channel'] != 'stable' else 'false'}")
+          print(f"REF={source['ref']}")
+          print(f"TREE={source['tree']}")
+          print(f"RUN_ATTEMPT={attempt}")
+          PY
+      - name: Download packaging run artifacts and release bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p run-artifacts release-bundle
+          gh run download "$RUN_ID" -D run-artifacts
+          gh run download "$RUN_ID" -n "tinycorgi-release-${REF}" -D release-bundle
+      - name: Verify checksums, provenance, native receipts, and stable gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B scripts/package_release.py verify-publish \
+            --root . --tag "$TAG" --ref "$REF" --tree "$TREE" \
+            --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" \
+            --bundle-dir release-bundle --run-dir run-artifacts \
+            > publish-report.json
+          python3 -B - <<'PY'
+          import json
+          from pathlib import Path
+          report = json.loads(Path('publish-report.json').read_text(encoding='utf-8'))
+          if report.get("status") != "COMPLETE":
+              raise SystemExit("publish verification did not complete")
+          if report.get("tag") != __import__("os").environ["TAG"]:
+              raise SystemExit("publish report tag mismatch")
+          print(f"verified {report['tag']} ({report['channel']})")
+          PY
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG already exists; refusing to overwrite" >&2
+            exit 1
+          fi
+      - name: Publish verified release assets without creating a tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t assets < <(find release-bundle -maxdepth 1 -type f -printf '%f\n' | sort)
+          test "${#assets[@]}" -gt 0
+          args=(
+            release create "$TAG"
+            --verify-tag
+            --title "TinyCorgi ${TAG}"
+            --notes-file release-bundle/RELEASE_NOTES.md
+          )
+          if [ "$PRERELEASE" = "true" ]; then
+            args+=(--prerelease)
+          else
+            args+=(--latest)
+          fi
+          for name in "${assets[@]}"; do
+            args+=("release-bundle/$name")
+          done
+          gh "${args[@]}"

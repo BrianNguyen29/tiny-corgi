@@ -72,6 +72,11 @@ pub struct DeadlineCpuWindow {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum Evidence {
+    /// Requested reservation exceeds the maximum available managed budget.
+    InfeasibleMemory {
+        /// Request and policy limits in MiB, with a possible lower worker count.
+        budget: crate::ipc::AdmissionBudget,
+    },
     /// Contained launch returned an error before providing the client with a handle.
     ContainedLaunchFailed,
     /// The scheduler exhausted the request's bounded queue wait before granting a lease.
@@ -189,6 +194,22 @@ pub struct RecommendedAction {
     pub message: String,
 }
 
+/// Observed execution telemetry that is only recorded when measured.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ExecutionMeasurements {
+    /// Memory reservation granted when the lease was first admitted.
+    ///
+    /// Kept separate from the final ratcheted [`ExecutionSummary::reservation_mb`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granted_mb: Option<u64>,
+    /// Cumulative scope CPU time observed by the client, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_usage_usec: Option<u64>,
+    /// Whether the client confirmed local cleanup of the containment, when observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reclaim_confirmed: Option<bool>,
+}
+
 /// Summary of the executed command and resource allocation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionSummary {
@@ -209,8 +230,11 @@ pub struct ExecutionSummary {
     pub allocated_workers: u32,
     /// Explicit worker flag supplied by caller, if any.
     pub explicit_workers: Option<u32>,
-    /// Memory reservation held by the lease in megabytes.
+    /// Final memory reservation held by the lease in megabytes.
     pub reservation_mb: u64,
+    /// Optional observed telemetry; older payloads omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measurements: Option<ExecutionMeasurements>,
     /// Total wall-clock runtime in milliseconds.
     pub duration_ms: u64,
     /// Child exit code if exited normally.

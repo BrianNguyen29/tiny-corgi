@@ -33,6 +33,17 @@ Bảng trên đối chiếu cách dùng theo tài liệu từng dự án. [Bench
 
 ## Chạy thử
 
+<details>
+<summary>Cài binary đã kiểm tra khi có bản phát hành</summary>
+
+Trên [Releases](https://github.com/BrianNguyen29/tiny-corgi/releases), tải gói và tệp `.sha256` cùng tên cho Linux x86-64, Windows x86-64 hoặc macOS arm64. Nếu chưa có gói phù hợp, hãy cài từ mã nguồn theo hướng dẫn bên dưới.
+
+1. Trong thư mục tải về, chạy `sha256sum -c ARCHIVE.sha256` trên Linux hoặc `shasum -a 256 -c ARCHIVE.sha256` trên macOS. Trên Windows, đối chiếu `(Get-FileHash ARCHIVE -Algorithm SHA256).Hash` với trường đầu tiên trong `ARCHIVE.sha256`. Thay `ARCHIVE` bằng tên gói gồm cả phần mở rộng. Dừng nếu mã băm khác nhau.
+2. Giải nén vào thư mục mới. Đối chiếu commit trong `release-metadata.json` với tag phát hành. Thêm thư mục chứa `tinycorgi` hoặc `tinycorgi.exe` vào `PATH`. Chạy `tinycorgi --version` và `tinycorgi doctor`.
+3. Trước khi chuyển phiên bản, chờ các tác vụ kết thúc, dừng daemon cũ và giữ lại thư mục cũ. Cài lại shim nếu có. Để quay lại phiên bản trước, làm lại các bước chuyển phiên bản với thư mục cũ.
+
+</details>
+
 Cài từ mã nguồn với Rust 1.95 trở lên. Đảm bảo thư mục chứa các chương trình do Cargo cài đặt đã có trong `PATH`.
 
 ```sh
@@ -81,7 +92,7 @@ Nếu không kết nối được với daemon, mặc định CLI cảnh báo r�
 
 ## Benchmark
 
-**TinyCorgi mất bao lâu để quyết định cho một lệnh chạy?** Trong sáu nhóm tác vụ ngắn, thời gian ra quyết định ở phân vị 95 (p95) dao động từ **184 đến 190 µs**. [Lần đo bản release Linux x86-64 tại `418ea8c`](https://github.com/BrianNguyen29/tiny-corgi/actions/runs/51522932323) cũng so sánh độ trễ khi bật và tắt TUI, có đảo thứ tự và có lượt đối chứng.
+**Từ lúc xin đến lúc nhận lease mất bao lâu?** Trong sáu nhóm tác vụ ngắn, độ trễ p95 dao động từ **184 đến 190 µs**. [Lần đo bản release Linux x86-64 tại `418ea8c`](https://github.com/BrianNguyen29/tiny-corgi/actions/runs/51522932323) cũng so sánh độ trễ khi bật và tắt TUI, có đảo thứ tự và có lượt đối chứng.
 
 | Thứ tự mở TUI | p95 tác vụ, nhóm đầu | p95 tác vụ, nhóm sau | p95 xét cấp quyền chạy, đầu → sau |
 | --- | ---: | ---: | ---: |
@@ -89,7 +100,7 @@ Nếu không kết nối được với daemon, mặc định CLI cảnh báo r�
 | Tắt → Bật | 92 ms | 91 ms | 186 → 190 µs |
 | Bật → Tắt | 95 ms | 92 ms | 188 → 184 µs |
 
-Mỗi hàng gồm hai nhóm, mỗi nhóm chạy 30 lệnh Python qua TinyCorgi. Mỗi lệnh ngủ 50 ms. Cột cuối đo riêng thời gian xét cấp quyền chạy. Phép đo này cho biết chi phí khi mở TUI với tác vụ ngắn. Tốc độ build và lượng RAM tiết kiệm được còn tùy dự án.
+Mỗi hàng gồm hai nhóm, mỗi nhóm chạy 30 lệnh Python qua TinyCorgi. Mỗi lệnh ngủ 50 ms. Cột cuối đo tại client, bao gồm cả giao tiếp với daemon. Phép đo chi phí TUI này chưa cho biết mức tăng tốc build, lượng RAM tiết kiệm hay khả năng giảm OOM.
 
 Trong một [phép thử terminal giả lập (PTY)](scripts/test_top_pty.py) riêng với 100 tác vụ mô phỏng đang chạy, dấu hiệu đầu tiên của dữ liệu tác vụ xuất hiện sau **3,6 ms**. Xem [mã đo](bench/tinycorgi-bench/scripts/top-overhead.py) và [quy trình trên Linux](.github/workflows/release.yml) để chạy lại.
 
@@ -98,11 +109,13 @@ Trong một [phép thử terminal giả lập (PTY)](scripts/test_top_pty.py) ri
 ```sh
 tinycorgi status --verbose
 tinycorgi stats --since 24h --efficiency
-tinycorgi stats --runner cargo --compare-workers
+tinycorgi stats --runner cargo --compare-workers --efficiency
 tinycorgi explain JOB_ID
 ```
 
 `status` cho biết lý do chờ, khóa và bộ nhớ đã dành trước. `stats` đọc lịch sử trên máy. Thay `JOB_ID` bằng mã lease của tác vụ đã kết thúc để xem chẩn đoán. Thêm `--json` để xử lý kết quả bằng script.
+
+`stats` đối chiếu đỉnh bộ nhớ với dự trù ban đầu theo số worker. Mẫu thiếu một trong hai giá trị được bỏ qua. Nếu dự trù tối thiểu vượt trần ngay cả khi máy rảnh, `run` trả mã 78. Dùng `explain` để xem ngân sách và số worker gợi ý. Hết thời gian chờ tạm thời trả mã 75.
 
 ## Hỗ trợ nền tảng
 

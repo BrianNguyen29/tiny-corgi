@@ -76,6 +76,43 @@ def _percentile(values, fraction):
     return ordered[rank - 1]
 
 
+def probe_quality_problems(probe, required_samples=MIN_SAMPLES):
+    """Return bounded sample and missed-tick problems for one arm probe."""
+    if not isinstance(probe, dict):
+        return ["invalid_probe: expected mapping"]
+    required = (
+        required_samples
+        if type(required_samples) is int and required_samples >= 1
+        else MIN_SAMPLES
+    )
+    problems = []
+    counts = {}
+    for field in ("samples", "scheduled", "missed"):
+        value = probe.get(field)
+        if _is_count(value):
+            counts[field] = value
+    samples = counts.get("samples")
+    scheduled = counts.get("scheduled")
+    missed = counts.get("missed")
+    if samples is not None and samples < required:
+        problems.append(f"insufficient_samples: {samples} < {required}")
+    if scheduled == 0:
+        problems.append("invalid_probe_scheduled: 0")
+    if scheduled and samples is not None and samples > scheduled:
+        problems.append(f"invalid_probe_samples: {samples} > scheduled {scheduled}")
+    if scheduled and missed is not None and missed > scheduled:
+        problems.append(f"invalid_probe_missed: {missed} > scheduled {scheduled}")
+    if scheduled and samples is not None and missed is not None:
+        if samples + missed != scheduled:
+            problems.append(
+                "inconsistent_probe_counts: "
+                f"samples={samples} + missed={missed} != scheduled={scheduled}"
+            )
+        if missed * MAX_MISSED_DIVISOR > scheduled:
+            problems.append(f"probe_missed_over_10pct: {missed}/{scheduled}")
+    return problems
+
+
 def _validate_arm(arm, required_samples):
     if not isinstance(arm, dict):
         return ["invalid_arm: expected mapping"]
@@ -132,14 +169,9 @@ def _validate_arm(arm, required_samples):
             for field in PROBE_REQUIRED_FIELDS:
                 if field not in probe:
                     problems.append(f"missing_probe_field: {field}")
-            probe_counts = {}
             for field in ("samples", "scheduled", "missed"):
-                if field in probe:
-                    value = probe[field]
-                    if _is_count(value):
-                        probe_counts[field] = value
-                    else:
-                        problems.append(f"invalid_probe_{field}: {value!r}")
+                if field in probe and not _is_count(probe[field]):
+                    problems.append(f"invalid_probe_{field}: {probe[field]!r}")
             probe_numbers = {}
             for field in ("p95_ms", "p99_ms"):
                 if field in probe:
@@ -153,31 +185,7 @@ def _validate_arm(arm, required_samples):
             if p95 is not None and p99 is not None and p99 < p95:
                 problems.append(f"invalid_probe_p99_ms: {p99!r} < p95 {p95!r}")
 
-            samples = probe_counts.get("samples")
-            scheduled = probe_counts.get("scheduled")
-            missed = probe_counts.get("missed")
-            if samples is not None and samples < required_samples:
-                problems.append(f"insufficient_samples: {samples} < {required_samples}")
-            if scheduled == 0:
-                problems.append("invalid_probe_scheduled: 0")
-            if scheduled and samples is not None and samples > scheduled:
-                problems.append(
-                    f"invalid_probe_samples: {samples} > scheduled {scheduled}"
-                )
-            if scheduled and missed is not None and missed > scheduled:
-                problems.append(
-                    f"invalid_probe_missed: {missed} > scheduled {scheduled}"
-                )
-            if scheduled and samples is not None and missed is not None:
-                if samples + missed != scheduled:
-                    problems.append(
-                        "inconsistent_probe_counts: "
-                        f"samples={samples} + missed={missed} != scheduled={scheduled}"
-                    )
-                if missed * MAX_MISSED_DIVISOR > scheduled:
-                    problems.append(
-                        f"probe_missed_over_10pct: {missed}/{scheduled}"
-                    )
+            problems.extend(probe_quality_problems(probe, required_samples))
     return problems
 
 

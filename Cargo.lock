@@ -1497,7 +1497,7 @@ checksum = "9e1c906769ad99c88eaa54e728060edef082f8e358ff32030cb7c7d315e81109"
 
 [[package]]
 name = "tinycorgi"
-version = "0.3.1"
+version = "0.3.1-rc.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -1520,7 +1520,7 @@ dependencies = [
 
 [[package]]
 name = "tinycorgi-bench"
-version = "0.3.1"
+version = "0.3.1-rc.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -1537,7 +1537,7 @@ dependencies = [
 
 [[package]]
 name = "tinycorgi-core"
-version = "0.3.1"
+version = "0.3.1-rc.2"
 dependencies = [
  "async-trait",
  "libc",
@@ -1560,7 +1560,7 @@ dependencies = [
 
 [[package]]
 name = "tinycorgi-protocol"
-version = "0.3.1"
+version = "0.3.1-rc.2"
 dependencies = [
  "serde",
  "serde_json",

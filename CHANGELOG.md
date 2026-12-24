@@ -4,6 +4,18 @@ All notable changes to TinyCorgi are documented in this file.
 
 ## [Unreleased]
 
+### Admission and diagnostics
+
+- Commands that cannot fit the host budget exit with 78 before starting. `explain` shows the requested and available budget and suggests a lower worker count when possible. Explicit flags are preserved.
+- Memory estimates use the 30 most recent valid observations. Sparse history retains a conservative runner estimate.
+- `stats --efficiency` compares the initial grant with measured peaks. Combine it with `--compare-workers` to group errors by runner and concurrency. Older records without measurements remain readable.
+
+### Beta limitations
+
+- Memory predictions depend on local runs. Unmanaged commands and fail-open runs bypass this history.
+- Process cleanup depends on platform capabilities. See [platform support](README.md#platform-support) for the scope of each guarantee.
+- Dashboard latency measurements do not establish an improvement in build time or OOM rates. Windows launcher overhead and sustained operation on dedicated Linux hardware still need validation.
+
 ### Added
 
 - Queue notices include the wait reason group and remaining time for bounded requests.

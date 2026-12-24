@@ -645,6 +645,7 @@ async fn windows_named_pipe_rejects_remote_and_enforces_dacl() {
                 exit_code_suggestion: 0,
                 agent_hint: String::new(),
                 diagnosis_id: None,
+                budget: None,
             },
         )
         .await

@@ -252,8 +252,8 @@ jobs:
               --scenario "$BENCH_SCENARIO" \
               --history "$history" \
               --rounds "$ROUNDS" \
-              --iterations 50000000 \
-              --interval-ms 50 \
+              --iterations 200000000 \
+              --interval-ms 100 \
               --settle-secs 10 \
               --out "$out"
             rc=$?
@@ -290,6 +290,7 @@ jobs:
             --cold "$matrix/cold" \
             --warm "$matrix/warm" \
             --out "$matrix/summary.json" \
+            --public-out "$matrix/public-summary.json" \
             --expected-rounds "$ROUNDS" \
             --binary-sha256 "$TINYCORGI_BINARY_SHA256" \
             --coreslot-sha256 "$CORESLOT_BINARY_SHA256" \
@@ -304,6 +305,7 @@ jobs:
           name: tinycorgi-cmatrix-${{ github.sha }}-${{ inputs.rounds }}
           path: |
             ${{ runner.temp }}/competitive-matrix/summary.json
+            ${{ runner.temp }}/competitive-matrix/public-summary.json
             ${{ runner.temp }}/competitive-matrix/provenance.json
             ${{ runner.temp }}/competitive-matrix/cold/competitive.exit
             ${{ runner.temp }}/competitive-matrix/cold/replay.json

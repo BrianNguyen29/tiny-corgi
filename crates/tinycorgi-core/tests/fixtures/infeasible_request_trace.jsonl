@@ -1,0 +1,7 @@
+{"t_ms":0,"kind":"trace_header","source":"simulated","description":"Impossible-request elimination replay fixture (synthetic virtual-clock trace, not an M0 measurement)."}
+{"t_ms":0,"kind":"pressure","mem_total_mb":16384,"mem_available_mb":12000,"logical_cores":8,"psi_some_avg10":1.0,"psi_full_avg10":0.0}
+{"t_ms":0,"kind":"enqueue","request_id":1,"session":"impossible-head","runner":"cargo","priority":"normal","explicit_workers":1,"max_workers_cap":4,"base_mb":13000,"per_worker_mb":0,"locks":[],"origin":"cli_run"}
+{"t_ms":0,"kind":"enqueue","request_id":2,"session":"impossible-head","runner":"pytest","priority":"normal","explicit_workers":1,"max_workers_cap":4,"base_mb":400,"per_worker_mb":0,"locks":[],"origin":"cli_run"}
+{"t_ms":0,"kind":"enqueue","request_id":3,"session":"other-session","runner":"pytest","priority":"normal","explicit_workers":1,"max_workers_cap":4,"base_mb":300,"per_worker_mb":0,"locks":[],"origin":"cli_run"}
+{"t_ms":0,"kind":"enqueue","request_id":4,"session":"explicit-wide","runner":"cargo","priority":"normal","explicit_workers":4,"max_workers_cap":4,"base_mb":1000,"per_worker_mb":4000,"locks":[],"origin":"cli_run"}
+{"t_ms":0,"kind":"tick"}

@@ -553,7 +553,7 @@ mod tests {
         };
         let mut trace = ShadowTrace::start_with_limits(&path, &cfg, limits)?;
         let mut state = SchedulerState::new(pressure(14_000));
-        state.enqueue(request(1, "s-limit", &[], None, 50_000.0));
+        state.enqueue(request(1, "s-limit", &[], None, 9_500.0));
         for index in 0..4 {
             let _ = trace.decide(
                 &mut state,
@@ -814,6 +814,8 @@ mod tests {
             launch_failed: false,
             client_cancelled: false,
             deadline_cpu: None,
+            cpu_usage_usec: None,
+            reclaim_confirmed: None,
             verified_git_tree_hash: None,
             cgroup_oom_kills: 0,
             cgroup_memory_high_events: 0,

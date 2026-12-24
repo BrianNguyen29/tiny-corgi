@@ -1,0 +1,25 @@
+name: Beta feedback
+description: Share an independent observation from a local development session.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report is public. Remove secrets, private paths, hostnames, repository names and session identifiers. Never attach raw logs or history databases. Follow the [security policy](https://github.com/BrianNguyen29/tiny-corgi/security/policy) for vulnerabilities.
+  - type: textarea
+    attributes:
+      label: Setup
+      description: Version, OS, approximate RAM, CPU count and build or test runner.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Comparison
+      description: What happened on the same workload with and without TinyCorgi? Include repetitions, worker counts and cache state.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Result
+      description: Describe completion, queue time, memory pressure and any regressions. Mark unknown measurements as unknown.
+    validations:
+      required: true

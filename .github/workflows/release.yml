@@ -3,6 +3,7 @@ name: Release packaging rehearsal
 on:
   push:
     branches: [main]
+    tags: ['v*']
     paths:
       - '.github/workflows/release.yml'
       - 'Cargo.toml'
@@ -18,16 +19,115 @@ on:
   workflow_dispatch:
     inputs:
       sha:
-        description: Exact commit SHA on main (must equal github.sha)
-        required: true
+        description: Exact commit SHA on main for rehearsal (required when tag is empty)
+        required: false
+        type: string
+      tag:
+        description: Existing release tag v<version> to package (leave empty for main rehearsal)
+        required: false
         type: string
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      mode: ${{ steps.resolve.outputs.mode }}
+      channel: ${{ steps.resolve.outputs.channel }}
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      ref: ${{ steps.resolve.outputs.ref }}
+      tree: ${{ steps.resolve.outputs.tree }}
+    env:
+      EVENT_NAME: ${{ github.event_name }}
+      GITHUB_REF_VALUE: ${{ github.ref }}
+      GITHUB_REF_TYPE_VALUE: ${{ github.ref_type }}
+      GITHUB_REF_NAME_VALUE: ${{ github.ref_name }}
+      REQUESTED_SHA: ${{ github.event_name == 'push' && github.sha || inputs.sha }}
+      REQUESTED_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || '' }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || (github.event_name == 'push' && github.ref_type == 'tag' && github.ref || '') }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve and verify the release source
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --force --tags origin
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$REQUESTED_TAG" ]; then
+            mode=release
+            tag="$REQUESTED_TAG"
+            expected_ref=""
+          elif [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_TYPE_VALUE" = "tag" ]; then
+            mode=release
+            tag="$GITHUB_REF_NAME_VALUE"
+            expected_ref="${GITHUB_SHA:?}"
+          else
+            mode=rehearsal
+            tag=""
+            expected_ref=""
+          fi
+          if [ "$mode" = "release" ]; then
+            args=(check-source --root . --tag "$tag")
+            if [ -n "$expected_ref" ]; then
+              args+=(--ref "$expected_ref")
+            fi
+            python3 -B scripts/package_release.py "${args[@]}" > source.json
+          else
+            test "${GITHUB_REF_VALUE:-}" = "refs/heads/main"
+            test "${GITHUB_REF_TYPE_VALUE:-}" = "branch"
+            requested_sha="${REQUESTED_SHA:-}"
+            test "${#requested_sha}" -eq 40
+            case "$requested_sha" in
+                *[!0-9a-f]*) exit 1 ;;
+            esac
+            test "$requested_sha" = "${GITHUB_SHA:-}"
+            test "$(git rev-parse --verify HEAD)" = "$requested_sha"
+            test "$(git symbolic-ref --quiet HEAD)" = "refs/heads/main"
+            origin_main="$(git rev-parse --verify refs/remotes/origin/main)"
+            test "$origin_main" = "$requested_sha"
+            for file in Cargo.lock LICENSE-APACHE LICENSE-MIT; do
+              test "$(git hash-object --no-filters "$file")" = "$(git rev-parse "HEAD:$file")"
+            done
+            version="$(python3 -B - <<'PY'
+          import tomllib
+          from pathlib import Path
+          data = tomllib.loads(Path('Cargo.toml').read_text(encoding='utf-8'))
+          print(data['workspace']['package']['version'])
+          PY
+          )"
+            tree="$(git rev-parse --verify 'HEAD^{tree}')"
+            python3 -B - "$version" "$requested_sha" "$tree" > source.json <<'PY'
+          import json
+          import sys
+          json.dump({
+              "version": sys.argv[1],
+              "tag": "",
+              "channel": "rehearsal",
+              "ref": sys.argv[2],
+              "tree": sys.argv[3],
+          }, sys.stdout)
+          PY
+          fi
+          python3 -B - >> "$GITHUB_OUTPUT" <<'PY'
+          import json
+          from pathlib import Path
+          source = json.loads(Path('source.json').read_text(encoding='utf-8'))
+          source["mode"] = "release" if source.get("tag") else "rehearsal"
+          for key in ("mode", "channel", "version", "tag", "ref", "tree"):
+              print(f"{key}={source.get(key, '')}")
+          PY
+
   package:
-    if: github.ref == 'refs/heads/main' && github.ref_type == 'branch'
+    needs: source
+    if: needs.source.result == 'success'
     strategy:
       fail-fast: false
       matrix:
@@ -35,23 +135,30 @@ jobs:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             machine: x86_64
+            platform: linux
             binary: target/release/tinycorgi
             python: python3
           - os: windows-2025
             target: x86_64-pc-windows-msvc
             machine: x86_64
+            platform: windows
             binary: target/release/tinycorgi.exe
             python: python
           - os: macos-15
             target: aarch64-apple-darwin
             machine: arm64
+            platform: macos
             binary: target/release/tinycorgi
             python: python3
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
-      EXPECTED_SHA: ${{ github.sha }}
-      REQUESTED_SHA: ${{ github.event_name == 'push' && github.sha || inputs.sha }}
+      MODE: ${{ needs.source.outputs.mode }}
+      CHANNEL: ${{ needs.source.outputs.channel }}
+      VERSION: ${{ needs.source.outputs.version }}
+      TAG: ${{ needs.source.outputs.tag }}
+      EXPECTED_SHA: ${{ needs.source.outputs.ref }}
+      EXPECTED_TREE: ${{ needs.source.outputs.tree }}
       EXPECTED_TARGET: ${{ matrix.target }}
       EXPECTED_MACHINE: ${{ matrix.machine }}
       BINARY_PATH: ${{ matrix.binary }}
@@ -64,31 +171,27 @@ jobs:
         run: git config --global core.autocrlf false
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
+          ref: ${{ needs.source.outputs.mode == 'release' && needs.source.outputs.tag || needs.source.outputs.ref }}
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Require main, requested SHA, and exact github.sha revision
+      - name: Verify release tag, version, and checked source
+        if: needs.source.outputs.mode == 'release'
         shell: bash
         run: |
           set -euo pipefail
-          test "${GITHUB_REF:-}" = "refs/heads/main"
-          test "${GITHUB_REF_TYPE:-}" = "branch"
-          requested_sha="${REQUESTED_SHA:-}"
-          test "${#requested_sha}" -eq 40
-          case "$requested_sha" in
-              *[!0-9a-f]*) exit 1 ;;
-          esac
-          test "$requested_sha" = "$EXPECTED_SHA"
-          test "$requested_sha" = "${GITHUB_SHA:-}"
-          head_sha="$(git rev-parse --verify HEAD)"
-          test "$head_sha" = "$EXPECTED_SHA"
-          test "$(git symbolic-ref --quiet HEAD)" = "refs/heads/main"
-          origin_main="$(git rev-parse --verify refs/remotes/origin/main)"
-          test "$origin_main" = "$EXPECTED_SHA"
-          for file in Cargo.lock LICENSE-APACHE LICENSE-MIT; do
-            test "$(git hash-object --no-filters "$file")" = "$(git rev-parse "HEAD:$file")"
-          done
+          git fetch --force --tags origin
+          "$PYTHON" -B scripts/package_release.py check-source \
+            --root . --tag "$TAG" --ref "$EXPECTED_SHA" --tree "$EXPECTED_TREE"
+      - name: Verify rehearsal checkout
+        if: needs.source.outputs.mode != 'release'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse --verify HEAD)" = "$EXPECTED_SHA"
+          test "$(git rev-parse --verify 'HEAD^{tree}')" = "$EXPECTED_TREE"
       - name: Install stable Rust toolchain
         shell: bash
         run: rustup toolchain install stable --profile minimal --no-self-update
@@ -127,15 +230,22 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tree="$(git rev-parse --verify 'HEAD^{tree}')"
           mkdir -p dist
-          "$PYTHON" -B scripts/package_release.py build \
-            --binary "$BINARY_PATH" \
-            --target "$EXPECTED_TARGET" \
-            --ref "$EXPECTED_SHA" \
-            --tree "$tree" \
-            --toolchain "$(rustc -vV | tr -d '\r')" \
+          args=(
+            build
+            --binary "$BINARY_PATH"
+            --target "$EXPECTED_TARGET"
+            --ref "$EXPECTED_SHA"
+            --tree "$EXPECTED_TREE"
+            --toolchain "$(rustc -vV | tr -d '\r')"
+            --run-id "${GITHUB_RUN_ID}"
+            --run-attempt "${GITHUB_RUN_ATTEMPT}"
             --output-dir dist
+          )
+          if [ "$MODE" = "release" ]; then
+            args+=(--tag "$TAG")
+          fi
+          "$PYTHON" -B scripts/package_release.py "${args[@]}"
       - name: Check out the 0.3.0-beta baseline
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
@@ -157,17 +267,32 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          "$PYTHON" -B scripts/package_release.py verify \
-            --root . \
-            --target "$EXPECTED_TARGET" \
-            --output-dir dist \
-            --previous "previous/$BINARY_PATH" \
-            --receipt native.json \
+          args=(
+            verify
+            --root .
+            --target "$EXPECTED_TARGET"
+            --output-dir dist
+            --previous "previous/$BINARY_PATH"
+            --receipt native.json
+            --run-id "${GITHUB_RUN_ID}"
+            --run-attempt "${GITHUB_RUN_ATTEMPT}"
             --smoke
+          )
+          if [ "$MODE" = "release" ]; then
+            args+=(--tag "$TAG")
+          fi
+          "$PYTHON" -B scripts/package_release.py "${args[@]}"
+      - name: Stage the native receipt under its platform directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "native-receipts/${{ matrix.platform }}"
+          mv native.json "native-receipts/${{ matrix.platform }}/native.json"
+      # actions/upload-artifact v4.6.2
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: tinycorgi-native-${{ matrix.target }}
-          path: native.json
+          path: native-receipts/*/native.json
           if-no-files-found: error
           retention-days: 7
       # actions/upload-artifact v4.6.2
@@ -211,7 +336,7 @@ jobs:
         if: always() && runner.os == 'Linux'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: tinycorgi-dashboard-${{ github.sha }}
+          name: tinycorgi-dashboard-${{ needs.source.outputs.ref }}
           path: |
             dashboard/*.log
             dashboard/*.sha256
@@ -222,40 +347,194 @@ jobs:
           retention-days: 7
 
   native-lifecycle-matrix:
-    needs: package
-    if: needs.package.result == 'success'
+    needs: [source, package]
+    if: needs.source.result == 'success' && needs.package.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
+          ref: ${{ needs.source.outputs.mode == 'release' && needs.source.outputs.tag || needs.source.outputs.ref }}
           persist-credentials: false
       - name: Download native lifecycle receipts
+        # Receipts are stored as <platform>/native.json so merging never overwrites one.
         uses: actions/download-artifact@v4
         with:
           pattern: tinycorgi-native-*
           path: native-receipts
+          merge-multiple: true
       - name: Verify the three-platform native lifecycle matrix
         shell: bash
         run: |
           set -euo pipefail
-          version="$(python3 - <<'PY'
-          import tomllib
-          from pathlib import Path
-          data = tomllib.loads(Path('Cargo.toml').read_text(encoding='utf-8'))
-          print(data['workspace']['package']['version'])
-          PY
-          )"
           mkdir -p evidence
           python3 -B bench/tinycorgi-bench/scripts/release-evidence.py native-matrix \
             --receipts native-receipts \
-            --version "$version" \
-            --ref "${GITHUB_SHA}" \
-            --tree "$(git rev-parse --verify "${GITHUB_SHA}^{tree}")" \
+            --version "${{ needs.source.outputs.version }}" \
+            --ref "${{ needs.source.outputs.ref }}" \
+            --tree "${{ needs.source.outputs.tree }}" \
             --out evidence/native-lifecycle-matrix.json
       - uses: actions/upload-artifact@v4
         with:
-          name: tinycorgi-native-lifecycle-matrix-${{ github.sha }}
+          name: tinycorgi-native-lifecycle-matrix-${{ needs.source.outputs.ref }}
           path: evidence/native-lifecycle-matrix.json
+          if-no-files-found: error
+          retention-days: 30
+
+  stable-gates:
+    # Beta and other prerelease tags take the packaging path without H09 stable gates.
+    needs: [source, package, native-lifecycle-matrix]
+    if: >-
+      needs.source.result == 'success' &&
+      needs.source.outputs.mode == 'release' &&
+      needs.source.outputs.channel == 'stable' &&
+      needs.package.result == 'success' &&
+      needs.native-lifecycle-matrix.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      TAG: ${{ needs.source.outputs.tag }}
+      REF: ${{ needs.source.outputs.ref }}
+      TREE: ${{ needs.source.outputs.tree }}
+      VERSION: ${{ needs.source.outputs.version }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ needs.source.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify stable tag source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --force --tags origin
+          python3 -B scripts/package_release.py check-source \
+            --root . --tag "$TAG" --ref "$REF" --tree "$TREE"
+      - name: Download package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: tinycorgi-package-*
+          path: packages
+          merge-multiple: true
+      - name: Download the completed 28800 second soak from this commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          artifact="tinycorgi-native-soak-${REF}-28800"
+          run_ids="$(gh api \
+            "repos/$GITHUB_REPOSITORY/actions/artifacts?name=${artifact}&per_page=100" \
+            --jq ".artifacts[] | select(.expired == false) | [.created_at, .workflow_run.id] | @tsv" \
+            | sort -r | cut -f2)"
+          soak_run_id=""
+          for candidate in $run_ids; do
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/${candidate}" \
+              --jq "select(.path == \".github/workflows/soak-staged.yml\" and .conclusion == \"success\" and .head_sha == \"${REF}\" and .head_repository.full_name == \"${GITHUB_REPOSITORY}\") | .id" \
+              | grep -qx "$candidate"; then
+              soak_run_id="$candidate"
+              break
+            fi
+          done
+          if [ -z "$soak_run_id" ]; then
+            echo "no successful 28800 second soak artifact found for ${REF}" >&2
+            exit 1
+          fi
+          gh run download "$soak_run_id" -n "$artifact" -D soak-artifact
+          printf 'SOAK_RUN_ID=%s\n' "$soak_run_id" >> "$GITHUB_ENV"
+      - name: Verify H09 soak evidence and write the stable gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B scripts/package_release.py stable-gate \
+            --root . --tag "$TAG" --ref "$REF" --tree "$TREE" \
+            --packages-dir packages \
+            --soak-dir soak-artifact \
+            --soak-run-id "$SOAK_RUN_ID" \
+            --run-id "${GITHUB_RUN_ID}" \
+            --run-attempt "${GITHUB_RUN_ATTEMPT}" \
+            --out-dir gate
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tinycorgi-stable-gate-${{ needs.source.outputs.ref }}
+          path: gate/*
+          if-no-files-found: error
+          retention-days: 30
+
+  release-provenance:
+    needs: [source, package, native-lifecycle-matrix, stable-gates]
+    if: >-
+      always() &&
+      needs.source.result == 'success' &&
+      needs.source.outputs.mode == 'release' &&
+      needs.package.result == 'success' &&
+      needs.native-lifecycle-matrix.result == 'success' &&
+      (needs.source.outputs.channel != 'stable' || needs.stable-gates.result == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      TAG: ${{ needs.source.outputs.tag }}
+      REF: ${{ needs.source.outputs.ref }}
+      TREE: ${{ needs.source.outputs.tree }}
+      VERSION: ${{ needs.source.outputs.version }}
+      CHANNEL: ${{ needs.source.outputs.channel }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ needs.source.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify release tag source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --force --tags origin
+          python3 -B scripts/package_release.py check-source \
+            --root . --tag "$TAG" --ref "$REF" --tree "$TREE"
+      - name: Download package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: tinycorgi-package-*
+          path: packages
+          merge-multiple: true
+      - name: Download native receipts and lifecycle matrix
+        uses: actions/download-artifact@v4
+        with:
+          pattern: tinycorgi-native-*
+          path: native-receipts
+          merge-multiple: true
+      - name: Download stable gate evidence
+        if: needs.source.outputs.channel == 'stable'
+        uses: actions/download-artifact@v4
+        with:
+          name: tinycorgi-stable-gate-${{ needs.source.outputs.ref }}
+          path: gate
+      - name: Verify provenance, checksums, and same-run native receipts
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=(
+            provenance
+            --root .
+            --tag "$TAG"
+            --ref "$REF"
+            --tree "$TREE"
+            --version "$VERSION"
+            --channel "$CHANNEL"
+            --run-id "${GITHUB_RUN_ID}"
+            --run-attempt "${GITHUB_RUN_ATTEMPT}"
+            --packages-dir packages
+            --receipts-dir native-receipts
+            --matrix-dir native-receipts
+            --assets-dir release
+          )
+          if [ "$CHANNEL" = "stable" ]; then
+            args+=(--stable-gate gate/stable-gate.json --rc-evidence gate/rc-evidence.json)
+          fi
+          python3 -B scripts/package_release.py "${args[@]}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tinycorgi-release-${{ needs.source.outputs.ref }}
+          path: release/*
           if-no-files-found: error
           retention-days: 30

@@ -33,6 +33,7 @@ pub(super) enum PersistCompletion {
         reply: oneshot::Sender<DaemonMsg>,
     },
     Admission {
+        budget: Option<tinycorgi_protocol::AdmissionBudget>,
         reply: mpsc::Sender<DaemonMsg>,
         reason: String,
         agent_hint: String,
@@ -53,13 +54,15 @@ impl PersistTask {
                 });
             }
             PersistCompletion::Admission {
+                budget,
                 reply,
                 reason,
                 agent_hint,
             } => {
                 let _ = reply.try_send(DaemonMsg::Rejected {
                     reason,
-                    exit_code_suggestion: 75,
+                    budget,
+                    exit_code_suggestion: if budget.is_some() { 78 } else { 75 },
                     agent_hint,
                     diagnosis_id: persisted.then_some(self.diagnosis.job_id),
                 });

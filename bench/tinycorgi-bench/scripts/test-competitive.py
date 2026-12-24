@@ -184,6 +184,15 @@ class ComparisonTests(unittest.TestCase):
                 for command in commands:
                     source = next((Path(command['cwd']) / 'tests').glob('*.rs')).read_text()
                     self.assertLess(source.index('burn(1)'), source.index('96 * 1024 * 1024'))
+            if scenario == 'W2':
+                self.assertEqual(second, 'pytest')
+                pytest = commands[1]
+                self.assertEqual(pytest['argv'][-1], 'test_checksum.py')
+                self.assertNotIn('scripts/test_audit_docs.py', pytest['argv'])
+                self.assertTrue((Path(pytest['cwd']) / 'test_checksum.py').is_file())
+                self.assertTrue(Path(pytest['cwd']).is_relative_to(Path(fixture['root'])))
+                source = (Path(pytest['cwd']) / 'test_checksum.py').read_text()
+                self.assertIn('assert state ==', source)
             if scenario == 'W8':
                 self.assertIn('protocol_contracts', commands[0]['argv'])
                 self.assertIn('adapter_contracts', commands[1]['argv'])
@@ -352,6 +361,38 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(report['fixture']['history'], 'restart')
         self.assertEqual(report['fixture']['daemon_start'], 'ready')
         self.assertTrue(report['fixture']['auto_workers'])
+
+    def test_execute_stops_on_probe_sampling_failure(self):
+        args = SimpleNamespace(out=self.out / 'sampling', config=None,
+                               binary=self.out / 'binary', scenario='W4', rounds=1,
+                               interval_ms=100, iterations=100, daemon_start='socket',
+                               isolate_policy=None, history='cold', auto_workers=False,
+                               coreslot=None, settle_secs=1)
+        args.out.mkdir()
+        host_config = self.out / 'host.toml'
+        host_config.write_text('[policy]\nmonitor_host_pressure=true\n')
+        report = {'rounds': [], 'arms': [*bench.BASELINES, 'coreslot']}
+        arm = {'verified': True, 'residual': False, 'oom_kills': 0,
+               'success_count': 2, 'timeouts': 0,
+               'probe': {'samples': 30, 'scheduled': 49, 'missed': 19,
+                         'p95_ms': 1.0, 'p99_ms': 1.0}}
+        with patch.object(bench.low, 'shared_slice_name', return_value='test.slice'), \
+                patch.object(bench.low, 'shared_parent_group',
+                             return_value='/user.slice/test.slice'), \
+                patch.object(bench.low, 'host_snapshot', return_value={}), \
+                patch.object(bench.low, 'read_meminfo', return_value={}), \
+                patch.object(bench.low, 'write_host_config', return_value=host_config), \
+                patch.object(bench.low, 'read_preset', return_value={}), \
+                patch.object(bench.low, 'preset_settings', return_value=(2, 1, {})), \
+                patch.object(bench.low, 'make_probe_inputs', return_value=(None, self.out)), \
+                patch.object(bench.low, 'run_warmup', return_value={}), \
+                patch.object(bench.low, 'write_report') as write, \
+                patch.object(bench, 'measure', return_value=arm), \
+                patch.object(bench, 'fixture_for', return_value={'crates': []}):
+            with self.assertRaisesRegex(bench.low.HarnessError,
+                                        'insufficient_samples: 30 < 40'):
+                bench.execute(args, report)
+        self.assertTrue(write.called)
 
     def test_auto_workers_spec_and_isolated_prime_targets(self):
         self.ctx.fixture.update(history='restart', auto_workers=True)

@@ -278,6 +278,8 @@ fn sample_client_messages(
             signal: Some("SIGKILL".to_string()),
             peak_mb: Some(2180),
             cgroup_peak_mb: Some(2179),
+            cpu_usage_usec: Some(1100),
+            reclaim_confirmed: Some(true),
             launch_failed: false,
             client_cancelled: false,
             deadline_cpu: Some(tinycorgi_protocol::DeadlineCpuWindow {
@@ -338,6 +340,7 @@ fn sample_daemon_messages(
             allocated_workers: 4,
             explicit_workers: None,
             reservation_mb: 2580,
+            measurements: None,
             duration_ms: 19340,
             exit_code: Some(137),
             signal: Some("SIGKILL".to_string()),
@@ -394,7 +397,12 @@ fn sample_daemon_messages(
         DaemonMsg::Rejected {
             reason: "busy".to_string(),
             exit_code_suggestion: 75,
-            agent_hint: "Do NOT modify code.".to_string(),
+            agent_hint: "Check the host budget.".to_string(),
+            budget: Some(tinycorgi_protocol::AdmissionBudget {
+                needed_mb: 900,
+                ceiling_mb: 800,
+                suggested_workers: Some(1),
+            }),
             diagnosis_id: Some(LeaseId::try_new("ta_test_id").expect("admission ID")),
         },
         DaemonMsg::HeartbeatAck {

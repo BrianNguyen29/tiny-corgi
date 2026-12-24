@@ -3,23 +3,24 @@
 //! All state transitions happen inside [`decide`] using caller-supplied monotonic timestamps and
 //! host pressure snapshots—never performing I/O or reading system clocks directly.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
 use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 use tinycorgi_protocol::{
-    Fingerprint, HostConfig, IngressOrigin, LeaseId, LockKey, PressureConfig, Priority,
-    QueueReasonGroup, ReannouncedLease, SessionId,
+    AdmissionBudget, Fingerprint, HostConfig, IngressOrigin, LeaseId, LockKey, PressureConfig,
+    Priority, QueueReasonGroup, ReannouncedLease, SessionId,
 };
 
 use crate::estimator::MemoryModel;
 
+use fairness::{clear_stale_drain_target, maybe_start_drain, ranked_session_heads};
+
+mod fairness;
+
 const WARMUP_PROBE_WINDOW: Duration = Duration::from_secs(15);
 const PRESSURE_REOPEN_DEBOUNCE: Duration = Duration::from_secs(4);
-const AGING_POINTS_PER_SEC: f64 = 2.0;
-const SESSION_MEMORY_PENALTY_PER_MB: f64 = 0.005;
-const DRAIN_BYPASS_TINY_MAX_MB: u64 = 256;
 const THROTTLED_INTERACTIVE_MAX_MB: u64 = 512;
 
 /// Monotonic snapshot of OS-level memory availability and pressure signals.
@@ -269,16 +270,21 @@ pub enum ScheduleDecision {
         /// `true` if granted under bounded-wait emergency `W=1` fallback.
         degraded_mode: bool,
     },
-    /// Reject a request that exceeded `agent_max_queue_wait_sec` and could not degrade safely.
+    /// Reject a request that is structurally infeasible or exceeded `agent_max_queue_wait_sec`
+    /// and could not degrade safely.
     Reject {
         /// Request ID removed from its session queue.
         request_id: u64,
         /// Owning session ID.
         session_id: SessionId,
-        /// Human-readable reason.
+        /// Human-readable reason with a stable machine-readable prefix.
         reason: String,
-        /// Structured hint for the coding agent (`EX_TEMPFAIL 75`).
+        /// Actionable guidance for the client.
         agent_hint: String,
+        /// Structured admission budget for structurally impossible requests; `None` for queue
+        /// timeout rejections that keep the legacy timeout contract.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        budget: Option<AdmissionBudget>,
     },
     /// Update queue position/reason for a request that remains waiting.
     UpdateWait {
@@ -504,15 +510,6 @@ impl SchedulerState {
         })
     }
 
-    fn session_active_mb(&self) -> HashMap<SessionId, u64> {
-        let mut totals: HashMap<SessionId, u64> = HashMap::new();
-        for lease in self.running.values() {
-            *totals.entry(lease.session_id.clone()).or_default() +=
-                lease.reservation_mb.max(lease.usage_mb);
-        }
-        totals
-    }
-
     fn has_active_cold_start_probe(&self, now: Duration) -> bool {
         self.running.values().any(|lease| {
             lease.is_cold_start && now.saturating_sub(lease.granted_at) < WARMUP_PROBE_WINDOW
@@ -529,31 +526,14 @@ impl SchedulerState {
         None
     }
 
-    fn lock_conflicts_with_drain(&self, req: &QueuedRequest) -> bool {
-        let Some(target_id) = self.drain_target else {
-            return false;
-        };
-        let Some(target) = self
-            .session_queues
-            .values()
-            .filter_map(VecDeque::front)
-            .find(|r| r.request_id == target_id)
-        else {
-            return false;
-        };
-        if req.request_id == target_id {
-            return false;
-        }
-        let est_one = req.memory_model.estimate_mb(1);
-        let shares_lock = req.locks.iter().any(|l| target.locks.contains(l));
-        est_one > DRAIN_BYPASS_TINY_MAX_MB || shares_lock
-    }
-
     fn remove_session_head(&mut self, session_id: &SessionId) -> Option<QueuedRequest> {
         let queue = self.session_queues.get_mut(session_id)?;
         let popped = queue.pop_front();
         if let Some(request) = &popped {
             self.last_wait_reason_groups.remove(&request.request_id);
+            if self.drain_target == Some(request.request_id) {
+                self.drain_target = None;
+            }
         }
         if queue.is_empty() {
             self.session_queues.remove(session_id);
@@ -573,9 +553,6 @@ impl SchedulerState {
         let is_heavy = req.memory_model.estimate_mb(1) > (self.pressure.mem_total_mb / 4);
         if is_heavy {
             self.last_heavy_grant_at = Some(now);
-        }
-        if self.drain_target == Some(req.request_id) {
-            self.drain_target = None;
         }
         for lock in &req.locks {
             self.held_locks.insert(lock.clone(), lease_id.clone());
@@ -634,9 +611,10 @@ pub const fn ratchet_reservation_mb(reservation_mb: u64, usage_mb: u64) -> u64 {
 
 /// Pure scheduling step advancing `state` at monotonic time `now` (`INV-02`).
 ///
-/// Evaluates session heads via WFQ + aging, checks drain-for-heavy, enforces atomic locks,
-/// probe-slot / stagger / hysteresis gates, selects maximal worker count `W*`, and handles
-/// bounded agent queue timeouts.
+/// Eliminates structurally impossible session heads before drain selection, then evaluates
+/// remaining heads via WFQ + aging, checks drain-for-heavy, enforces atomic locks, probe-slot /
+/// stagger / hysteresis gates, selects maximal worker count `W*`, and handles bounded agent
+/// queue timeouts.
 pub fn decide(
     state: &mut SchedulerState,
     cfg: &HostConfig,
@@ -662,6 +640,15 @@ pub fn decide(
                 continue;
             };
             debug_assert_eq!(req.request_id, req_id);
+
+            if let Some(infeasible) = impossible_request(state, cfg, &req) {
+                let popped = state
+                    .remove_session_head(&sid)
+                    .unwrap_or_else(|| unreachable!("head checked immediately above"));
+                decisions.push(reject_impossible(popped, infeasible));
+                made_progress = true;
+                break;
+            }
 
             match evaluate_candidate(state, cfg, &req, now) {
                 CandidateOutcome::Grant {
@@ -703,43 +690,75 @@ pub fn decide(
     decisions
 }
 
-fn clear_stale_drain_target(state: &mut SchedulerState) {
-    if let Some(target_id) = state.drain_target {
-        let still_head = state
-            .session_queues
-            .values()
-            .filter_map(VecDeque::front)
-            .any(|r| r.request_id == target_id);
-        if !still_head {
-            state.drain_target = None;
-        }
+/// Absolute ceiling at idle. A busy host or another lease can only reduce actual headroom.
+fn admission_ceiling(state: &SchedulerState, cfg: &HostConfig, req: &QueuedRequest) -> Option<u64> {
+    let total = state.pressure.mem_total_mb;
+    if total == 0 || state.pressure.mem_available_mb > total || cfg.host.max_managed_memory_pct == 0
+    {
+        return None;
     }
+    let emergency =
+        req.origin.is_agent_bounded_wait() && req.explicit_workers.is_none_or(|w| w <= 1);
+    let reserve = if emergency {
+        cfg.host.memory_reserve_mb / 2
+    } else {
+        cfg.host.memory_reserve_mb
+    };
+    let pool = total.saturating_mul(u64::from(cfg.host.max_managed_memory_pct)) / 100;
+    Some(pool.min(total.saturating_sub(reserve)))
 }
 
-fn ranked_session_heads(state: &SchedulerState, now: Duration) -> Vec<(u64, SessionId)> {
-    let session_mb = state.session_active_mb();
-    let mut candidates: Vec<(f64, Duration, u64, SessionId)> = state
-        .session_queues
-        .iter()
-        .filter_map(|(sid, q)| q.front().map(|req| (sid, req)))
-        .map(|(sid, req)| {
-            let waited_sec = now.saturating_sub(req.enqueued_at).as_secs_f64();
-            let active_mb = session_mb.get(sid).copied().unwrap_or(0) as f64;
-            let score = req.priority.base_score() + AGING_POINTS_PER_SEC * waited_sec
-                - SESSION_MEMORY_PENALTY_PER_MB * active_mb;
-            (score, req.enqueued_at, req.request_id, sid.clone())
-        })
-        .collect();
+/// The estimate is monotone. Binary search avoids scanning an untrusted explicit worker limit.
+fn lower_worker_limit(model: MemoryModel, requested: u32, ceiling: u64) -> Option<u32> {
+    let (mut low, mut high) = (0, requested);
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        if model.estimate_mb(mid) <= ceiling {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    (low > 0).then_some(low)
+}
 
-    candidates.sort_by(|a, b| {
-        b.0.total_cmp(&a.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.cmp(&b.2))
-    });
-    candidates
-        .into_iter()
-        .map(|(_, _, id, sid)| (id, sid))
-        .collect()
+fn impossible_request(
+    state: &SchedulerState,
+    cfg: &HostConfig,
+    req: &QueuedRequest,
+) -> Option<AdmissionBudget> {
+    if state.host_hold.is_some() {
+        return None;
+    }
+    let ceiling_mb = admission_ceiling(state, cfg, req)?;
+    let workers = req.explicit_workers.unwrap_or(1).max(1);
+    let needed_mb = req.memory_model.estimate_mb(workers);
+    (needed_mb > ceiling_mb).then(|| AdmissionBudget {
+        needed_mb,
+        ceiling_mb,
+        suggested_workers: lower_worker_limit(req.memory_model, workers, ceiling_mb),
+    })
+}
+
+fn reject_impossible(req: QueuedRequest, budget: AdmissionBudget) -> ScheduleDecision {
+    let AdmissionBudget {
+        needed_mb,
+        ceiling_mb,
+        suggested_workers,
+    } = budget;
+    let (limit, agent_hint) = match suggested_workers {
+        Some(w) => (w.to_string(), format!("Reduce the runner's explicit parallelism to {w} workers or fewer, or remove the explicit limit to let TinyCorgi choose.")),
+        None => ("none".to_owned(), "Even one worker exceeds this budget. Reduce the workload or inspect the host budget with tinycorgi doctor.".to_owned()),
+    };
+    ScheduleDecision::Reject {
+        request_id: req.request_id,
+        session_id: req.session_id,
+        reason: format!(
+            "code=infeasible_memory; needed_mb={needed_mb}; ceiling_mb={ceiling_mb}; suggested_workers={limit}; minimum reservation {needed_mb} MiB exceeds the idle host budget of {ceiling_mb} MiB"
+        ),
+        agent_hint,
+        budget: Some(budget),
+    }
 }
 
 fn handle_waiting_candidate(
@@ -753,11 +772,8 @@ fn handle_waiting_candidate(
     let max_agent_wait = Duration::from_secs(cfg.policy.agent_max_queue_wait_sec);
     let max_heavy_wait = Duration::from_secs(cfg.policy.max_wait_heavy_sec);
 
-    if state.drain_target.is_none()
-        && matches!(reason, WaitReason::InsufficientHeadroom { .. })
-        && now.saturating_sub(req.enqueued_at) >= max_heavy_wait
-    {
-        state.drain_target = Some(req.request_id);
+    if matches!(reason, WaitReason::InsufficientHeadroom { .. }) {
+        maybe_start_drain(state, req, now, max_heavy_wait);
     }
 
     if req.origin.is_agent_bounded_wait() && now.saturating_sub(req.enqueued_at) >= max_agent_wait {
@@ -771,19 +787,24 @@ fn handle_waiting_candidate(
         let popped = state
             .remove_session_head(sid)
             .unwrap_or_else(|| unreachable!("head checked by caller"));
-        let need_mb = popped
+        let needed = popped
             .memory_model
             .estimate_mb(popped.explicit_workers.unwrap_or(1));
-        let avail_mb = state.pressure.mem_available_mb;
+        let ceiling = admission_ceiling(state, cfg, &popped)
+            .map_or_else(|| "unknown".to_owned(), |v| v.to_string());
         return Some(ScheduleDecision::Reject {
             request_id: popped.request_id,
             session_id: popped.session_id,
-            reason: reason.describe(),
-            agent_hint: format!(
-                "Do NOT modify code. Admission deferred after {}s (need ~{need_mb} MB, OS available {avail_mb} MB; reason: {}). Retry later or use tinycorgi_wait.",
-                cfg.policy.agent_max_queue_wait_sec,
+            reason: format!(
+                "code=admission_timeout; cause={}; needed_mb={needed}; ceiling_mb={ceiling}; {}",
+                reason.code(),
                 reason.describe()
             ),
+            agent_hint: format!(
+                "Admission deferred after {}s. Check tinycorgi status --verbose and retry when resources are available.",
+                max_agent_wait.as_secs()
+            ),
+            budget: None,
         });
     }
 
@@ -866,6 +887,19 @@ enum WaitReason {
 }
 
 impl WaitReason {
+    fn code(&self) -> &'static str {
+        match self {
+            Self::PressureGateThrottled => "pressure_gate_throttled",
+            Self::HostHold(_) => "host_hold",
+            Self::LockHeld { .. } => "lock_held",
+            Self::DrainForHeavyActive { .. } => "drain_for_heavy",
+            Self::ColdStartProbeBusy => "cold_start_probe_busy",
+            Self::InteractiveProbeStagger { .. } => "interactive_probe_stagger",
+            Self::WarmupStagger => "warmup_stagger",
+            Self::InsufficientHeadroom { .. } => "insufficient_headroom",
+        }
+    }
+
     fn group(&self) -> QueueReasonGroup {
         match self {
             Self::PressureGateThrottled | Self::HostHold(_) => QueueReasonGroup::Pressure,

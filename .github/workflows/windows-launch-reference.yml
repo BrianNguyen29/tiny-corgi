@@ -36,7 +36,13 @@ jobs:
           exit /b %errorlevel%
           "@ | Set-Content -Encoding ascii $build
           cmd.exe /d /c $build
-      - name: Match direct, minimal launcher and shim on four registered entrypoints
+      # Explicit windows-launch scope: the four distinct registered entrypoints
+      # (cargo, uv, npm, make) at exactly 100 pairs each with launcher controls.
+      # Failures or missing controls still fail closed, and report.json always
+      # records full_matrix_status=INCOMPLETE so this run never claims full
+      # compatibility. The launcher microbenchmark is measured separately from
+      # shim parity and overhead.
+      - name: Measure four Windows launch controls (windows-launch scope)
         shell: pwsh
         run: |
           python -m pip install --disable-pip-version-check --no-cache-dir uv==0.10.9
@@ -65,7 +71,9 @@ jobs:
           Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber |
             ConvertTo-Json | Set-Content -Encoding utf8 "$out\host.json"
           python bench/tinycorgi-bench/scripts/verify-shim-transparency.py "$out\manifest.json" --shims $shims `
-            --missing-socket "$out\unused.sock" --out "$out\report.json" --windows-launcher "$out\launch.exe"
+            --missing-socket "$out\unused.sock" --out "$out\report.json" --scope windows-launch `
+            --windows-launcher "$out\launch.exe"
+          exit $LASTEXITCODE
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.0
         if: always()
         with:

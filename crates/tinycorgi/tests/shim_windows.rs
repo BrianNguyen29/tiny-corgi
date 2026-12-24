@@ -103,6 +103,7 @@ async fn exercise_console_passthrough(test_exe: &Path) {
         unsafe { SetConsoleCtrlHandler(Some(keep_console_controller_alive), 1) },
         0
     );
+    let (owner_pid, owner_start) = lease_owner_env();
     let mut child = tokio::process::Command::new(shim(&shims, "pytest"))
         .args(["--exact", "shim_windows_ctrl_c_preserves_runner_exit_code"])
         .env(
@@ -110,6 +111,8 @@ async fn exercise_console_passthrough(test_exe: &Path) {
             std::env::join_paths([&shims, &real]).expect("fixture PATH"),
         )
         .env("TINYCORGI_LEASE", "tc_console_fixture")
+        .env("TINYCORGI_LEASE_OWNER_PID", owner_pid)
+        .env("TINYCORGI_LEASE_OWNER_START", owner_start)
         .env_remove("TINYCORGI_SHIM_DEPTH")
         .env(CONSOLE_FIXTURE, "worker")
         .env(CONSOLE_READY, &ready)
@@ -154,6 +157,7 @@ fn shim_windows_preserves_runner_filename_case() {
     .expect("runner binary");
     install(&shims);
 
+    let (owner_pid, owner_start) = lease_owner_env();
     let output = Command::new(shim(&shims, "pytest"))
         .args(["--exact", "shim_windows_preserves_runner_filename_case"])
         .env(
@@ -162,6 +166,8 @@ fn shim_windows_preserves_runner_filename_case() {
         )
         .env("PATHEXT", ".EXE;.CMD")
         .env("TINYCORGI_LEASE", "tc_filename_fixture")
+        .env("TINYCORGI_LEASE_OWNER_PID", owner_pid)
+        .env("TINYCORGI_LEASE_OWNER_START", owner_start)
         .env_remove("TINYCORGI_SHIM_DEPTH")
         .env(ARGV0_FIXTURE, "1")
         .output()
@@ -193,8 +199,17 @@ fn shim(dir: &Path, runner: &str) -> PathBuf {
     dir.join(format!("{runner}.exe"))
 }
 
+/// Identity of this live test process as the managing ancestor of a nested shim command.
+fn lease_owner_env() -> (String, String) {
+    let pid = std::process::id();
+    let start = tinycorgi_core::platform::process_start_time(pid).expect("test start time");
+    (pid.to_string(), start.to_string())
+}
+
 fn shim_command(shims: &Path, real: &Path, cwd: &Path, args: &[&str], lease: &str) -> Output {
-    Command::new(shim(shims, "pytest"))
+    let (owner_pid, owner_start) = lease_owner_env();
+    let mut command = Command::new(shim(shims, "pytest"));
+    command
         .args(args)
         .current_dir(cwd)
         .env(
@@ -203,9 +218,13 @@ fn shim_command(shims: &Path, real: &Path, cwd: &Path, args: &[&str], lease: &st
         )
         .env("TINYCORGI_SOCKET", cwd.join("missing.socket"))
         .env("TINYCORGI_LEASE", lease)
-        .env_remove("TINYCORGI_SHIM_DEPTH")
-        .output()
-        .expect("run linked pytest")
+        .env_remove("TINYCORGI_SHIM_DEPTH");
+    if !lease.is_empty() {
+        command
+            .env("TINYCORGI_LEASE_OWNER_PID", owner_pid)
+            .env("TINYCORGI_LEASE_OWNER_START", owner_start);
+    }
+    command.output().expect("run linked pytest")
 }
 
 /// Writes the batch runner fixture used by the `PATHEXT` tests.

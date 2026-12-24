@@ -150,6 +150,7 @@ def build_history(out, history, rounds=EXPECTED_ROUNDS, arms=None):
                 "daemon": {"exit": 0},
                 "jobs": jobs,
                 "parent_cpu": None,
+                "aggregate": {"throughput": {"jobs_per_sec": 1.0}},
             }
             if name == "managed":
                 arm["daemon_startup"] = {
@@ -175,6 +176,8 @@ def build_history(out, history, rounds=EXPECTED_ROUNDS, arms=None):
             "digest": "a" * 64,
             "history": history,
             "daemon_start": "ready",
+            "work_ms": 1,
+            "iterations": 50000000,
         },
         "policies": competitive.policy_settings(config, None),
         "config_sha256": competitive.low._digest(config),
@@ -289,6 +292,15 @@ class CompetitiveMatrixTest(unittest.TestCase):
             self.assertEqual(gaps["coreslot"]["0"]["p50_ms"], 2.0)
 
         self.assertEqual(summary["histories"]["cold"]["fixture_digest"], "a" * 64)
+        cold = summary["histories"]["cold"]
+        self.assertEqual(cold["sampling"]["interval_ms"], 25)
+        self.assertEqual(cold["sampling"]["iterations"], 50000000)
+        self.assertEqual(cold["sampling"]["minimum_samples"], 40)
+        self.assertEqual(cold["latency_ms"]["direct"]["probe_response_p95_ms"]["n"], 6)
+        self.assertEqual(cold["latency_ms"]["direct"]["probe_response_p95_ms"]["p50_ms"], 10.0)
+        self.assertEqual(cold["arm_metrics"]["managed"]["makespan_ms"]["p50_ms"], 120.0)
+        self.assertEqual(cold["arm_metrics"]["managed"]["probe"]["samples"]["missing"], 0)
+        self.assertEqual(cold["observations"]["arms"]["managed"]["jobs_per_sec"]["n"], 6)
         missing_fields = [entry["field"] for entry in summary["missing_telemetry"]]
         self.assertIn("internal_queue_ms", missing_fields)
         coreslot_missing = [
@@ -472,6 +484,77 @@ class CompetitiveMatrixTest(unittest.TestCase):
             self.assertIn("COMPLETE", result.stdout)
             self.assertTrue(out.is_file())
 
+    def test_public_summary_redacts_paths_and_keeps_metrics(self):
+        summary = summarize_dirs(self.cold, self.warm)
+        summary["reasons"] = [
+            "/home/runner/work/private-repo failed",
+            "C:\\Users\\runner\\secret\\report.json",
+            "https://example.invalid/core-slot/coreslot",
+            "safe_reason",
+        ]
+        summary["histories"]["cold"]["reasons"].append(
+            "/tmp/private-cache/round-1.jsonl unreadable"
+        )
+        public = MATRIX.public_summary(summary)
+        self.assertTrue(public["anonymized"])
+        encoded = json.dumps(public)
+        self.assertNotIn("private-repo", encoded)
+        self.assertNotIn("private-cache", encoded)
+        self.assertNotIn("secret", encoded)
+        self.assertIn("safe_reason", encoded)
+        self.assertIn("https://example.invalid/core-slot/coreslot", encoded)
+        self.assertEqual(public["status"], "COMPLETE")
+        self.assertEqual(
+            public["histories"]["cold"]["latency_ms"]["direct"]
+            ["probe_response_p95_ms"]["p50_ms"],
+            10.0,
+        )
+        self.assertEqual(
+            public["histories"]["warm"]["paired"]["direct"]["makespan_ms"]["median"],
+            120.0 / 90.0,
+        )
+        self.assertIn("<redacted-path>", encoded)
+
+    def test_cli_public_summary_matches_allowlist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "summary.json"
+            public_out = root / "public-summary.json"
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(MODULE_PATH),
+                    "summarize",
+                    "--cold",
+                    str(self.cold),
+                    "--warm",
+                    str(self.warm),
+                    "--out",
+                    str(out),
+                    "--public-out",
+                    str(public_out),
+                    "--expected-rounds",
+                    str(EXPECTED_ROUNDS),
+                    "--binary-sha256",
+                    BINARY_SHA,
+                    "--coreslot-sha256",
+                    CORESLOT_SHA,
+                    "--coreslot-commit",
+                    CORESLOT_COMMIT,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            public = json.loads(public_out.read_text(encoding="utf-8"))
+            self.assertTrue(public["anonymized"])
+            self.assertEqual(public["status"], "COMPLETE")
+            for key in ("arm_metrics", "latency_ms", "observations", "sampling"):
+                self.assertIn(key, public["histories"]["cold"])
+            self.assertNotIn("fixture_root", json.dumps(public))
+
     def test_workflow_invariants(self):
         text = WORKFLOW_PATH.read_text(encoding="utf-8")
         self.assertRegex(text, r"(?m)^on:\n  workflow_dispatch:")
@@ -511,13 +594,15 @@ class CompetitiveMatrixTest(unittest.TestCase):
         self.assertIn("--coreslot \"$CORESLOT_BINARY\"", text)
         self.assertIn("--scenario \"$BENCH_SCENARIO\"", text)
         self.assertIn("--rounds \"$ROUNDS\"", text)
-        self.assertIn("--iterations 50000000", text)
-        self.assertIn("--interval-ms 50", text)
+        self.assertIn("--iterations 200000000", text)
+        self.assertIn("--interval-ms 100", text)
         self.assertIn("--settle-secs 10", text)
+        self.assertNotIn("--iterations 50000000", text)
+        self.assertNotIn("--interval-ms 50", text)
         self.assertNotIn("--iterations 10000000", text)
-        self.assertNotIn("--interval-ms 100", text)
-        self.assertNotIn("--iterations 200000000", text)
         self.assertNotIn("--interval-ms 25", text)
+        self.assertIn("--public-out \"$matrix/public-summary.json\"", text)
+        self.assertIn("public-summary.json", text)
         self.assertIn("test \"$ROUNDS\" -ge 6", text)
         self.assertIn("--replay \"$out\"", text)
         self.assertIn("competitive-matrix.py", text)

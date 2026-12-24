@@ -468,6 +468,7 @@ async fn ipc_rejects_oversized_frame_and_checks_permissions() {
                 exit_code_suggestion: 75,
                 agent_hint: "retry".to_string(),
                 diagnosis_id: None,
+                budget: None,
             },
         )
         .await

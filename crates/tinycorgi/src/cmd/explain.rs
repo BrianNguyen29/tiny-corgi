@@ -124,6 +124,10 @@ fn render_text(diagnosis: &DiagnosisPayload) -> String {
 
 fn describe(evidence: &Evidence) -> String {
     match evidence {
+        Evidence::InfeasibleMemory { budget } => format!(
+            "Minimum reservation {} MiB exceeds host budget {} MiB",
+            budget.needed_mb, budget.ceiling_mb
+        ),
         Evidence::ContainedLaunchFailed => "Contained launch failed".into(),
         Evidence::AdmissionWaitExpired {
             queue_limit_sec,
@@ -217,6 +221,7 @@ mod tests {
                 allocated_workers: 2,
                 explicit_workers: Some(2),
                 reservation_mb: 1_024,
+                measurements: None,
                 duration_ms: 5_000,
                 exit_code: Some(101),
                 signal: None,

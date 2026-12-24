@@ -1,0 +1,25 @@
+name: Bug report
+description: Describe a reproducible problem.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report is public. Remove secrets, private paths, hostnames, repository names and session identifiers. Never attach raw logs or history databases. Follow the [security policy](https://github.com/BrianNguyen29/tiny-corgi/security/policy) for vulnerabilities.
+  - type: textarea
+    attributes:
+      label: Environment
+      description: TinyCorgi version, operating system, architecture, RAM and containment level.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Steps to reproduce
+      description: Give minimal commands using a public or synthetic workload. Include explicit worker flags.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Expected and observed behavior
+      description: Include exit status, frequency and the smallest redacted error excerpt.
+    validations:
+      required: true

@@ -180,6 +180,7 @@ mod tests {
                 allocated_workers: 4,
                 explicit_workers: None,
                 reservation_mb: 512,
+                measurements: None,
                 duration_ms: 10,
                 exit_code: Some(137),
                 signal: None,

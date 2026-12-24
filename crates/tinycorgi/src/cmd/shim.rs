@@ -262,11 +262,9 @@ pub(crate) fn dispatch(name: &str, args: &[OsString]) -> anyhow::Result<i32> {
     ensure!(depth < MAX_DEPTH, "shim recursion limit reached for {name}");
     let program = imp::locate_real_runner(name, &std::env::current_exe()?)?;
     let cwd = std::env::current_dir()?;
-    // An inherited lease bypasses negotiation even when applying its worker bound.
-    if let Some(lease_id) = std::env::var("TINYCORGI_LEASE")
-        .ok()
-        .and_then(|id| LeaseId::try_new(id).ok())
-    {
+    // A validated inherited lease bypasses negotiation even when applying its worker bound;
+    // stale or unrelated environment values keep normal daemon scheduling.
+    if let Some(lease_id) = crate::executor::inherited_lease::inherited_lease() {
         if let Some(shaped) = shape_nested(name, &program, args, &lease_id) {
             let args = shaped
                 .args
@@ -334,7 +332,7 @@ fn shape_nested(
 ) -> Option<tinycorgi_core::adapters::ShapedCommand> {
     use tinycorgi_core::adapters::{AdapterCapabilities, shape_command};
 
-    let workers = std::env::var("TINYCORGI_WORKERS")
+    let workers = std::env::var(crate::executor::inherited_lease::WORKERS_ENV)
         .ok()?
         .parse::<std::num::NonZeroU32>()
         .ok()?;

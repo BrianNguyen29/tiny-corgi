@@ -115,6 +115,7 @@ async fn serve(
                         exit_code_suggestion: 75,
                         agent_hint: String::new(),
                         diagnosis_id: None,
+                        budget: None,
                     })
                 } else {
                     Some(script.grants.remove(0))
@@ -176,6 +177,7 @@ fn diagnosis_for(lease_id: &LeaseId, classification: OutcomeClass) -> DiagnosisP
             allocated_workers: 4,
             explicit_workers: None,
             reservation_mb: 1024,
+            measurements: None,
             duration_ms: 5,
             exit_code: Some(137),
             signal: None,
@@ -745,6 +747,8 @@ async fn request_retry_lease(socket: &Path, worktree: &Path) -> LeaseId {
             signal: None,
             peak_mb: None,
             cgroup_peak_mb: None,
+            cpu_usage_usec: None,
+            reclaim_confirmed: None,
             launch_failed: true,
             client_cancelled: false,
             deadline_cpu: None,
@@ -872,6 +876,8 @@ fn environmental_oom_report(lease_id: LeaseId) -> ClientMsg {
         signal: None,
         peak_mb: Some(100),
         cgroup_peak_mb: None,
+        cpu_usage_usec: None,
+        reclaim_confirmed: None,
         launch_failed: false,
         client_cancelled: false,
         deadline_cpu: None,

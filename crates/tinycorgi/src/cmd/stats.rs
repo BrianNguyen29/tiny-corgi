@@ -114,6 +114,13 @@ fn render_stats_text(stats: &RunStats, compare_workers: bool, efficiency: bool) 
             "{} · {} workers · {} runs · mean {:.1} ms",
             group.runner, group.workers, group.runs, group.mean_duration_ms
         );
+        if let (Some(mean), Some(n)) = (group.mean_absolute_grant_error_mb, group.forecast_samples)
+        {
+            let _ = writeln!(
+                out,
+                "  Mean absolute grant error {mean:.1} MiB ({n} samples)"
+            );
+        }
     }
     if compare_workers && stats.workers.is_empty() {
         let _ = writeln!(out, "No worker comparison samples");
@@ -171,6 +178,13 @@ fn render_efficiency_lines(out: &mut String, data: &tinycorgi_core::store::Effic
         } else {
             let _ = writeln!(out, "{label} unavailable");
         }
+    }
+    if data.forecast_samples > 0 {
+        let _ = writeln!(
+            out,
+            "Initial grant below peak {} · above peak {} · paired {}",
+            data.underestimated, data.overestimated, data.forecast_samples
+        );
     }
     if let Some(locks) = data.lock_waits {
         let _ = writeln!(
@@ -270,6 +284,8 @@ mod tests {
                 workers: 2,
                 runs: 3,
                 mean_duration_ms: 180.0,
+                forecast_samples: Some(2),
+                mean_absolute_grant_error_mb: Some(192.0),
             }],
             efficiency: Some(Efficiency {
                 queue_samples: 2,
@@ -287,6 +303,7 @@ mod tests {
             "Duration p50 100 ms, p95 250 ms",
             "Peak memory p95 512 MiB",
             "cargo · 2 workers · 3 runs · mean 180.0 ms",
+            "Mean absolute grant error 192.0 MiB (2 samples)",
             "Queue mean 10.0 ms, p95 20 ms",
             "Mean peak / reserved 50.0%",
             "Over reservation 33.3% of paired samples",

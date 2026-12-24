@@ -683,12 +683,25 @@ class ProbeTest(unittest.TestCase):
 
     def test_mixed_workload_keeps_cargo_flags_local(self):
         with tempfile.TemporaryDirectory() as root:
-            fixture = LOW_CORE.write_fixture(Path(root), 100, mixed=True)
+            fixture = LOW_CORE.write_fixture(Path(root), 100, iterations=50, mixed=True)
             cargo, pytest = LOW_CORE.job_commands(fixture, 2)
             self.assertIn("-j", cargo["argv"])
             self.assertEqual(pytest["argv"][0], "pytest")
+            self.assertEqual(pytest["argv"][-1], "test_checksum.py")
             self.assertNotIn("-j", pytest["argv"])
+            self.assertNotIn("scripts/test_audit_docs.py", pytest["argv"])
+            generated = Path(pytest["cwd"]) / "test_checksum.py"
+            self.assertTrue(generated.is_file())
+            self.assertIn("assert state ==", generated.read_text())
             self.assertEqual(LOW_CORE.count_tests("2 passed in 0.13s")["passed"], 2)
+
+            with tempfile.TemporaryDirectory() as other:
+                second = LOW_CORE.write_fixture(
+                    Path(other), 100, iterations=50, mixed=True
+                )
+                self.assertEqual(fixture["digest"], second["digest"])
+                second_file = Path(LOW_CORE.job_commands(second, 2)[1]["cwd"]) / "test_checksum.py"
+                self.assertEqual(generated.read_text(), second_file.read_text())
 
     def test_go_worker_flags_and_counts(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -12,13 +12,13 @@ pub use config::{
     ProfileRule, ProjectMeta, RepoHintsConfig, ShimsConfig, UnavailablePolicy,
 };
 pub use diagnosis::{
-    DeadlineCpuWindow, DiagnosisPayload, Evidence, ExecutionSummary, OutcomeClass,
-    RecommendedAction, RecommendedActionType,
+    DeadlineCpuWindow, DiagnosisPayload, Evidence, ExecutionMeasurements, ExecutionSummary,
+    OutcomeClass, RecommendedAction, RecommendedActionType,
 };
 pub use ipc::{
-    ActiveJobView, ClientMsg, ContainmentHandle, DaemonMsg, HeldLockView, HostStatusSnapshot,
-    MAX_IPC_FRAME_BYTES, PROTOCOL_VERSION, QueueReasonGroup, QueuedJobView, ReannouncedLease,
-    WireEnvelope,
+    ActiveJobView, AdmissionBudget, ClientMsg, ContainmentHandle, DaemonMsg, HeldLockView,
+    HostStatusSnapshot, MAX_IPC_FRAME_BYTES, PROTOCOL_VERSION, QueueReasonGroup, QueuedJobView,
+    ReannouncedLease, WireEnvelope,
 };
 pub use model::{
     CapabilityLevel, Fingerprint, IngressOrigin, LeaseId, LockKey, LockScope, ModelError,

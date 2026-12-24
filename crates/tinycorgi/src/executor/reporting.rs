@@ -40,34 +40,48 @@ pub(super) async fn report_launch_failed(
         matched_log_patterns: Vec::new(),
         stderr_tail: String::new(),
         stdout_tail: String::new(),
+        cpu_usage_usec: None,
+        reclaim_confirmed: None,
     };
     // The daemon keeps an unattached lease until the owner exits and discovery confirms cleanup.
     let _ = timeout(DAEMON_RESPONSE_TIMEOUT, write_frame(stream, &report)).await;
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn report_completed_job(
     stream: Option<LocalIpcStream>,
     ctx: &ReannounceContext,
     summary: &ExitStatusSummary,
     stats: &ContainmentStats,
+    cleanup_confirmed: bool,
     tails: DiagnosticTails,
 ) -> Option<Box<DiagnosisPayload>> {
     let duration_ms = u64::try_from(ctx.started.elapsed().as_millis()).unwrap_or(u64::MAX);
     timeout(
         DAEMON_RESPONSE_TIMEOUT,
-        report_completion(stream, ctx, duration_ms, summary, stats, tails),
+        report_completion(
+            stream,
+            ctx,
+            duration_ms,
+            summary,
+            stats,
+            cleanup_confirmed,
+            tails,
+        ),
     )
     .await
     .ok()
     .flatten()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn report_completion(
     stream: Option<LocalIpcStream>,
     ctx: &ReannounceContext,
     duration_ms: u64,
     summary: &ExitStatusSummary,
     stats: &ContainmentStats,
+    cleanup_confirmed: bool,
     tails: DiagnosticTails,
 ) -> Option<Box<DiagnosisPayload>> {
     let mut stream = match stream {
@@ -91,6 +105,8 @@ async fn report_completion(
         matched_log_patterns: Vec::new(),
         stderr_tail: tails.stderr,
         stdout_tail: tails.stdout,
+        cpu_usage_usec: stats.scope_cpu.map(|v| v.0),
+        reclaim_confirmed: Some(cleanup_confirmed),
     };
 
     write_frame(&mut stream, &report).await.ok()?;
