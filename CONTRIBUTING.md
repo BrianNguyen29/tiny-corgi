@@ -39,7 +39,15 @@ For a native rehearsal, select **Release packaging rehearsal** in Actions, choos
 
 - Keep Markdown links relative and valid. `make doc-audit` checks local links, heading anchors, and stale terms across Markdown files.
 - Verify command names, options, and environment variables against the CLI definitions and source in the repository.
-- Update `README.md` when user-facing setup, platform support, or commands change. Record notable changes under `## [Unreleased]` in `CHANGELOG.md`.
+- Keep [English](README.md) and [Vietnamese](README.vi.md) instructions and measurements in sync. Record notable changes under `## [Unreleased]` in `CHANGELOG.md`.
+
+## Before publishing
+
+Start from the public `main` branch. Review the entire branch history and diff before pushing. GitHub exposes every branch in a public repository. Keep private work in a separate repository.
+
+Use `tinycorgi top --demo` for screenshots and recordings. Check every frame for usernames, paths, prompts and credentials. Share aggregate benchmark results with the command, platform, sample size and revision. Keep raw traces, job logs, local configuration and session notes out of commits and issue attachments.
+
+If a credential is exposed, revoke it immediately and follow the [security policy](SECURITY.md). Removing a branch cannot recall copies of the data.
 
 ## Code changes
 

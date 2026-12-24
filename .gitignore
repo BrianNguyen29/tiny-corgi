@@ -9,6 +9,26 @@
 *.db-shm
 *.db.corrupt*
 
+# Local configuration, credentials and captures
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.log
+*.cast
+*.sqlite*
+/dist/
+/evidence/
+/dashboard/
+
+# Private working notes
+/SESSION.md
+/AGENTS.md
+/CLAUDE.md
+/docs/audit/
+/docs/plans/
+
 # Benchmark outputs
 /bench-results/
 /traces/

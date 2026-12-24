@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 148" width="180" height="148" role="img" aria-label="TinyCorgi">
+  <g stroke="#172638" stroke-width="5" stroke-linejoin="round" stroke-linecap="round">
+    <path fill="#f4a443" d="M34 68C18 49 22 7 31 6Q44 2 66 32Q90 23 114 32Q136 2 149 6C158 7 162 49 146 68Q163 104 90 114Q17 104 34 68Z"/>
+    <path fill="#c7653d" stroke="none" d="M40 55Q32 35 36 19Q48 27 55 39ZM140 55Q148 35 144 19Q132 27 125 39Z"/>
+    <path fill="#fff4d9" stroke="none" d="M36 78Q48 67 62 70C84 74 79 33 90 33S96 74 118 70Q132 67 144 78Q140 105 90 105T36 78Z"/>
+    <path fill="none" d="M55 63Q61 53 67 63M113 63Q119 53 125 63M80 79Q84 85 90 78Q96 85 100 79"/>
+    <path fill="#172638" d="M84 71Q90 69 96 71L90 77Z"/>
+    <rect x="13" y="92" width="154" height="51" rx="12" fill="#23374b" stroke="#76d9c9" stroke-width="4"/>
+    <path fill="none" stroke="#76d9c9" d="m71 107 11 10-11 10m22 0h15"/>
+    <path fill="#fff4d9" d="M31 96a13 13 0 0 1 26 0v4a13 10 0 0 1-26 0ZM123 96a13 13 0 0 1 26 0v4a13 10 0 0 1-26 0Z"/>
+  </g>
+</svg>
