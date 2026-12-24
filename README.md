@@ -1,30 +1,35 @@
 <p align="center"><img src="assets/corgi.svg" width="108" alt="TinyCorgi"></p>
 <h1 align="center">TinyCorgi</h1>
-<p align="center"><strong>Run multiple coding agents without babysitting their builds.</strong></p>
-<p align="center"><b>English</b> · <a href="README.vi.md">Tiếng Việt</a> &nbsp; · &nbsp; <a href="#quickstart">Quickstart</a> &nbsp; · &nbsp; <a href="#benchmark">Benchmark</a> &nbsp; · &nbsp; <a href="#connect-a-coding-agent">Agent setup</a></p>
+<p align="center"><strong>One memory budget for every build and test your agents run through TinyCorgi.</strong></p>
+<p align="center"><b>English</b> · <a href="README.vi.md">Tiếng Việt</a> &nbsp; · &nbsp; <a href="#choosing-a-tool">Compare tools</a> &nbsp; · &nbsp; <a href="#quickstart">Quickstart</a> &nbsp; · &nbsp; <a href="#benchmark">Benchmark</a> &nbsp; · &nbsp; <a href="#connect-a-coding-agent">Agent setup</a></p>
 
-You set `-j 2` to keep a build from taking over your laptop. Then three agents each start a build in a separate worktree. **That two-worker limit just became six potential build workers.** When memory runs low, even your editor can slow to a crawl.
+`cargo build -j 4` limits one build. Run it in three worktrees and you can have twelve build workers competing for the same RAM.
 
-**TinyCorgi is a local scheduler for builds and tests.** It gives commands from different terminals and agents a shared memory budget. Jobs can run side by side when they fit. When they don’t, TinyCorgi queues work and shows you what needs to change before it can start.
+**TinyCorgi coordinates independent commands across terminals and coding agents on one machine.** It decides when a job can start and how many workers a supported tool can use. That gives a small test a chance to run alongside a large build without making you tune every terminal by hand.
 
 ![TinyCorgi showing four running jobs and a fifth waiting for a lock](assets/tinycorgi-top.gif)
 
-*Why is `opencode/ui` waiting with RAM to spare?* Open **Locks** and you’ll see `codex/ui` holds `cargo:ui`. The other jobs keep running. [View the screenshot](assets/tinycorgi-top.png) or try `tinycorgi top --demo`.
+*RAM is available. Why is `opencode/ui` waiting?* The **Locks** view shows `codex/ui` holding `cargo:ui`. Four other jobs keep running. [Static screenshot](assets/tinycorgi-top.png) · `tinycorgi top --demo`
 
-## When to use TinyCorgi
+## What happens when the machine fills up?
 
-| What gets in your way | How TinyCorgi helps |
-| --- | --- |
-| Your machine starts swapping when builds overlap. | The scheduler checks available RAM and accounts for memory that running jobs have reserved but haven’t used yet. This leaves room for late peaks such as linking. |
-| A quick test competes with a full release build. | Mark the test `interactive` and the build `background` to favor the test when both are queued. Running builds keep their place. |
-| Two test suites overwrite the same fixtures. | Give both commands `--lock repo:fixtures` in the same repository. They take turns while unrelated work can continue. |
-| An agent says a command failed, but you can’t tell whether it ran out of memory. | `tinycorgi explain JOB_ID` shows recorded evidence from the run. For suspected memory failures, compare peak usage with previous runs and host pressure before changing code. |
+- **Leave the worker count open.** For `tinycorgi run -- cargo build`, the [scheduler](crates/tinycorgi-core/src/scheduler.rs) considers smaller worker counts if the preferred one won’t fit. Its [memory estimates](crates/tinycorgi-core/src/estimator.rs) use past peaks and worker counts when available.
+- **Pin the worker count.** With `tinycorgi run -- cargo build -j 4`, the scheduler budgets for four workers. If there isn’t room, the command waits with `-j 4` intact.
+- **Keep room for a late peak.** A quiet compile phase doesn’t release a build’s reservation. If usage exceeds the estimate, TinyCorgi raises the reservation to 110% of observed usage. It charges only the unused portion against available RAM.
 
-### Why a shared scheduler?
+In a [simulated build](crates/tinycorgi-core/tests/fixtures/late_peak_reservation_trace.jsonl), memory use climbs from 900 to 2,600 MB. The reservation rises from 1,725 to 2,860 MB and the next build waits. The [replay test](crates/tinycorgi-core/tests/trace_replay.rs) checks that decision. A reservation guides scheduling and does not guarantee a hard memory limit.
 
-A flag like `-j 2` limits one command. Running everything one at a time makes even small jobs wait for one another. TinyCorgi can start several jobs at once and suggest worker counts for supported tools. It respects explicit flags and lets nested tools reuse a valid lease from their parent.
+## Choosing a tool
 
-The daemon decides **when** work can start. The CLI starts it in your working directory, so the terminal, Ctrl+C and exit status stay with your shell. Only commands routed through TinyCorgi participate in scheduling.
+| If your main goal is to… | Start with | Why |
+| --- | --- | --- |
+| Limit parallel work within a Cargo build | [Cargo `build.jobs`](https://doc.rust-lang.org/cargo/reference/config.html#buildjobs) | Set the build’s parallelism directly. |
+| Queue heavy commands on Linux or WSL2 without a daemon | [buildlock](https://github.com/Ice-Hazymoon/buildlock) | A Bash script checks system pressure and learns command peaks. |
+| Queue by past memory use and restart eligible jobs under severe pressure | [Robosled](https://robosled.dev/) | Its recovery policy can stop and retry a restartable command. |
+| Find the agent behind a busy process tree | [Throt](https://github.com/cfcromn/Throt) | It attributes running processes to agents and offers optional scheduling. |
+| Coordinate independent builds, worker counts and access to shared resources | **TinyCorgi** | Combine memory estimates with explicit worker flags, priority and named locks on Linux, WSL2, macOS or native Windows. |
+
+The comparison describes documented workflows. The [benchmark](#benchmark) measures TinyCorgi alone.
 
 ## Quickstart
 
@@ -112,48 +117,16 @@ On macOS, a descendant that changes groups and loses its parent before observati
 
 ## Connect a coding agent
 
-To wrap tools found on `PATH`, run `tinycorgi shim install` and add the printed directory to `PATH`. For a specific launcher, start with `tinycorgi agent list` and `tinycorgi agent detect --json`.
+The daemon grants permission to start (a lease). The CLI launches the command in your working directory, preserving the terminal, Ctrl+C and exit status. A nested shim reuses a valid inherited lease, so the same job doesn’t queue twice.
 
-Preview changes with `tinycorgi agent setup pi --dry-run`. Apply them with `tinycorgi agent setup pi` and undo them with `tinycorgi agent remove pi`. For VS Code, pass `--root <workspace>` to setup and remove.
+| Integration | First step |
+| --- | --- |
+| Existing shell commands | Run `tinycorgi shim install` and add the printed directory to `PATH`. |
+| Supported launchers | Run `tinycorgi agent list`, then preview a setup with `tinycorgi agent setup pi --dry-run`. |
+| MCP | Register `tinycorgi mcp` over stdio. Use `tinycorgi_run` and `tinycorgi_explain`. |
+| Claude Code, Codex or Cursor hooks | Run `tinycorgi hook --help` to see opt-in integrations. |
 
-Run `tinycorgi agent doctor pi` to inspect the launcher, shims and daemon. While a managed job is active, `tinycorgi agent verify pi` checks for a lease in the current session. Use a distinct `TINYCORGI_SESSION` per terminal and share it with that terminal's agent. The lease identifies the session, which can include commands launched from the shell.
-
-Register `tinycorgi mcp` as a local stdio server in your agent. Use `tinycorgi_run` to submit a command and `tinycorgi_explain` to inspect the outcome. Run `tinycorgi hook --help` for opt-in integrations with Claude Code, Codex and Cursor.
-
-<details>
-<summary>Grok Build on Linux or WSL2</summary>
-
-For Grok Build on Linux or WSL2, use an isolated Grok profile and a writable registry inside the worktree. Open the terminal in that worktree before registering the server.
-
-```sh
-export GROK_HOME="$HOME/.grok-tinycorgi-example"
-jobs_dir="$(pwd -P)/.tinycorgi/jobs"
-install -d -m 700 "$GROK_HOME" "$jobs_dir"
-grok mcp add --scope user tinycorgi -- /absolute/path/to/tinycorgi mcp --jobs-dir "$jobs_dir"
-grok mcp doctor tinycorgi
-grok --sandbox workspace
-```
-
-The MCP server must be able to reach the TinyCorgi daemon socket. To read a submitted job from a terminal, use the same registry with `tinycorgi wait --jobs-dir "$jobs_dir" JOB_ID` or `tinycorgi logs --jobs-dir "$jobs_dir" JOB_ID`.
-
-</details>
-
-<details>
-<summary>Verify a release package</summary>
-
-The [packaging workflow](.github/workflows/release.yml) builds test archives for Linux x86_64, Windows x86_64, and macOS arm64 after changes to the crates, workspace manifests, or packaging checks on `main`. You can also run it manually with the full current `main` commit SHA.
-
-Each runner verifies the archive and temporary installation, exercises all five preset modes, runs `doctor --smoke`, checks lease cleanup, and checks upgrades and rollback against 0.3.0-beta using isolated history. GitHub Actions retains the packages and separate verification receipts for seven days. See the [changelog](CHANGELOG.md) for unreleased changes.
-
-To check a package locally, use the source checkout for the same commit. Download the `tinycorgi-package-<target>` artifact for your host and unpack the outer GitHub artifact into `dist/`. Leave the inner archive and its `.sha256` file together. From the repository root, run the following with Python 3.12.
-
-```sh
-python3 -B scripts/package_release.py verify --output-dir dist
-```
-
-On Windows, use `python` and a checkout with the original line endings. The verifier checks the checksum, metadata, lockfile and licenses, runs `--version` in a temporary installation, and removes it. Release verification also runs `doctor --smoke` on the installed binary.
-
-</details>
+Give each terminal a distinct `TINYCORGI_SESSION` and share it with its agent. Use `--lock repo:fixtures` on commands that must take turns updating the same test data in a repository.
 
 ## Contributing and license
 
