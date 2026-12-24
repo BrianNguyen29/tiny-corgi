@@ -71,8 +71,6 @@ fn inherited_lease_passthrough_requires_live_ancestry_and_obeys_fail_policy() {
     let owner_pid = std::process::id();
     let owner_start =
         tinycorgi_core::platform::process_start_time(owner_pid).expect("test start time");
-    let unrelated_pid = 999_999;
-    let unrelated_start = 1;
 
     let run = |lease: Option<(&str, Option<u32>, Option<u64>)>| {
         let mut command = Command::new(tinycorgi_bin());
@@ -122,11 +120,7 @@ fn inherited_lease_passthrough_requires_live_ancestry_and_obeys_fail_policy() {
     for stale in [
         None,
         Some(("tc_stale_env", None, None)),
-        Some((
-            "tc_unrelated_owner",
-            Some(unrelated_pid),
-            Some(unrelated_start),
-        )),
+        Some(("tc_reused_pid", Some(owner_pid), Some(owner_start + 1))),
     ] {
         let denied = run(stale);
         assert_eq!(

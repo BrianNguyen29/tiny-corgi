@@ -4,10 +4,6 @@ name: Native staged soak
 on:
   workflow_dispatch:
     inputs:
-      ref:
-        description: Exact candidate commit SHA or tag ref to soak
-        required: true
-        type: string
       run_id:
         description: Release packaging run ID
         required: true
@@ -48,7 +44,7 @@ permissions:
 
 jobs:
   soak:
-    if: inputs.accept_native == 'yes'
+    if: inputs.accept_native == 'yes' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: >-
       ${{
         contains(
@@ -69,16 +65,27 @@ jobs:
       }}
     env:
       THROUGH: ${{ inputs.through }}
-      REF: ${{ inputs.ref }}
+      REF: ${{ github.sha }}
       BASELINE_REF: c41735d70fa22c47c1a1cf0f8a5fb90558abef77
       TC_BENCH_GUARD: '1'
       RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
-          ref: ${{ inputs.ref }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Verify the dispatched commit belongs to main
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse --verify HEAD)" = "${REF:?}"
+          git merge-base --is-ancestor "$REF" refs/remotes/origin/main
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            test "$(git rev-parse --verify "${GITHUB_REF}^{commit}")" = "$REF"
+          else
+            test "$GITHUB_REF" = refs/heads/main
+            test "$(git rev-parse --verify refs/remotes/origin/main)" = "$REF"
+          fi
 
       - name: Install stable Rust toolchain
         if: >-
@@ -142,12 +149,10 @@ jobs:
           BINARY_SHA: ${{ inputs.binary_sha256 }}
         run: |
           set -euo pipefail
-          test "$(git rev-parse --verify HEAD)" = "${REF:?}"
           [[ "$RUN_ID" =~ ^[0-9]+$ ]]
           [[ "$ARCHIVE_SHA" =~ ^[a-f0-9]{64}$ ]]
           [[ "$BINARY_SHA" =~ ^[a-f0-9]{64}$ ]]
           sha="${REF:?}"
-          test "$(git rev-parse --verify HEAD)" = "$sha"
           run_path='.github/workflows/release.yml'
           jq_filter="select(.path == \"$run_path\""
           jq_filter+=' and .conclusion == "success") | .head_sha'
@@ -252,7 +257,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: tinycorgi-native-soak-${{ inputs.ref }}-${{ inputs.through }}
+          name: tinycorgi-native-soak-${{ github.sha }}-${{ inputs.through }}
           path: |
             evidence/benchmark-manifest.json
             evidence/rc-evidence.json

@@ -535,7 +535,7 @@ mod tests {
 
     fn record_waiting_steps(trace: &mut ShadowTrace, cfg: &HostConfig, count: usize) {
         let mut state = SchedulerState::new(pressure(14_000));
-        state.enqueue(request(1, "s-bound", &[], None, 50_000.0));
+        state.enqueue(request(1, "s-bound", &[], None, 9_500.0));
         for index in 0..count {
             let now = Duration::from_millis(u64::try_from(index).unwrap_or(0) * 10);
             let _ = trace.decide(&mut state, cfg, now);

@@ -396,6 +396,27 @@ mod tests {
     }
 
     #[test]
+    fn repository_hints_only_affect_cold_starts() {
+        let samples: Vec<_> = (1..=4)
+            .map(|workers| HistoricalRunSample {
+                allocated_workers: workers,
+                peak_mb: 800 + u64::from(workers) * 300,
+            })
+            .collect();
+        let estimate = |history: &[HistoricalRunSample], hint| {
+            MemoryModel::from_history_or_prior("cargo", history, hint, 8, 2048)
+        };
+        let high = (12_288.0 / MEMORY_SAFETY_FACTOR) as u64;
+        assert!(estimate(&[], Some(high)).estimate_mb(8) > estimate(&[], None).estimate_mb(8));
+        for history in [&samples[..1], &samples[..]] {
+            let observed = estimate(history, None);
+            assert!(!observed.is_cold_start);
+            for hint in [64, high] {
+                assert_eq!(estimate(history, Some(hint)), observed);
+            }
+        }
+    }
+    #[test]
     fn clamped_hints_at_or_below_the_prior_reference_never_lower_the_prior() {
         let prior = MemoryModel::from_history_or_prior("cargo", &[], None, 8, 2048);
         let pool_cap_mb = 8_192_u64;

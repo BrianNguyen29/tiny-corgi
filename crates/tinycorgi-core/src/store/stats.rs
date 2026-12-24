@@ -143,7 +143,7 @@ impl Efficiency {
             SELECT count(wait_ms),avg(wait_ms), (SELECT p95 FROM quantiles),
                 count(ratio),avg(ratio),count(CASE WHEN ratio>1 THEN 1 END),
                 (SELECT p50 FROM quantiles),(SELECT p99 FROM quantiles),
-                count(locked),NULLIF(sum(locked),0),count(error_mb),avg(abs(error_mb)),
+                count(locked),sum(locked),count(error_mb),avg(abs(error_mb)),
                 count(cpu),avg(cpu),count(*) FILTER (WHERE allocated_workers>0),
                 avg(allocated_workers) FILTER (WHERE allocated_workers>0),
                 sum(outcome_class='Cancelled'),count(reclaimed),sum(reclaimed),

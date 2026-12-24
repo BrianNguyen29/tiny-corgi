@@ -31,14 +31,13 @@ concurrency:
 jobs:
   publish:
     # Publication is never tag-triggered; it requires the explicit confirm input.
-    if: inputs.confirm == 'publish'
+    if: github.ref == 'refs/heads/main' && inputs.confirm == 'publish'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: release
     env:
       TAG: ${{ inputs.tag }}
       RUN_ID: ${{ inputs.run_id }}
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -49,6 +48,8 @@ jobs:
         with:
           python-version: '3.12'
       - name: Verify manual publish preconditions and exact source tag
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
@@ -57,6 +58,10 @@ jobs:
           head="$(git rev-parse --verify HEAD)"
           tag_ref="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
           test "$tag_ref" = "$head"
+          git merge-base --is-ancestor "$head" refs/remotes/origin/main
+          gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+            -f head_sha="$head" -f branch=main -f event=push -f per_page=1 \
+            --jq '.workflow_runs[0].conclusion' | grep -qx success
           local_object="$(git rev-parse --verify "refs/tags/${TAG}")"
           remote_object="$(git ls-remote --tags --refs origin "refs/tags/${TAG}" | awk 'NR == 1 {print $1}')"
           test -n "$remote_object"
@@ -96,6 +101,8 @@ jobs:
           print(f"RUN_ATTEMPT={attempt}")
           PY
       - name: Download packaging run artifacts and release bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
@@ -121,14 +128,17 @@ jobs:
               raise SystemExit("publish report tag mismatch")
           print(f"verified {report['tag']} ({report['channel']})")
           PY
+      - name: Publish verified release assets without creating a tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git ls-remote --tags --refs origin "refs/tags/${TAG}" | cut -f1)" = "$(git rev-parse --verify "refs/tags/${TAG}")"
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "release $TAG already exists; refusing to overwrite" >&2
             exit 1
           fi
-      - name: Publish verified release assets without creating a tag
-        shell: bash
-        run: |
-          set -euo pipefail
           mapfile -t assets < <(find release-bundle -maxdepth 1 -type f -printf '%f\n' | sort)
           test "${#assets[@]}" -gt 0
           args=(
