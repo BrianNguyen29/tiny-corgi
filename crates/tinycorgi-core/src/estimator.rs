@@ -686,7 +686,7 @@ mod tests {
         assert_eq!(model.bound_kind(), BoundKind::EmpiricalHistory);
 
         for (workers, p90) in [(2, 1_000), (4, 2_500), (8, 2_600)] {
-            let calibrated = (p90 as f64 * MEMORY_SAFETY_FACTOR).round() as u64;
+            let calibrated = (f64::from(p90) * MEMORY_SAFETY_FACTOR).round() as u64;
             assert!(model.estimate_mb(workers) >= calibrated);
         }
 

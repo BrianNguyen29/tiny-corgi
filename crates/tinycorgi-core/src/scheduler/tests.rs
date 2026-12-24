@@ -756,6 +756,7 @@ fn heavy_head_gets_a_bounded_progress_path_after_drain_starts() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn drain_bypass_reservation_matches_granted_worker_count() {
     let mut cfg = HostConfig::default();
     cfg.policy.max_wait_heavy_sec = 5;
