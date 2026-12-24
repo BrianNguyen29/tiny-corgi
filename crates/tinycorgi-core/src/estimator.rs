@@ -279,4 +279,31 @@ mod tests {
         let generic = MemoryModel::from_history_or_prior("generic", &[], Some(4096), 8, 2048);
         assert_eq!(generic.estimate_mb(4), generic.estimate_mb(1));
     }
+
+    #[test]
+    fn late_peak_at_the_requested_worker_count_raises_the_p90_reservation() {
+        let samples = [
+            HistoricalRunSample {
+                allocated_workers: 4,
+                peak_mb: 800,
+            },
+            HistoricalRunSample {
+                allocated_workers: 4,
+                peak_mb: 820,
+            },
+            HistoricalRunSample {
+                allocated_workers: 4,
+                peak_mb: 840,
+            },
+            HistoricalRunSample {
+                allocated_workers: 4,
+                peak_mb: 4_000,
+            },
+        ];
+
+        assert_eq!(historical_p90_at(&samples, 4), Some((4_000, 4)));
+        let model = MemoryModel::from_history_or_prior("cargo", &samples, None, 8, 2048);
+        assert!(!model.is_cold_start);
+        assert_eq!(model.estimate_mb(4), 4_600);
+    }
 }

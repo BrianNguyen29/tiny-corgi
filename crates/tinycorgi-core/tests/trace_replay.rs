@@ -25,6 +25,7 @@ use tinycorgi_protocol::{
 };
 
 const TRACE: &str = include_str!("fixtures/simulated_scheduler_trace.jsonl");
+const LATE_PEAK_TRACE: &str = include_str!("fixtures/late_peak_reservation_trace.jsonl");
 const REPLAY_BUDGET: Duration = Duration::from_millis(50);
 const FIXTURE_REPO_ID: &str = "m0_simulated";
 
@@ -664,4 +665,34 @@ fn simulated_trace_replay_restores_reannounced_leases_without_double_grant() {
         log.end_running,
         log.end_locks
     );
+}
+
+#[test]
+fn late_peak_fixture_ratchets_reservation_and_blocks_new_admission() {
+    let log = replay(LATE_PEAK_TRACE);
+    let initial_grant = log
+        .grants
+        .iter()
+        .find(|grant| grant.request_id == 1)
+        .expect("late-peak workload must receive its initial lease");
+    assert_eq!(initial_grant.reservation_mb, 1725);
+
+    let beats: Vec<&BeatRecord> = log
+        .beats
+        .iter()
+        .filter(|beat| beat.lease_id == initial_grant.lease_id)
+        .collect();
+    assert_eq!(
+        beats.iter().map(|beat| beat.usage_mb).collect::<Vec<_>>(),
+        [900, 2600]
+    );
+    assert_eq!(beats[0].reservation_after_mb, 1725);
+    assert_eq!(beats[1].reservation_after_mb, 2860);
+
+    let follow_up_wait = log
+        .waits
+        .iter()
+        .find(|wait| wait.request_id == 2)
+        .expect("follow-up request must remain queued after the late peak");
+    assert!(follow_up_wait.reason.contains("insufficient headroom"));
 }

@@ -6,6 +6,9 @@ All notable changes to TinyCorgi are documented in this file.
 
 ### Added
 
+- Queue notices include the wait reason group and remaining time for bounded requests.
+- Release checks bind staged soak results to the packaged Linux binary and native lifecycle receipts from all three platforms.
+
 - Interactive `top` dashboard with session and job views, search, a demo mode and optional session-scoped cancellation.
 - `agent` commands for launcher discovery, integration setup and removal, diagnostics and active session checks.
 - Linux dashboard checks for 100 simulated jobs and paired latency measurements with an A/A control.

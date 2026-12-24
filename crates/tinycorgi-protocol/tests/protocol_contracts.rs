@@ -376,8 +376,10 @@ fn sample_daemon_messages(
         DaemonMsg::Queued {
             position: 2,
             reason: "waiting for headroom".to_string(),
+            reason_group: None,
             estimated_wait_sec: Some(15),
             headroom_mb: 900,
+            queue_remaining_ms: None,
         },
         DaemonMsg::Granted {
             lease_id: lease_id.clone(),

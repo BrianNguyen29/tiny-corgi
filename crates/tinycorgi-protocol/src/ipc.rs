@@ -222,10 +222,18 @@ pub enum DaemonMsg {
         position: u32,
         /// Human/machine-readable wait reason.
         reason: String,
+        /// Typed queue reason supplied by the scheduler when available.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason_group: Option<QueueReasonGroup>,
         /// Rough wait estimate in seconds, if predictable.
         estimated_wait_sec: Option<u32>,
         /// Current available memory headroom in megabytes.
         headroom_mb: u64,
+        /// Queue wait budget remaining when the notice was produced, in milliseconds.
+        ///
+        /// This is relative because daemon and client monotonic clocks have different epochs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        queue_remaining_ms: Option<u64>,
     },
     /// Lease granted with shaped worker count and OS containment limits.
     Granted {

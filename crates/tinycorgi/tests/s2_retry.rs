@@ -504,8 +504,10 @@ async fn signal_cancels_the_retry_while_waiting_for_its_grant() {
             DaemonMsg::Queued {
                 position: 1,
                 reason: "fixture withholding the retry grant".to_owned(),
+                reason_group: None,
                 estimated_wait_sec: None,
                 headroom_mb: 512,
+                queue_remaining_ms: None,
             },
         ],
         classifications: vec![OutcomeClass::OomKilledEnvironmentalPressure],

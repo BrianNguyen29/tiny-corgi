@@ -185,6 +185,16 @@ jobs:
               raise SystemExit("metadata target mismatch")
           PY
 
+      - name: Bind soak to the verified package
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          python3 -B bench/tinycorgi-bench/scripts/release-evidence.py manifest \
+            --binary "$CANDIDATE_BINARY" --platform linux --version "$version" \
+            --ref "$GITHUB_SHA" --tree "$(git rev-parse 'HEAD^{tree}')" \
+            --out evidence/benchmark-manifest.json
+
       - name: Build isolated baseline binary and run staged soak
         shell: bash
         run: |
@@ -207,12 +217,42 @@ jobs:
             --out evidence/soak \
             --through "$THROUGH" | tee evidence/soak-result.json
 
+      - name: Verify completed soak stages
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B bench/tinycorgi-bench/scripts/release-evidence.py h09 \
+            --binary "$CANDIDATE_BINARY" --manifest evidence/benchmark-manifest.json \
+            --staged evidence/soak --through "$THROUGH"
+
+      - name: Verify final candidate against the same packaging run
+        if: inputs.through == '28800'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          receipts="$(mktemp -d "$RUNNER_TEMP/receipts-XXXXXX")"
+          gh run download "$RUN_ID" --pattern 'tinycorgi-native-*' --dir "$receipts"
+          scripts=bench/tinycorgi-bench/scripts
+          python3 -B "$scripts/release-evidence.py" verify \
+            --binary "$CANDIDATE_BINARY" --manifest evidence/benchmark-manifest.json \
+            --staged evidence/soak --compat evidence/soak/compat \
+            --receipts "$receipts" --out "$receipts/rc-evidence.json"
+          python3 -B "$scripts/verify-release-candidate.py" \
+            --binary "$CANDIDATE_BINARY" --soak evidence/soak/stage-28800 \
+            --compat evidence/soak/compat --evidence "$receipts/rc-evidence.json"
+          mv "$receipts/rc-evidence.json" evidence/
+
       - name: Upload staged soak evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: tinycorgi-native-soak-${{ github.sha }}-${{ inputs.through }}
           path: |
+            evidence/benchmark-manifest.json
+            evidence/rc-evidence.json
             evidence/soak-result.json
             evidence/soak/*.json
             evidence/soak/*/*.json

@@ -6,10 +6,11 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::Duration;
 
+use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 use tinycorgi_protocol::{
     Fingerprint, HostConfig, IngressOrigin, LeaseId, LockKey, PressureConfig, Priority,
-    ReannouncedLease, SessionId,
+    QueueReasonGroup, ReannouncedLease, SessionId,
 };
 
 use crate::estimator::MemoryModel;
@@ -205,6 +206,13 @@ pub struct SchedulerState {
     pub held_locks: BTreeMap<LockKey, LeaseId>,
     /// Per-session FIFO request queues preserving ordering within each agent session.
     pub session_queues: BTreeMap<SessionId, VecDeque<QueuedRequest>>,
+    /// Typed reason for the latest wait notice, keyed by queued request ID.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_wait_reason_groups"
+    )]
+    last_wait_reason_groups: BTreeMap<u64, QueueReasonGroup>,
     /// Timestamp when the most recent heavy job (`P_hat(1) > 25% host RAM`) was granted.
     pub last_heavy_grant_at: Option<Duration>,
     /// Active drain target (`request_id`) preventing small jobs from starving a heavy head.
@@ -213,6 +221,26 @@ pub struct SchedulerState {
     next_lease_seq: u64,
     /// Optional caller-supplied epoch namespace preventing `LeaseId` collisions across daemon restarts.
     lease_epoch: u32,
+}
+
+fn deserialize_wait_reason_groups<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<u64, QueueReasonGroup>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let encoded = BTreeMap::<String, QueueReasonGroup>::deserialize(deserializer)?;
+    encoded
+        .into_iter()
+        .map(|(request_id, reason)| {
+            request_id
+                .parse::<u64>()
+                .map(|request_id| (request_id, reason))
+                .map_err(|error| {
+                    serde::de::Error::custom(format!("invalid request ID {request_id}: {error}"))
+                })
+        })
+        .collect()
 }
 
 /// Pure decision emitted by [`decide`].
@@ -260,6 +288,8 @@ pub enum ScheduleDecision {
         position: u32,
         /// Reason why it was not admitted this tick.
         reason: String,
+        /// Typed reason group assigned by the scheduler.
+        reason_group: QueueReasonGroup,
         /// Current available memory headroom `H(t)` in megabytes.
         headroom_mb: u64,
     },
@@ -277,6 +307,7 @@ impl SchedulerState {
             running: BTreeMap::new(),
             held_locks: BTreeMap::new(),
             session_queues: BTreeMap::new(),
+            last_wait_reason_groups: BTreeMap::new(),
             last_heavy_grant_at: None,
             drain_target: None,
             next_lease_seq: 1,
@@ -321,6 +352,15 @@ impl SchedulerState {
             .entry(req.session_id.clone())
             .or_default()
             .push_back(req);
+    }
+
+    /// Returns the typed wait group for a queued request, including legacy state fallback.
+    #[must_use]
+    pub fn wait_reason_group(&self, request_id: u64, reason: &str) -> QueueReasonGroup {
+        self.last_wait_reason_groups
+            .get(&request_id)
+            .copied()
+            .unwrap_or_else(|| QueueReasonGroup::classify(reason))
     }
 
     /// Transitions a newly granted lease into [`LeaseLifecycleState::Running`] on `Attached`.
@@ -512,6 +552,9 @@ impl SchedulerState {
     fn remove_session_head(&mut self, session_id: &SessionId) -> Option<QueuedRequest> {
         let queue = self.session_queues.get_mut(session_id)?;
         let popped = queue.pop_front();
+        if let Some(request) = &popped {
+            self.last_wait_reason_groups.remove(&request.request_id);
+        }
         if queue.is_empty() {
             self.session_queues.remove(session_id);
         }
@@ -750,13 +793,16 @@ fn handle_waiting_candidate(
         .and_then(VecDeque::front_mut)
     {
         front.last_wait_reason = Some(reason.describe());
+        state
+            .last_wait_reason_groups
+            .insert(front.request_id, reason.group());
     }
     None
 }
 
 fn emit_wait_snapshots(state: &SchedulerState, cfg: &HostConfig) -> Vec<ScheduleDecision> {
     let headroom_mb = state.headroom_mb(cfg);
-    let mut all_waiting: Vec<(Duration, u64, String)> = state
+    let mut all_waiting: Vec<(Duration, u64, String, QueueReasonGroup)> = state
         .session_queues
         .values()
         .flat_map(|q| q.iter())
@@ -767,19 +813,29 @@ fn emit_wait_snapshots(state: &SchedulerState, cfg: &HostConfig) -> Vec<Schedule
                 r.last_wait_reason
                     .clone()
                     .unwrap_or_else(|| "queued".to_string()),
+                state
+                    .last_wait_reason_groups
+                    .get(&r.request_id)
+                    .copied()
+                    .unwrap_or_else(|| {
+                        QueueReasonGroup::classify(
+                            r.last_wait_reason.as_deref().unwrap_or("queued"),
+                        )
+                    }),
             )
         })
         .collect();
-    all_waiting.sort_by_key(|(enq, id, _)| (*enq, *id));
+    all_waiting.sort_by_key(|(enq, id, _, _)| (*enq, *id));
 
     all_waiting
         .into_iter()
         .enumerate()
         .map(
-            |(idx, (_, request_id, reason))| ScheduleDecision::UpdateWait {
+            |(idx, (_, request_id, reason, reason_group))| ScheduleDecision::UpdateWait {
                 request_id,
                 position: (idx + 1) as u32,
                 reason,
+                reason_group,
                 headroom_mb,
             },
         )
@@ -810,6 +866,19 @@ enum WaitReason {
 }
 
 impl WaitReason {
+    fn group(&self) -> QueueReasonGroup {
+        match self {
+            Self::PressureGateThrottled | Self::HostHold(_) => QueueReasonGroup::Pressure,
+            Self::LockHeld { .. } => QueueReasonGroup::Lock,
+            Self::DrainForHeavyActive { .. } | Self::InsufficientHeadroom { .. } => {
+                QueueReasonGroup::Memory
+            }
+            Self::ColdStartProbeBusy
+            | Self::InteractiveProbeStagger { .. }
+            | Self::WarmupStagger => QueueReasonGroup::Warmup,
+        }
+    }
+
     fn describe(&self) -> String {
         match self {
             Self::PressureGateThrottled => "host pressure gate throttled".to_string(),

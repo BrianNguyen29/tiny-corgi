@@ -13,6 +13,7 @@ on:
       - 'scripts/test_top_pty.py'
       - 'scripts/check_run_pty.py'
       - 'scripts/check_legacy_history.py'
+      - 'bench/tinycorgi-bench/scripts/release-evidence.py'
       - 'bench/tinycorgi-bench/scripts/*top-overhead.py'
   workflow_dispatch:
     inputs:
@@ -219,3 +220,42 @@ jobs:
             dashboard/*/traces/*.json
           if-no-files-found: warn
           retention-days: 7
+
+  native-lifecycle-matrix:
+    needs: package
+    if: needs.package.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Download native lifecycle receipts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: tinycorgi-native-*
+          path: native-receipts
+      - name: Verify the three-platform native lifecycle matrix
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          data = tomllib.loads(Path('Cargo.toml').read_text(encoding='utf-8'))
+          print(data['workspace']['package']['version'])
+          PY
+          )"
+          mkdir -p evidence
+          python3 -B bench/tinycorgi-bench/scripts/release-evidence.py native-matrix \
+            --receipts native-receipts \
+            --version "$version" \
+            --ref "${GITHUB_SHA}" \
+            --tree "$(git rev-parse --verify "${GITHUB_SHA}^{tree}")" \
+            --out evidence/native-lifecycle-matrix.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tinycorgi-native-lifecycle-matrix-${{ github.sha }}
+          path: evidence/native-lifecycle-matrix.json
+          if-no-files-found: error
+          retention-days: 30

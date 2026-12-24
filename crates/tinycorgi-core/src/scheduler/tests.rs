@@ -69,6 +69,54 @@ fn wfq_fairness_balances_two_concurrent_agent_sessions() {
     assert_eq!(grants, [3, 2]);
 }
 
+#[test]
+fn wfq_fairness_keeps_a_burst_of_sessions_balanced() {
+    let cfg = HostConfig::default();
+    let mut state = SchedulerState::new(base_pressure(16_000));
+
+    for (session_index, session) in ["session_a", "session_b", "session_c"].iter().enumerate() {
+        for request_offset in 0..6 {
+            let request_id = (session_index as u64) * 100 + request_offset + 1;
+            let mut request = make_req(request_id, session, "cargo", Priority::Normal, 0);
+            request.explicit_workers = Some(1);
+            request.origin = IngressOrigin::CliRun;
+            request.memory_model = MemoryModel {
+                base_mb: 64.0,
+                per_worker_mb: 32.0,
+                is_cold_start: false,
+                is_generic_cold_start: false,
+                sample_count: 10,
+            };
+            state.enqueue(request);
+        }
+    }
+
+    let grants = decide(&mut state, &cfg, Duration::ZERO)
+        .into_iter()
+        .filter_map(|decision| match decision {
+            ScheduleDecision::Grant { session_id, .. } => Some(session_id),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(grants.len(), 18, "all small warm requests should fit");
+    for prefix_len in 1..=grants.len() {
+        let prefix = &grants[..prefix_len];
+        let counts = ["session_a", "session_b", "session_c"].map(|session| {
+            prefix
+                .iter()
+                .filter(|seen| seen.as_str() == session)
+                .count()
+        });
+        let minimum = *counts.iter().min().expect("three sessions");
+        let maximum = *counts.iter().max().expect("three sessions");
+        assert!(
+            maximum - minimum <= 1,
+            "WFQ should keep every prefix balanced, prefix {prefix_len} has {counts:?}"
+        );
+    }
+}
+
 fn interactive_probe_config(max_reservation_mb: u64) -> HostConfig {
     HostConfig::from_toml_str(&format!(
         "[policy.interactive_probe]\nrunner = 'pytest'\nmax_reservation_mb = {max_reservation_mb}"
@@ -503,6 +551,187 @@ fn headroom_no_double_counting_and_upward_ratchet() {
     // Upward ratchet when usage exceeds reservation (INV-04).
     assert!(state.record_heartbeat(&lease_id, 6000, Duration::from_secs(22)));
     assert_eq!(state.running[&lease_id].reservation_mb, 6600);
+}
+
+#[test]
+fn late_peak_ratchet_is_monotonic_and_changes_follow_up_admission() {
+    let cfg = HostConfig::default();
+    let mut state = SchedulerState::new(base_pressure(12_000));
+    let mut running = make_req(1, "builder", "cargo", Priority::Normal, 0);
+    running.explicit_workers = Some(2);
+    running.origin = IngressOrigin::CliRun;
+    state.enqueue(running);
+    let lease_id = match decide(&mut state, &cfg, Duration::ZERO).as_slice() {
+        [
+            ScheduleDecision::Grant {
+                lease_id,
+                reservation_mb,
+                ..
+            },
+        ] => {
+            assert_eq!(*reservation_mb, 1725);
+            lease_id.clone()
+        }
+        decisions => panic!("expected one initial grant, got {decisions:?}"),
+    };
+
+    assert!(state.record_heartbeat(&lease_id, 900, Duration::from_secs(10)));
+    let reservation_before_peak = state.running[&lease_id].reservation_mb;
+    assert_eq!(reservation_before_peak, 1725);
+
+    let mut before_peak = state.clone();
+    before_peak.pressure.mem_available_mb = 7100;
+    let mut follow_up = make_req(2, "follow-up", "cargo", Priority::Normal, 10);
+    follow_up.origin = IngressOrigin::CliRun;
+    follow_up.memory_model = MemoryModel {
+        base_mb: 1500.0,
+        per_worker_mb: 500.0,
+        is_cold_start: false,
+        is_generic_cold_start: false,
+        sample_count: 10,
+    };
+    follow_up.explicit_workers = Some(1);
+    before_peak.enqueue(follow_up.clone());
+    assert!(matches!(
+        decide(&mut before_peak, &cfg, Duration::from_secs(10)).as_slice(),
+        [ScheduleDecision::Grant { request_id: 2, .. }]
+    ));
+
+    assert!(state.record_heartbeat(&lease_id, 2600, Duration::from_secs(20)));
+    let reservation_after_peak = state.running[&lease_id].reservation_mb;
+    assert_eq!(reservation_after_peak, 2860);
+    assert!(reservation_after_peak >= reservation_before_peak);
+
+    state.pressure.mem_available_mb = 5400;
+    state.enqueue(follow_up);
+    let decisions = decide(&mut state, &cfg, Duration::from_secs(20));
+    assert!(matches!(
+        decisions.as_slice(),
+        [ScheduleDecision::UpdateWait {
+            request_id: 2,
+            reason,
+            ..
+        }] if reason.contains("insufficient headroom")
+    ));
+}
+
+#[test]
+fn bounded_wait_degrades_at_the_configured_deadline_when_safe() {
+    let mut cfg = HostConfig::default();
+    cfg.policy.agent_max_queue_wait_sec = 5;
+    let mut state = SchedulerState::new(base_pressure(12_000));
+
+    let mut blocker = make_req(1, "blocker", "cargo", Priority::Normal, 0);
+    blocker.explicit_workers = Some(1);
+    blocker.origin = IngressOrigin::CliRun;
+    blocker.memory_model = MemoryModel {
+        base_mb: 7_000.0,
+        per_worker_mb: 500.0,
+        is_cold_start: false,
+        is_generic_cold_start: false,
+        sample_count: 10,
+    };
+    state.enqueue(blocker);
+    let initial = decide(&mut state, &cfg, Duration::ZERO);
+    assert!(matches!(
+        initial.as_slice(),
+        [ScheduleDecision::Grant { request_id: 1, .. }]
+    ));
+
+    let mut waiting = make_req(2, "agent", "pytest", Priority::Interactive, 0);
+    waiting.origin = IngressOrigin::DirectShim;
+    waiting.explicit_workers = None;
+    waiting.memory_model = MemoryModel {
+        base_mb: 500.0,
+        per_worker_mb: 500.0,
+        is_cold_start: false,
+        is_generic_cold_start: false,
+        sample_count: 10,
+    };
+    state.enqueue(waiting);
+
+    assert!(matches!(
+        decide(&mut state, &cfg, Duration::from_secs(4)).as_slice(),
+        [ScheduleDecision::UpdateWait { request_id: 2, .. }]
+    ));
+    assert!(matches!(
+        decide(&mut state, &cfg, Duration::from_secs(5)).as_slice(),
+        [ScheduleDecision::Grant {
+            request_id: 2,
+            workers: 1,
+            degraded_mode: true,
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn heavy_head_gets_a_bounded_progress_path_after_drain_starts() {
+    let mut cfg = HostConfig::default();
+    cfg.policy.max_wait_heavy_sec = 5;
+    let mut state = SchedulerState::new(base_pressure(12_000));
+
+    let mut blocker = make_req(100, "blocker", "cargo", Priority::Normal, 0);
+    blocker.explicit_workers = Some(1);
+    blocker.origin = IngressOrigin::CliRun;
+    blocker.memory_model = MemoryModel {
+        base_mb: 5_000.0,
+        per_worker_mb: 500.0,
+        is_cold_start: false,
+        is_generic_cold_start: false,
+        sample_count: 10,
+    };
+    state.enqueue(blocker);
+    let blocker_lease = match decide(&mut state, &cfg, Duration::ZERO).as_slice() {
+        [ScheduleDecision::Grant { lease_id, .. }] => lease_id.clone(),
+        decisions => panic!("expected blocker grant, got {decisions:?}"),
+    };
+
+    let mut heavy = make_req(1, "heavy", "cargo", Priority::Background, 0);
+    heavy.origin = IngressOrigin::CliRun;
+    heavy.explicit_workers = Some(1);
+    heavy.memory_model = MemoryModel {
+        base_mb: 4_000.0,
+        per_worker_mb: 0.0,
+        is_cold_start: false,
+        is_generic_cold_start: false,
+        sample_count: 10,
+    };
+    state.enqueue(heavy);
+
+    let first_wait = decide(&mut state, &cfg, Duration::from_secs(5));
+    assert!(matches!(
+        first_wait.as_slice(),
+        [ScheduleDecision::UpdateWait { request_id: 1, .. }]
+    ));
+    assert_eq!(state.drain_target, Some(1));
+
+    for id in 2..=4 {
+        let mut competing = make_req(
+            id,
+            &format!("interactive-{id}"),
+            "pytest",
+            Priority::Interactive,
+            5,
+        );
+        competing.origin = IngressOrigin::CliRun;
+        competing.explicit_workers = Some(1);
+        competing.memory_model = MemoryModel {
+            base_mb: 4_000.0,
+            per_worker_mb: 1_000.0,
+            is_cold_start: false,
+            is_generic_cold_start: false,
+            sample_count: 10,
+        };
+        state.enqueue(competing);
+    }
+
+    assert!(state.release_lease(&blocker_lease).is_some());
+    let after_release = decide(&mut state, &cfg, Duration::from_secs(6));
+    assert!(matches!(
+        after_release.first(),
+        Some(ScheduleDecision::Grant { request_id: 1, .. })
+    ));
 }
 
 #[test]
