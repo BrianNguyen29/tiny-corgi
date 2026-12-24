@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/corgi.svg" width="108" alt="TinyCorgi"></p>
+<p align="center"><img src="assets/tinycorgi-banner.svg" width="100%" alt="TinyCorgi"></p>
 <h1 align="center">TinyCorgi</h1>
 <p align="center"><strong>One memory budget for every build and test your agents run through TinyCorgi.</strong></p>
 <p align="center"><b>English</b> · <a href="README.vi.md">Tiếng Việt</a> &nbsp; · &nbsp; <a href="#choosing-a-tool">Compare tools</a> &nbsp; · &nbsp; <a href="#quickstart">Quickstart</a> &nbsp; · &nbsp; <a href="#benchmark">Benchmark</a> &nbsp; · &nbsp; <a href="#connect-a-coding-agent">Agent setup</a></p>

@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/corgi.svg" width="108" alt="TinyCorgi"></p>
+<p align="center"><img src="assets/tinycorgi-banner.svg" width="100%" alt="TinyCorgi"></p>
 <h1 align="center">TinyCorgi</h1>
 <p align="center"><strong>Nhiều agent cùng build và test trên một máy, dùng chung một ngân sách RAM.</strong></p>
 <p align="center"><a href="README.md">English</a> · <b>Tiếng Việt</b> &nbsp; · &nbsp; <a href="#chọn-công-cụ">So sánh</a> &nbsp; · &nbsp; <a href="#chạy-thử">Chạy thử</a> &nbsp; · &nbsp; <a href="#benchmark">Benchmark</a> &nbsp; · &nbsp; <a href="#kết-nối-trợ-lý-lập-trình">Kết nối agent</a></p>
