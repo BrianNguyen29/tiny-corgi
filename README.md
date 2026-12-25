@@ -10,6 +10,14 @@
 
 ![TinyCorgi showing four running jobs and a fifth waiting for a lock](assets/tinycorgi-top.gif)
 
+### 41-second product story
+
+<video controls muted playsinline width="100%" poster="assets/tinycorgi-top.png">
+  <source src="assets/tinycorgi-marketing.mp4" type="video/mp4">
+</video>
+
+[Download the marketing video](assets/tinycorgi-marketing.mp4) · [Video source](scripts/create_marketing_video.py)
+
 *RAM is available. Why is `opencode/ui` waiting?* The **Locks** view shows `codex/ui` holding `cargo:ui`. Four other jobs keep running. [Static screenshot](assets/tinycorgi-top.png) · `tinycorgi top --demo`
 
 ## What happens when the machine fills up?

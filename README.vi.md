@@ -10,6 +10,14 @@
 
 ![TinyCorgi hiển thị bốn tác vụ đang chạy và một tác vụ đang chờ khóa](assets/tinycorgi-top.gif)
 
+### Video giới thiệu 41 giây
+
+<video controls muted playsinline width="100%" poster="assets/tinycorgi-top.png">
+  <source src="assets/tinycorgi-marketing.mp4" type="video/mp4">
+</video>
+
+[Tải video marketing](assets/tinycorgi-marketing.mp4) · [Mã nguồn render video](scripts/create_marketing_video.py)
+
 *Máy còn RAM, vì sao `opencode/ui` vẫn chờ?* Mở **Locks**, bạn sẽ thấy `codex/ui` đang giữ khóa `cargo:ui`. Bốn tác vụ khác vẫn chạy. [Xem ảnh tĩnh](assets/tinycorgi-top.png) · `tinycorgi top --demo`
 
 ## Khi máy gần hết RAM, TinyCorgi làm gì?
